@@ -34,6 +34,7 @@ import {
   removeProjectFromWorkspace,
 } from '@/domain/merge';
 import { rolloverPersonalTasks } from '@/domain/rollover';
+import { shouldRunFocusExternalSync } from '@/domain/focusSync';
 import { markdownToPlainText } from '@/domain/markdown';
 import {
   defaultQuickCaptureShortcut,
@@ -113,7 +114,9 @@ interface WorkbenchState {
 
   // Lifecycle
   init: () => Promise<void>;
-  handleExternalChange: () => Promise<void>;
+  handleExternalChange: (opts?: {
+    source?: 'watcher' | 'focus' | 'quick-capture' | 'manual';
+  }) => Promise<void>;
   flushPendingWrites: () => Promise<void>;
   retryFailedWrites: () => Promise<void>;
   dismissWarning: (idx: number) => void;
@@ -254,6 +257,9 @@ interface WorkbenchState {
 const dirtyShards = new Set<string>();
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
 let autoPushTimer: ReturnType<typeof setTimeout> | null = null;
+let readyAt = 0;
+let lastExternalRefreshAt = 0;
+let externalChangeInFlight: Promise<void> | null = null;
 let unlistenExternal: (() => void) | null = null;
 let unlistenQuickCapture: (() => void) | null = null;
 let unlistenStickies: (() => void) | null = null;
@@ -397,12 +403,12 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
     },
 
     init: async () => {
-      const [config, loaded, snapshots, openStickyIds] = await Promise.all([
-        storageApi.getAppConfig(),
-        storageApi.loadWorkspace(),
-        storageApi.listSnapshots(),
-        storageApi.listOpenStickyIds(),
-      ]);
+      // Run startup disk reads sequentially so macOS TCC never receives overlapping
+      // concurrent folder-access requests from parallel IPC worker threads.
+      const config = await storageApi.getAppConfig();
+      const loaded = await storageApi.loadWorkspace();
+      const snapshots = await storageApi.listSnapshots();
+      const openStickyIds = await storageApi.listOpenStickyIds();
 
       const gitMode = config.storageMode === 'git';
       const gitStatus = gitMode ? await storageApi.gitStatus() : null;
@@ -417,6 +423,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
       }
 
       const { next, touchedShards, rolled } = applyRolloversIfNeeded(loaded.data);
+      const initDoneAt = Date.now();
+      readyAt = initDoneAt;
+      lastExternalRefreshAt = initDoneAt;
 
       set({
         ready: true,
@@ -444,12 +453,12 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
 
       if (unlistenExternal) unlistenExternal();
       unlistenExternal = await storageApi.onExternalChange(() => {
-        void get().handleExternalChange();
+        void get().handleExternalChange({ source: 'watcher' });
       });
 
       if (unlistenQuickCapture) unlistenQuickCapture();
       unlistenQuickCapture = await storageApi.onQuickCaptureSaved(() => {
-        void get().handleExternalChange();
+        void get().handleExternalChange({ source: 'quick-capture' });
       });
 
       if (unlistenStickies) unlistenStickies();
@@ -761,26 +770,48 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
       await relaunchApplication();
     },
 
-    handleExternalChange: async () => {
+    handleExternalChange: async (opts) => {
+      const source = opts?.source ?? 'manual';
       if (!get().ready) return;
-      try {
-        const loaded = await storageApi.loadWorkspace();
-        const hasDirty = dirtyShards.size > 0;
-        const nextData = hasDirty
-          ? mergeWorkspaces(get().data, loaded.data)
-          : loaded.data;
-
-        set({ data: nextData });
-        syncTrayForData(nextData, get().config.lang);
-        if (isTauriRuntime() && get().config.storageMode === 'git') {
-          void get().refreshGitStatus();
-        }
-        if (hasDirty) {
-          void get().flushPendingWrites();
-        }
-      } catch (err) {
-        console.error('External sync failed:', err);
+      if (
+        source === 'focus' &&
+        !shouldRunFocusExternalSync({
+          ready: get().ready,
+          readyAt,
+          lastRefreshAt: lastExternalRefreshAt,
+          now: Date.now(),
+        })
+      ) {
+        return;
       }
+      if (externalChangeInFlight) {
+        return externalChangeInFlight;
+      }
+      const run = (async () => {
+        try {
+          const loaded = await storageApi.loadWorkspace();
+          const hasDirty = dirtyShards.size > 0;
+          const nextData = hasDirty
+            ? mergeWorkspaces(get().data, loaded.data)
+            : loaded.data;
+
+          set({ data: nextData });
+          syncTrayForData(nextData, get().config.lang);
+          if (isTauriRuntime() && get().config.storageMode === 'git') {
+            await get().refreshGitStatus();
+          }
+          if (hasDirty) {
+            void get().flushPendingWrites();
+          }
+        } catch (err) {
+          console.error('External sync failed:', err);
+        } finally {
+          lastExternalRefreshAt = Date.now();
+          externalChangeInFlight = null;
+        }
+      })();
+      externalChangeInFlight = run;
+      return run;
     },
 
     flushPendingWrites: async () => {

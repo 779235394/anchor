@@ -543,7 +543,7 @@ export function AttachmentPanel({
   if (embedded) {
     return (
       <div
-        className="ap-ease"
+        className="shrink-0 ap-ease"
         style={{
           background: dragOver
             ? 'var(--accent-soft)'
@@ -562,7 +562,7 @@ export function AttachmentPanel({
 
         {/* Attached Images, Links & Files shown directly underneath task text */}
         {(images.length > 0 || others.length > 0) && (
-          <div className="px-2.5 pt-2 pb-1.5 space-y-1.5">
+          <div className="px-2.5 pt-2 pb-1.5 space-y-1.5 max-h-[160px] overflow-y-auto">
             {images.length > 0 && (
               <div className="grid grid-cols-3 gap-1.5">
                 {images.map((att) => (

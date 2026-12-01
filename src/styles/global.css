@@ -377,6 +377,10 @@
     outline: none;
     min-height: inherit;
   }
+  .ap-prose-fill .ProseMirror {
+    flex: 1 1 auto;
+    min-height: 100%;
+  }
   .ap-prose p {
     margin: 0.2em 0;
   }

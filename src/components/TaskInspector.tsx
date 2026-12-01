@@ -94,40 +94,9 @@ export function TaskDetailContent({
 
   return (
     <>
-      {/* 1. Unified Content + Links & Attachments Writing Canvas (Simultaneous View) */}
+      {/* 1. Compact Grouped Properties Card (Status, Priority, Project & Schedule on Top) */}
       <div
-        className="rounded-[11px] border overflow-hidden ap-ease border-[var(--hairline)] shadow-[inset_0_1px_0_var(--glass-specular)] focus-within:border-[var(--accent)] focus-within:shadow-[0_0_0_3px_var(--accent-soft)]"
-        style={{
-          background: 'var(--bg-card-solid)',
-        }}
-      >
-        <RichTextEditor
-          key={task.id}
-          variant="plain"
-          showToolbar
-          value={editorContent}
-          onChange={(nextContent) =>
-            updateTask(task.id, buildTaskFieldsFromContent(nextContent, task.attachments, false))
-          }
-          placeholder={t.richInspectorPh}
-          minHeight={168}
-          maxHeight={340}
-          dropPriority={10}
-          onAddAttachment={(att) => addAttachment('task', task.id, att)}
-          className="px-3 pt-2 pb-1.5"
-        />
-
-        <AttachmentPanel
-          embedded
-          attachments={task.attachments || []}
-          onAdd={(att) => addAttachment('task', task.id, att)}
-          onRemove={(attId) => removeAttachment('task', task.id, attId)}
-        />
-      </div>
-
-      {/* 2. Compact Grouped Properties Card */}
-      <div
-        className="rounded-[11px] border overflow-hidden"
+        className="shrink-0 rounded-[11px] border overflow-hidden"
         style={{
           background: 'color-mix(in srgb, var(--bg-subtle) 48%, var(--bg-card-solid))',
           borderColor: 'var(--hairline-soft)',
@@ -206,7 +175,7 @@ export function TaskDetailContent({
 
         {/* Row 3: Project Select + Inline Postpone Cost */}
         <div
-          className="px-2.5 py-2 flex items-center gap-2"
+          className="px-2.5 py-1.5 flex items-center gap-2"
           style={{ borderTop: '1px solid var(--hairline-soft)' }}
         >
           <span
@@ -271,7 +240,7 @@ export function TaskDetailContent({
 
         {/* Row 4: Aligned Due Date + Unified Today/Tmrw Mini-Segment */}
         <div
-          className="px-2.5 py-2 flex items-center gap-2"
+          className="px-2.5 py-1.5 flex items-center gap-2"
           style={{ borderTop: '1px solid var(--hairline-soft)' }}
         >
           <span
@@ -356,7 +325,7 @@ export function TaskDetailContent({
             <button
               type="button"
               onClick={() => setExpandedScheduleTaskId(task.id)}
-              className="w-full px-2.5 py-2 flex items-center gap-2 text-left ap-ease hover:bg-[var(--bg-subtle-hover)]"
+              className="w-full px-2.5 py-1.5 flex items-center gap-2 text-left ap-ease hover:bg-[var(--bg-subtle-hover)]"
             >
               <span
                 className={`${
@@ -375,7 +344,7 @@ export function TaskDetailContent({
               <Plus className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--text-3)' }} />
             </button>
           ) : (
-            <div className="px-2.5 py-2 space-y-2">
+            <div className="px-2.5 py-1.5 space-y-1.5">
               <div className="flex items-center gap-2">
                 <span
                   className={`${
@@ -467,13 +436,44 @@ export function TaskDetailContent({
         </div>
       </div>
 
+      {/* 2. Unified Content + Links & Attachments Writing Canvas (Fills Remaining Height) */}
+      <div
+        className="flex-1 min-h-[220px] flex flex-col rounded-[11px] border overflow-hidden ap-ease border-[var(--hairline)] shadow-[inset_0_1px_0_var(--glass-specular)] focus-within:border-[var(--accent)] focus-within:shadow-[0_0_0_3px_var(--accent-soft)]"
+        style={{
+          background: 'var(--bg-card-solid)',
+        }}
+      >
+        <RichTextEditor
+          key={task.id}
+          variant="plain"
+          showToolbar
+          fillHeight
+          value={editorContent}
+          onChange={(nextContent) =>
+            updateTask(task.id, buildTaskFieldsFromContent(nextContent, task.attachments, false))
+          }
+          placeholder={t.richInspectorPh}
+          minHeight={120}
+          dropPriority={10}
+          onAddAttachment={(att) => addAttachment('task', task.id, att)}
+          className="px-3 pt-2 pb-2"
+        />
+
+        <AttachmentPanel
+          embedded
+          attachments={task.attachments || []}
+          onAdd={(att) => addAttachment('task', task.id, att)}
+          onRemove={(attId) => removeAttachment('task', task.id, attId)}
+        />
+      </div>
+
       {/* 3. Quiet Compact Delete Action */}
       {showDeleteButton && (
-        <div className="flex items-center justify-end pt-0.5">
+        <div className="shrink-0 flex items-center justify-end">
           <button
             type="button"
             onClick={() => setConfirmDelete(true)}
-            className="h-[28px] px-2.5 rounded-[8px] text-[12px] font-medium inline-flex items-center gap-1.5 ap-ease hover:bg-[var(--status-red-soft)]"
+            className="h-[26px] px-2.5 rounded-[8px] text-[12px] font-medium inline-flex items-center gap-1.5 ap-ease hover:bg-[var(--status-red-soft)]"
             style={{ color: 'var(--status-red)' }}
           >
             <Trash2 className="w-3.5 h-3.5" />

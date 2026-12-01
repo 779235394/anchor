@@ -386,6 +386,10 @@ export const DICT = {
     storageModeActiveBadge: '当前生效',
     storageModeLocalGitOff: '当前为本地明文存储模式，Git 云端同步与自动推送已完全停用。',
     storageModeGitDirLabel: 'Git 本地工作副本路径（与本地目录隔离）',
+    macProtectedDirTitle: (folder: string) =>
+      `当前目录位于 macOS 受保护目录（${folder}）内`,
+    macProtectedDirDesc:
+      'macOS 会对「文稿 / 桌面 / 下载 / iCloud」执行隐私拦截，每次应用更新后系统可能再次提示文件访问授权。若希望彻底免除授权弹窗，建议将工作区切换至非受保护目录（如 ~/Anchor），或在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中为 Anchor 授权。',
     storageSwitchTitle: (toGit: boolean) =>
       toGit ? '切换至「Git 云端存储与同步」' : '切换至「本地明文存储」',
     storageSwitchBody: (toGit: boolean, targetDir: string) =>
@@ -940,6 +944,10 @@ export const DICT = {
     storageModeActiveBadge: 'Active',
     storageModeLocalGitOff: 'Local storage mode is active. Git cloud sync and auto-push are completely disabled.',
     storageModeGitDirLabel: 'Git Working Copy Path (isolated from local folder)',
+    macProtectedDirTitle: (folder: string) =>
+      `Workspace is inside macOS protected folder (${folder})`,
+    macProtectedDirDesc:
+      'macOS privacy controls (TCC) guard Documents, Desktop, Downloads, and iCloud Drive and may re-prompt after app updates. To avoid repeated permission prompts, switch to an unprotected folder such as ~/Anchor, or grant Anchor Full Disk Access in System Settings → Privacy & Security.',
     storageSwitchTitle: (toGit: boolean) =>
       toGit ? 'Switch to Git Cloud Storage & Sync' : 'Switch to Local Plain-Text Storage',
     storageSwitchBody: (toGit: boolean, targetDir: string) =>

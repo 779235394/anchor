@@ -374,26 +374,12 @@ pub fn remove_sticky_from_file(
 
 /// Removes any active empty stickies left on disk so empty cards never accumulate.
 /// Caller must hold `StickyState.shard_lock`.
+#[cfg(test)]
 pub fn prune_empty_stickies_in_file(
     data_dir: &Path,
     tracker: &SelfWriteTracker,
 ) -> Result<Vec<String>, String> {
-    let mut items = read_stickies_vec(data_dir);
-    let mut removed_ids = Vec::new();
-    items.retain(|item| {
-        let deleted = item.get("deletedAt").is_some_and(|v| !v.is_null());
-        if !deleted && is_sticky_value_empty(item) {
-            if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
-                removed_ids.push(id.to_string());
-            }
-            return false;
-        }
-        true
-    });
-    if !removed_ids.is_empty() {
-        write_stickies_vec(data_dir, &items, tracker)?;
-    }
-    Ok(removed_ids)
+    prune_empty_and_collect_auto_open(data_dir, tracker).map(|(removed, _)| removed)
 }
 
 pub fn normalize_sticky_color(color: Option<&str>) -> &'static str {
@@ -966,19 +952,70 @@ pub fn apply_sticky_opacity(app: &AppHandle, sticky_id: &str, opacity: f64) -> R
     Ok(clamped)
 }
 
+/// Single-pass startup helper: reads `stickies.json` at most once, prunes any empty active
+/// stickies, and returns `(removed_ids, auto_open_entries)`.
+pub fn prune_empty_and_collect_auto_open(
+    data_dir: &Path,
+    tracker: &SelfWriteTracker,
+) -> Result<(Vec<String>, Vec<(String, bool)>), String> {
+    let path = data_dir.join("stickies.json");
+    if !path.is_file() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let mut items = fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|val| val.as_array().cloned())
+        .unwrap_or_default();
+
+    let mut removed_ids = Vec::new();
+    let mut auto_open = Vec::new();
+    items.retain(|item| {
+        let deleted = item.get("deletedAt").is_some_and(|v| !v.is_null());
+        if !deleted && is_sticky_value_empty(item) {
+            if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                removed_ids.push(id.to_string());
+            }
+            return false;
+        }
+        if !deleted
+            && item
+                .get("autoOpen")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        {
+            if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                if validate_sticky_id(id).is_ok() {
+                    let pinned = item.get("pinned").and_then(|v| v.as_bool()).unwrap_or(true);
+                    auto_open.push((id.to_string(), pinned));
+                }
+            }
+        }
+        true
+    });
+
+    if !removed_ids.is_empty() {
+        write_stickies_vec(data_dir, &items, tracker)?;
+    }
+
+    Ok((removed_ids, auto_open))
+}
+
 /// Prunes any leftover empty stickies on startup, then opens ONLY non-empty stickies
 /// explicitly marked `autoOpen: true` (default is false).
 pub fn open_auto_open_stickies(app: &AppHandle, data_dir: &Path, tracker: &SelfWriteTracker) {
-    if let Some(state) = app.try_state::<StickyState>() {
-        let removed = {
+    let to_open = if let Some(state) = app.try_state::<StickyState>() {
+        let (removed, auto_open) = {
             let _guard = state.shard_lock.lock().unwrap();
-            prune_empty_stickies_in_file(data_dir, tracker).unwrap_or_default()
+            prune_empty_and_collect_auto_open(data_dir, tracker).unwrap_or_default()
         };
         for id in removed {
             state.remove_bounds(&id);
         }
-    }
-    let to_open = list_auto_open_stickies(data_dir);
+        auto_open
+    } else {
+        list_auto_open_stickies(data_dir)
+    };
     for (id, pinned) in to_open {
         let _ = open_sticky_window(app, &id, pinned, None, false);
     }
@@ -1173,5 +1210,54 @@ mod tests {
         assert_eq!(ordered.len(), 3);
         assert_eq!(ordered[0], (0.0, 0.0, 1280.0, 720.0));
         assert_eq!(ordered[1], (-1920.0, 0.0, 1920.0, 1080.0));
+    }
+
+    #[test]
+    fn single_pass_startup_sticky_helper_prunes_empty_and_skips_missing_file() {
+        let tmp = TempDir::new().unwrap();
+        let tracker = SelfWriteTracker::default();
+
+        // Missing stickies.json returns empty without creating a file
+        let (removed, auto_open) = prune_empty_and_collect_auto_open(tmp.path(), &tracker).unwrap();
+        assert!(removed.is_empty());
+        assert!(auto_open.is_empty());
+        assert!(!tmp.path().join("stickies.json").exists());
+
+        upsert_sticky_in_file(
+            tmp.path(),
+            json!({
+                "id": "stk-auto",
+                "title": "",
+                "content": "remember",
+                "color": "yellow",
+                "pinned": true,
+                "autoOpen": true,
+                "createdAt": 100,
+                "updatedAt": 100
+            }),
+            &tracker,
+        )
+        .unwrap();
+        upsert_sticky_in_file(
+            tmp.path(),
+            json!({
+                "id": "stk-blank",
+                "title": "  ",
+                "content": "\n",
+                "color": "blue",
+                "pinned": false,
+                "autoOpen": true,
+                "createdAt": 101,
+                "updatedAt": 101
+            }),
+            &tracker,
+        )
+        .unwrap();
+
+        let (removed2, auto_open2) =
+            prune_empty_and_collect_auto_open(tmp.path(), &tracker).unwrap();
+        assert_eq!(removed2, vec!["stk-blank".to_string()]);
+        assert_eq!(auto_open2, vec![("stk-auto".to_string(), true)]);
+        assert!(find_sticky_in_file(tmp.path(), "stk-blank").is_none());
     }
 }

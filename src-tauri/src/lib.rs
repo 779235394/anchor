@@ -1069,11 +1069,21 @@ pub fn run() {
                 .path()
                 .app_config_dir()
                 .expect("failed to resolve app config dir");
-            let doc_dir = app
+            // On macOS, default fresh installs to `~/Anchor` instead of `~/Documents/Anchor`
+            // so new workspaces avoid macOS TCC Documents-folder prompts out of the box.
+            // Existing users with a saved `config.json` keep their configured paths untouched.
+            #[cfg(target_os = "macos")]
+            let default_data_dir = app
+                .path()
+                .home_dir()
+                .unwrap_or_else(|_| config_dir.clone())
+                .join("Anchor");
+            #[cfg(not(target_os = "macos"))]
+            let default_data_dir = app
                 .path()
                 .document_dir()
-                .unwrap_or_else(|_| config_dir.clone());
-            let default_data_dir = doc_dir.join("Anchor");
+                .unwrap_or_else(|_| config_dir.clone())
+                .join("Anchor");
             let config_path = config_dir.join("config.json");
 
             let config = load_app_config(&config_path, &default_data_dir);
@@ -1145,10 +1155,6 @@ pub fn run() {
             );
             app.manage(mobile_state);
 
-            let active_watcher =
-                start_watcher(app.handle().clone(), data_dir.clone(), tracker.clone()).ok();
-            app.manage(WatcherState(Arc::new(Mutex::new(active_watcher))));
-
             if let Ok(tray_state) = setup_tray(app.handle()) {
                 app.manage(tray_state);
             }
@@ -1166,7 +1172,12 @@ pub fn run() {
             }
 
             // Prune leftover empty stickies & auto-open ONLY non-empty stickies marked `autoOpen: true`
+            // BEFORE starting the background FSEvents file watcher so startup disk reads don't race TCC.
             open_auto_open_stickies(app.handle(), &data_dir, &tracker);
+
+            let active_watcher =
+                start_watcher(app.handle().clone(), data_dir.clone(), tracker.clone()).ok();
+            app.manage(WatcherState(Arc::new(Mutex::new(active_watcher))));
 
             Ok(())
         })
@@ -1321,6 +1332,27 @@ mod tests {
         assert!(
             tray_fn_body.contains("spawn_blocking") || tray_fn_body.contains("thread::spawn"),
             "create_and_open_sticky_from_tray runs inside tray/shortcut event handlers and MUST spawn off the main thread to avoid deadlocking Windows WebView2"
+        );
+    }
+
+    #[test]
+    fn macos_bundle_declares_tcc_usage_descriptions_and_bundle_signing() {
+        let info_plist = include_str!("../Info.plist");
+        for key in [
+            "NSDocumentsFolderUsageDescription",
+            "NSDesktopFolderUsageDescription",
+            "NSDownloadsFolderUsageDescription",
+        ] {
+            assert!(
+                info_plist.contains(key),
+                "src-tauri/Info.plist must declare {key} for macOS TCC folder access"
+            );
+        }
+
+        let tauri_conf = include_str!("../tauri.conf.json");
+        assert!(
+            tauri_conf.contains("\"signingIdentity\""),
+            "src-tauri/tauri.conf.json must configure bundle.macOS.signingIdentity so Info.plist is bound into the app signature"
         );
     }
 }

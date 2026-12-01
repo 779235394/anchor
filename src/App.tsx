@@ -98,7 +98,7 @@ export function App() {
       void flushPendingWrites();
     };
     const onFocus = () => {
-      void handleExternalChange();
+      void handleExternalChange({ source: 'focus' });
       void checkForUpdatesIfStale();
     };
     document.addEventListener('visibilitychange', onVis);

@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(target_os = "windows")]
@@ -126,7 +127,36 @@ impl Drop for AskPassGuard {
     }
 }
 
-pub fn find_git_binary() -> Option<PathBuf> {
+/// Process-wide cache of discovered `(git_binary, git_version)` so repeated `run_git`
+/// and `get_git_status` calls don't spawn redundant `git --version` subprocesses.
+static CACHED_GIT_INFO: Mutex<Option<(PathBuf, String)>> = Mutex::new(None);
+
+/// Serializes `git` subprocess execution across threads so macOS TCC never receives
+/// overlapping concurrent folder-access prompts from parallel `git` processes.
+static GIT_CMD_LOCK: Mutex<()> = Mutex::new(());
+
+fn probe_git_version(bin: &Path) -> Option<String> {
+    let mut cmd = Command::new(bin);
+    cmd.arg("--version");
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+fn resolve_git_binary_and_version() -> Option<(PathBuf, String)> {
+    {
+        let guard = CACHED_GIT_INFO.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((ref path, ref ver)) = *guard {
+            if path.as_os_str() == "git" || path.is_file() {
+                return Some((path.clone(), ver.clone()));
+            }
+        }
+    }
+
     let candidates: Vec<PathBuf> = {
         #[cfg(target_os = "macos")]
         {
@@ -152,17 +182,17 @@ pub fn find_git_binary() -> Option<PathBuf> {
     };
 
     for bin in candidates {
-        let mut cmd = Command::new(&bin);
-        cmd.arg("--version");
-        #[cfg(target_os = "windows")]
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        if let Ok(out) = cmd.output() {
-            if out.status.success() {
-                return Some(bin);
-            }
+        if let Some(version) = probe_git_version(&bin) {
+            let mut guard = CACHED_GIT_INFO.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some((bin.clone(), version.clone()));
+            return Some((bin, version));
         }
     }
     None
+}
+
+pub fn find_git_binary() -> Option<PathBuf> {
+    resolve_git_binary_and_version().map(|(bin, _)| bin)
 }
 
 fn sanitize_error(raw: &str, token: &str) -> String {
@@ -204,6 +234,7 @@ fn run_git(cwd: Option<&Path>, args: &[&str], auth: Option<&GitAuth>) -> Result<
             .env("ANCHOR_GIT_TOKEN", effective_auth.token.trim());
     }
 
+    let _git_guard = GIT_CMD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let output = cmd
         .output()
         .map_err(|e| format!("Failed to execute git {:?}: {e}", args))?;
@@ -255,7 +286,7 @@ fn ensure_git_identity(data_dir: &Path) {
 }
 
 pub fn get_git_status(data_dir: &Path) -> GitStatus {
-    let Some(bin) = find_git_binary() else {
+    let Some((_bin, git_version)) = resolve_git_binary_and_version() else {
         return GitStatus {
             git_available: false,
             git_version: String::new(),
@@ -268,16 +299,6 @@ pub fn get_git_status(data_dir: &Path) -> GitStatus {
             recent_commits: vec![],
         };
     };
-
-    let mut v_cmd = Command::new(&bin);
-    v_cmd.arg("--version");
-    #[cfg(target_os = "windows")]
-    v_cmd.creation_flags(CREATE_NO_WINDOW);
-    let git_version = v_cmd
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default();
 
     let is_repo = data_dir.join(".git").exists()
         || run_git(Some(data_dir), &["rev-parse", "--is-inside-work-tree"], None)

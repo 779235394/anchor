@@ -36,8 +36,9 @@ import type {
   WorkspaceData,
 } from '@/domain/types';
 import { todayStr } from '@/domain/date';
+import { detectMacProtectedDataDir, type MacProtectedFolder } from '@/domain/focusSync';
 import { getDict } from '@/i18n';
-import { defaultStickyShortcut, isTauriRuntime, storageApi } from '@/services/storage';
+import { defaultStickyShortcut, isMacPlatform, isTauriRuntime, storageApi } from '@/services/storage';
 import { APP_VERSION, REPO_URL, WEBSITE_URL, formatBytesMb } from '@/services/updater';
 import { useWorkbenchStore } from '@/store/workbenchStore';
 import { SegmentedControl } from '@/components/SegmentedControl';
@@ -316,6 +317,21 @@ export function SettingsView() {
   const isGitMode = config.storageMode === 'git';
   const gitConfigured = isGitMode && !!gitStatus?.isRepo && !!(gitStatus.remoteUrl || gitRemoteUrl.trim());
   const gitBusy = gitSyncState === 'syncing' || testingGit || bindingGit;
+  const activeWorkspaceDir = isGitMode
+    ? config.gitDataDir || config.dataDir || ''
+    : config.localDataDir || config.dataDir || '';
+  const macProtectedFolder: MacProtectedFolder | null =
+    desktop && isMacPlatform() ? detectMacProtectedDataDir(activeWorkspaceDir) : null;
+  const macProtectedFolderLabel = macProtectedFolder
+    ? zh
+      ? {
+          Documents: '文稿 / Documents',
+          Desktop: '桌面 / Desktop',
+          Downloads: '下载 / Downloads',
+          iCloud: 'iCloud Drive',
+        }[macProtectedFolder]
+      : macProtectedFolder
+    : '';
 
   return (
     <div className="relative h-full flex flex-col overflow-hidden">
@@ -712,6 +728,27 @@ export function SettingsView() {
               >
                 {t.storageModeLocalGitOff}
               </div>
+              {macProtectedFolder && (
+                <div
+                  className="px-3.5 py-2.5 rounded-[10px] flex items-start gap-2.5 text-[12px] leading-relaxed"
+                  style={{
+                    background: 'var(--status-orange-soft)',
+                    border: '1px solid color-mix(in srgb, var(--status-orange) 22%, transparent)',
+                    color: 'var(--text-2)',
+                  }}
+                >
+                  <AlertCircle
+                    className="w-4 h-4 shrink-0 mt-0.5"
+                    style={{ color: 'var(--status-orange)' }}
+                  />
+                  <div className="space-y-0.5">
+                    <div className="font-medium" style={{ color: 'var(--status-orange)' }}>
+                      {t.macProtectedDirTitle(macProtectedFolderLabel)}
+                    </div>
+                    <div>{t.macProtectedDirDesc}</div>
+                  </div>
+                </div>
+              )}
             </div>
           ) : (
             <div
@@ -783,6 +820,28 @@ export function SettingsView() {
             >
               <AlertCircle className="w-4 h-4 shrink-0" />
               <span>{t.gitNotInstalled}</span>
+            </div>
+          )}
+
+          {macProtectedFolder && (
+            <div
+              className="px-3.5 py-2.5 rounded-[10px] flex items-start gap-2.5 text-[12px] leading-relaxed"
+              style={{
+                background: 'var(--status-orange-soft)',
+                border: '1px solid color-mix(in srgb, var(--status-orange) 22%, transparent)',
+                color: 'var(--text-2)',
+              }}
+            >
+              <AlertCircle
+                className="w-4 h-4 shrink-0 mt-0.5"
+                style={{ color: 'var(--status-orange)' }}
+              />
+              <div className="space-y-0.5">
+                <div className="font-medium" style={{ color: 'var(--status-orange)' }}>
+                  {t.macProtectedDirTitle(macProtectedFolderLabel)}
+                </div>
+                <div>{t.macProtectedDirDesc}</div>
+              </div>
             </div>
           )}
 

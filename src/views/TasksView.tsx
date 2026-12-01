@@ -871,8 +871,8 @@ export function TasksView() {
               </div>
             </div>
 
-            {/* Scrollable Detail Editor Body */}
-            <div className="flex-1 min-h-0 overflow-y-auto px-4 py-3 space-y-2.5">
+            {/* Full-Height Detail Editor Body */}
+            <div className="flex-1 min-h-0 flex flex-col overflow-y-auto px-4 py-3 gap-2.5">
               <TaskDetailContent task={selectedTask} />
             </div>
           </>

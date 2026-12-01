@@ -140,6 +140,17 @@ jobs:
           updaterJsonPreferNsis: true
           args: ${{ matrix.args }}
 
+      - name: Verify macOS Bundle Signature & Info.plist
+        if: matrix.platform == 'macos-latest'
+        run: |
+          APP_PATH="src-tauri/target/universal-apple-darwin/release/bundle/macos/Anchor.app"
+          codesign -dvvv --requirements - "$APP_PATH" 2>&1 | tee /tmp/codesign-check.txt
+          grep -q "Identifier=com.anchor.workbench" /tmp/codesign-check.txt
+          grep -q "Info.plist entries=" /tmp/codesign-check.txt
+          ! grep -q "Info.plist=not bound" /tmp/codesign-check.txt
+          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+          plutil -p "$APP_PATH/Contents/Info.plist" | grep -q "NSDocumentsFolderUsageDescription"
+
   publish:
     name: Publish Draft Release (All Platforms Ready)
     needs: release

@@ -62,7 +62,7 @@ export function InspectorDrawer({
         </button>
       </div>
 
-      <div className="flex-1 overflow-y-auto px-4 py-3 space-y-2.5 select-text">
+      <div className="flex-1 min-h-0 flex flex-col overflow-y-auto px-4 py-3 gap-2.5 select-text">
         {children}
       </div>
 

@@ -54,6 +54,8 @@ interface RichTextEditorProps {
   placeholder?: string;
   minHeight?: number;
   maxHeight?: number;
+  /** Stretch to fill remaining vertical flex height instead of capping at `maxHeight`. */
+  fillHeight?: boolean;
   submitOnEnter?: boolean;
   onSubmit?: () => void;
   onAddAttachment?: (att: Attachment) => void;
@@ -77,6 +79,7 @@ export function RichTextEditor({
   placeholder = '',
   minHeight = 68,
   maxHeight = 260,
+  fillHeight = false,
   submitOnEnter = false,
   onSubmit,
   onAddAttachment,
@@ -378,6 +381,8 @@ export function RichTextEditor({
         }
       }}
       className={`relative ${
+        fillHeight ? 'flex-1 min-h-0 flex flex-col' : ''
+      } ${
         variant === 'input'
           ? showToolbar
             ? 'rounded-[9px] border overflow-hidden ap-ease'
@@ -394,22 +399,30 @@ export function RichTextEditor({
                 borderColor: 'var(--hairline-soft)',
               }
             : undefined
-          : {
-              minHeight,
-              maxHeight,
-              overflowY: 'auto',
-            }
+          : fillHeight
+            ? {
+                minHeight,
+                overflowY: 'auto',
+              }
+            : {
+                minHeight,
+                maxHeight,
+                overflowY: 'auto',
+              }
       }
-      onClick={() => {
-        if (!showToolbar && editor && !editor.isFocused) {
-          editor.commands.focus();
+      onClick={(e) => {
+        if (!showToolbar && editor) {
+          const target = e.target as HTMLElement | null;
+          if (!target?.closest('.ProseMirror')) {
+            editor.commands.focus('end');
+          }
         }
       }}
     >
       {/* Permanent Compact Rich-Text Formatting Toolbar */}
       {showToolbar && editor && (
         <div
-          className={`flex flex-wrap items-center gap-0.5 ${
+          className={`shrink-0 flex flex-wrap items-center gap-0.5 ${
             variant === 'input' ? 'px-2 py-1.5' : 'pb-1.5 mb-1.5'
           }`}
           style={{
@@ -613,22 +626,33 @@ export function RichTextEditor({
 
       {showToolbar ? (
         <div
-          className={`ap-prose cursor-text ${variant === 'input' ? 'px-3 py-2' : ''}`}
-          style={{
-            minHeight,
-            maxHeight,
-            overflowY: 'auto',
-          }}
-          onClick={() => {
-            if (editor && !editor.isFocused) {
-              editor.commands.focus();
+          className={`ap-prose cursor-text ${fillHeight ? 'ap-prose-fill flex-1 min-h-0 flex flex-col' : ''} ${
+            variant === 'input' ? 'px-3 py-2' : ''
+          }`}
+          style={
+            fillHeight
+              ? {
+                  minHeight,
+                  overflowY: 'auto',
+                }
+              : {
+                  minHeight,
+                  maxHeight,
+                  overflowY: 'auto',
+                }
+          }
+          onClick={(e) => {
+            if (!editor) return;
+            const target = e.target as HTMLElement | null;
+            if (!target?.closest('.ProseMirror')) {
+              editor.commands.focus('end');
             }
           }}
         >
-          <EditorContent editor={editor} />
+          <EditorContent editor={editor} className={fillHeight ? 'flex-1 flex flex-col' : undefined} />
         </div>
       ) : (
-        <EditorContent editor={editor} />
+        <EditorContent editor={editor} className={fillHeight ? 'flex-1 flex flex-col' : undefined} />
       )}
 
       {/* Drag-Drop Apple Highlight Overlay */}

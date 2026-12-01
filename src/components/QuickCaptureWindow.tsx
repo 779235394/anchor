@@ -143,13 +143,23 @@ export function QuickCaptureWindow({ standalone = false, onClose }: QuickCapture
     root.lang = configObj.lang === 'en' ? 'en' : 'zh-CN';
   }, []);
 
+  const hydrateStandaloneTheme = useCallback(async () => {
+    if (!standalone) return;
+    try {
+      const latestCfg = await storageApi.getAppConfig();
+      setCfg(latestCfg);
+      applyThemeToDocument(latestCfg);
+      setMode(resolveInitialMode(latestCfg.quickCaptureDefaultMode));
+    } catch {
+      // ignore
+    }
+  }, [standalone, applyThemeToDocument]);
+
   const refreshStandaloneContext = useCallback(async () => {
     if (!standalone) return;
     try {
-      const [latestCfg, loaded] = await Promise.all([
-        storageApi.getAppConfig(),
-        storageApi.loadWorkspace(),
-      ]);
+      const latestCfg = await storageApi.getAppConfig();
+      const loaded = await storageApi.loadWorkspace();
       setCfg(latestCfg);
       applyThemeToDocument(latestCfg);
       setProjects(loaded.data.projects.filter(isActive));
@@ -167,7 +177,9 @@ export function QuickCaptureWindow({ standalone = false, onClose }: QuickCapture
       focusActiveInput(mode);
       return;
     }
-    void refreshStandaloneContext();
+    // Pre-warmed hidden window only syncs lightweight config on mount; defer workspace
+    // disk reads until the user actually invokes Quick Capture (`quick-capture://shown`).
+    void hydrateStandaloneTheme();
     let unlisten: (() => void) | null = null;
     void storageApi
       .onQuickCaptureShown(() => {
@@ -179,7 +191,7 @@ export function QuickCaptureWindow({ standalone = false, onClose }: QuickCapture
     return () => {
       unlisten?.();
     };
-  }, [standalone, refreshStandaloneContext]);
+  }, [standalone, hydrateStandaloneTheme, refreshStandaloneContext]);
 
   const dismiss = useCallback(() => {
     setLinkBarOpen(false);
