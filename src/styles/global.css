@@ -30,8 +30,12 @@
 
   html.ap-sticky-root,
   html.ap-sticky-root body,
-  html.ap-sticky-root #root {
+  html.ap-sticky-root #root,
+  html.ap-transparent-root,
+  html.ap-transparent-root body,
+  html.ap-transparent-root #root {
     background: transparent !important;
+    background-color: transparent !important;
     background-image: none !important;
   }
 

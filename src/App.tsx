@@ -7,6 +7,7 @@ import { CommandPalette } from '@/components/CommandPalette';
 import { QuickCaptureWindow } from '@/components/QuickCaptureWindow';
 import { UpdatePromptModal } from '@/components/UpdatePromptModal';
 import { MobileAccessModal } from '@/components/MobileAccessModal';
+import { PermissionPromptModal } from '@/components/PermissionPromptModal';
 import { ToastHost } from '@/components/Dialogs';
 import { AUTO_UPDATE_INTERVAL_MS } from '@/services/updater';
 import { isTauriRuntime } from '@/services/storage';
@@ -330,6 +331,7 @@ export function App() {
       )}
       <UpdatePromptModal />
       <MobileAccessModal />
+      <PermissionPromptModal />
       <ToastHost />
     </div>
   );

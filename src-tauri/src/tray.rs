@@ -9,6 +9,10 @@ pub const TRAY_ID: &str = "anchor-main-tray";
 const MENU_OPEN: &str = "tray-open";
 const MENU_QUICK_CAPTURE: &str = "tray-quick-capture";
 const MENU_NEW_STICKY: &str = "tray-new-sticky";
+const MENU_SCREENSHOT: &str = "tray-screenshot";
+const MENU_CLIPBOARD: &str = "tray-clipboard";
+const MENU_CLIPBOARD_PAUSE: &str = "tray-clipboard-pause";
+const MENU_CLOSE_ALL_PINS: &str = "tray-close-all-pins";
 const MENU_MOBILE: &str = "tray-mobile-access";
 const MENU_STATUS: &str = "tray-status";
 const MENU_QUIT: &str = "tray-quit";
@@ -17,6 +21,12 @@ pub struct TrayState {
     pub open_item: Mutex<Option<MenuItem<tauri::Wry>>>,
     pub quick_capture_item: Mutex<Option<MenuItem<tauri::Wry>>>,
     pub new_sticky_item: Mutex<Option<MenuItem<tauri::Wry>>>,
+    pub screenshot_item: Mutex<Option<MenuItem<tauri::Wry>>>,
+    pub clipboard_item: Mutex<Option<MenuItem<tauri::Wry>>>,
+    pub clipboard_pause_item: Mutex<Option<MenuItem<tauri::Wry>>>,
+    pub close_all_pins_item: Mutex<Option<MenuItem<tauri::Wry>>>,
+    pub clipboard_paused: Mutex<bool>,
+    pub open_pin_count: Mutex<usize>,
     pub mobile_item: Mutex<Option<MenuItem<tauri::Wry>>>,
     pub mobile_running: Mutex<bool>,
     pub lang: Mutex<String>,
@@ -48,6 +58,34 @@ pub fn setup_tray(app: &AppHandle<tauri::Wry>) -> Result<TrayState, Box<dyn std:
         true,
         None::<&str>,
     )?;
+    let screenshot_item = MenuItem::with_id(
+        app,
+        MENU_SCREENSHOT,
+        "区域截图",
+        true,
+        None::<&str>,
+    )?;
+    let clipboard_item = MenuItem::with_id(
+        app,
+        MENU_CLIPBOARD,
+        "剪贴板历史（晾衣绳）",
+        true,
+        None::<&str>,
+    )?;
+    let clipboard_pause_item = MenuItem::with_id(
+        app,
+        MENU_CLIPBOARD_PAUSE,
+        "暂停剪贴板记录",
+        true,
+        None::<&str>,
+    )?;
+    let close_all_pins_item = MenuItem::with_id(
+        app,
+        MENU_CLOSE_ALL_PINS,
+        "关闭全部屏幕贴图（0）",
+        false,
+        None::<&str>,
+    )?;
     let mobile_item = MenuItem::with_id(
         app,
         MENU_MOBILE,
@@ -56,6 +94,7 @@ pub fn setup_tray(app: &AppHandle<tauri::Wry>) -> Result<TrayState, Box<dyn std:
         None::<&str>,
     )?;
     let status_item = MenuItem::with_id(app, MENU_STATUS, "今日待办：0", false, None::<&str>)?;
+    let sep_tools = PredefinedMenuItem::separator(app)?;
     let sep = PredefinedMenuItem::separator(app)?;
     let quit_item = MenuItem::with_id(app, MENU_QUIT, "退出 Anchor", true, None::<&str>)?;
 
@@ -65,6 +104,11 @@ pub fn setup_tray(app: &AppHandle<tauri::Wry>) -> Result<TrayState, Box<dyn std:
             &open_item,
             &quick_capture_item,
             &new_sticky_item,
+            &sep_tools,
+            &screenshot_item,
+            &clipboard_item,
+            &clipboard_pause_item,
+            &close_all_pins_item,
             &mobile_item,
             &status_item,
             &sep,
@@ -95,6 +139,21 @@ pub fn setup_tray(app: &AppHandle<tauri::Wry>) -> Result<TrayState, Box<dyn std:
             }
             MENU_NEW_STICKY => {
                 crate::create_and_open_sticky_from_tray(app);
+            }
+            MENU_SCREENSHOT => {
+                crate::trigger_screenshot_from_shortcut(app);
+            }
+            MENU_CLIPBOARD => {
+                crate::trigger_clipboard_from_shortcut(app);
+            }
+            MENU_CLIPBOARD_PAUSE => {
+                if let Some(cb) = app.try_state::<std::sync::Arc<crate::clipboard_monitor::ClipboardRuntime>>() {
+                    let next = !cb.is_paused();
+                    cb.set_paused(app, next);
+                }
+            }
+            MENU_CLOSE_ALL_PINS => {
+                crate::close_all_screen_pins_from_tray(app);
             }
             MENU_MOBILE => {
                 if let Some(mobile) = app.try_state::<crate::mobile_server::MobileServerState>() {
@@ -141,12 +200,77 @@ pub fn setup_tray(app: &AppHandle<tauri::Wry>) -> Result<TrayState, Box<dyn std:
         open_item: Mutex::new(Some(open_item)),
         quick_capture_item: Mutex::new(Some(quick_capture_item)),
         new_sticky_item: Mutex::new(Some(new_sticky_item)),
+        screenshot_item: Mutex::new(Some(screenshot_item)),
+        clipboard_item: Mutex::new(Some(clipboard_item)),
+        clipboard_pause_item: Mutex::new(Some(clipboard_pause_item)),
+        close_all_pins_item: Mutex::new(Some(close_all_pins_item)),
+        clipboard_paused: Mutex::new(false),
+        open_pin_count: Mutex::new(0),
         mobile_item: Mutex::new(Some(mobile_item)),
         mobile_running: Mutex::new(false),
         lang: Mutex::new("zh".to_string()),
         status_item: Mutex::new(Some(status_item)),
         quit_item: Mutex::new(Some(quit_item)),
     })
+}
+
+fn format_clipboard_pause_label(paused: bool, en: bool) -> &'static str {
+    if paused {
+        if en {
+            "Resume Clipboard History"
+        } else {
+            "恢复剪贴板记录"
+        }
+    } else if en {
+        "Pause Clipboard History"
+    } else {
+        "暂停剪贴板记录"
+    }
+}
+
+fn format_close_pins_label(count: usize, en: bool) -> String {
+    if en {
+        format!("Close All Screen Pins ({count})")
+    } else {
+        format!("关闭全部屏幕贴图（{count}）")
+    }
+}
+
+pub fn update_tray_clipboard_paused(app: &AppHandle<tauri::Wry>, paused: bool) {
+    if let Some(state) = app.try_state::<TrayState>() {
+        if let Ok(mut guard) = state.clipboard_paused.lock() {
+            *guard = paused;
+        }
+        let en = state
+            .lang
+            .lock()
+            .map(|l| l.as_str() == "en")
+            .unwrap_or(false);
+        if let Ok(guard) = state.clipboard_pause_item.lock() {
+            if let Some(item) = guard.as_ref() {
+                let _ = item.set_text(format_clipboard_pause_label(paused, en));
+            }
+        }
+    }
+}
+
+pub fn update_tray_pin_count(app: &AppHandle<tauri::Wry>, count: usize) {
+    if let Some(state) = app.try_state::<TrayState>() {
+        if let Ok(mut guard) = state.open_pin_count.lock() {
+            *guard = count;
+        }
+        let en = state
+            .lang
+            .lock()
+            .map(|l| l.as_str() == "en")
+            .unwrap_or(false);
+        if let Ok(guard) = state.close_all_pins_item.lock() {
+            if let Some(item) = guard.as_ref() {
+                let _ = item.set_text(format_close_pins_label(count, en));
+                let _ = item.set_enabled(count > 0);
+            }
+        }
+    }
 }
 
 fn format_mobile_menu_label(running: bool, en: bool) -> &'static str {
@@ -190,6 +314,12 @@ pub fn update_tray_badge(app: &AppHandle<tauri::Wry>, open_today: usize, overdue
         "快捷记录（灵感 / 待办）"
     };
     let sticky_label = if en { "New Sticky Note" } else { "新建桌面便签" };
+    let screenshot_label = if en { "Area Screenshot" } else { "区域截图" };
+    let clipboard_label = if en {
+        "Clipboard History (Clothesline)"
+    } else {
+        "剪贴板历史（晾衣绳）"
+    };
     let quit_label = if en { "Quit Anchor" } else { "退出 Anchor" };
     let status_text = if en {
         if overdue > 0 {
@@ -225,6 +355,29 @@ pub fn update_tray_badge(app: &AppHandle<tauri::Wry>, open_today: usize, overdue
         if let Ok(guard) = state.new_sticky_item.lock() {
             if let Some(item) = guard.as_ref() {
                 let _ = item.set_text(sticky_label);
+            }
+        }
+        let cb_paused = state.clipboard_paused.lock().map(|v| *v).unwrap_or(false);
+        let pin_count = state.open_pin_count.lock().map(|v| *v).unwrap_or(0);
+        if let Ok(guard) = state.screenshot_item.lock() {
+            if let Some(item) = guard.as_ref() {
+                let _ = item.set_text(screenshot_label);
+            }
+        }
+        if let Ok(guard) = state.clipboard_item.lock() {
+            if let Some(item) = guard.as_ref() {
+                let _ = item.set_text(clipboard_label);
+            }
+        }
+        if let Ok(guard) = state.clipboard_pause_item.lock() {
+            if let Some(item) = guard.as_ref() {
+                let _ = item.set_text(format_clipboard_pause_label(cb_paused, en));
+            }
+        }
+        if let Ok(guard) = state.close_all_pins_item.lock() {
+            if let Some(item) = guard.as_ref() {
+                let _ = item.set_text(format_close_pins_label(pin_count, en));
+                let _ = item.set_enabled(pin_count > 0);
             }
         }
         if let Ok(guard) = state.mobile_item.lock() {

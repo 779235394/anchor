@@ -104,14 +104,14 @@ const ACTS: CinemaAct[] = [
     view: 'stickies',
     overlay: 'quick-capture',
     icon: Lightning,
-    zhTitle: '跨全屏悬浮速记岛与六色置顶便签',
-    enTitle: 'Fullscreen Quick Capture & six-tone stickies',
+    zhTitle: '跨全屏悬浮速记、置顶便签、剪贴板与智能截图',
+    enTitle: 'Fullscreen Quick Capture, Stickies, Clipboard & Screenshot',
     zhDesc:
-      '无论身处哪个全屏应用，按下 ⌥ Space 瞬间浮现 L4 速记浮岛；按下 ⌥⇧N 随时多开透明圆角桌面便签并逐张独立置顶。',
+      '四组全局热键覆盖高频桌面动作：⌥ Space 速记浮岛、⌥⇧N 六色置顶便签、⌥V 顶部自然悬链剪贴板（支持给图片命名秒搜），以及 ⌥⇧A 瞬时窗口智能截图与等比屏幕贴图。',
     enDesc:
-      'Summon an L4 capture island over fullscreen apps with ⌥ Space, or spawn borderless multi-color desktop stickies with ⌥⇧N.',
-    zhHint: 'macOS 原生 NSPanel 跨空间稳定置顶',
-    enHint: 'Native macOS NSPanel stays above fullscreen',
+      'Four fullscreen overlays at your fingertips: ⌥ Space quick capture, ⌥⇧N frosted stickies, ⌥V top clothesline clipboard with searchable image naming, and ⌥⇧A smart window screenshot pins.',
+    zhHint: 'macOS 原生 NSPanel 跨全屏稳定置顶，零延迟响应',
+    enHint: 'Native macOS NSPanel floats over fullscreen apps instantly',
     mobileImage: 'images/app-tasks-dark.jpg',
   },
   {

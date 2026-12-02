@@ -14,6 +14,7 @@ export type ThemeMode = 'system' | 'light' | 'dark';
 export type AccentColor = 'blue' | 'indigo' | 'teal' | 'graphite';
 export type Lang = 'zh' | 'en';
 export type QuickCaptureDefaultMode = 'last' | 'note' | 'task';
+export type ClipboardRetention = '24h' | '3d' | '7d' | '14d' | '30d' | 'session';
 export type ViewKey =
   | 'tasks'
   | 'kanban'
@@ -151,6 +152,13 @@ export interface AppConfig {
   quickCaptureDefaultMode: QuickCaptureDefaultMode;
   stickyShortcutEnabled: boolean;
   stickyShortcut: string;
+  clipboardEnabled?: boolean;
+  clipboardShortcut?: string;
+  clipboardRetention?: ClipboardRetention;
+  clipboardMaxSizeMb?: number;
+  clipboardIgnoredApps?: string[];
+  screenshotEnabled?: boolean;
+  screenshotShortcut?: string;
   gitRemoteUrl: string;
   gitBranch: string;
   gitAuthMode: GitAuthMode;

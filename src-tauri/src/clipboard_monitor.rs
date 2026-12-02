@@ -1,0 +1,606 @@
+use crate::clipboard_store::{
+    compute_sha256_hex, matches_ignored_app, now_millis, ClipboardItem, ClipboardStats,
+    ClipboardStore, SourceAppMeta,
+};
+use crate::permissions;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter, Manager};
+
+#[cfg(target_os = "macos")]
+use crate::clipboard_macos as platform;
+#[cfg(target_os = "windows")]
+use crate::clipboard_win as platform;
+
+pub const CLIPBOARD_WINDOW_LABEL: &str = "clipboard-clothesline";
+pub const CLIPBOARD_WINDOW_HEIGHT: f64 = 348.0;
+const SELF_WRITE_SUPPRESS_TTL: Duration = Duration::from_secs(2);
+
+#[derive(Debug)]
+pub enum ClipboardPayload {
+    Empty,
+    Skipped,
+    Text { text: String, source: SourceAppMeta },
+    Image { png_bytes: Vec<u8>, source: SourceAppMeta },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PasteClipboardResult {
+    pub copied: bool,
+    pub auto_pasted: bool,
+    pub needs_accessibility_permission: bool,
+    pub prompted_permission: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClipboardPolicy {
+    pub enabled: bool,
+    pub retention: String,
+    pub max_size_mb: u32,
+    pub ignored_apps: Vec<String>,
+}
+
+#[derive(Default)]
+struct SelfWriteGuard {
+    last: Option<(String, Instant)>,
+}
+
+impl SelfWriteGuard {
+    fn record(&mut self, hash: String, now: Instant) {
+        self.last = Some((hash, now));
+    }
+
+    fn should_suppress(&mut self, hash: &str, now: Instant) -> bool {
+        if let Some((ref saved, at)) = self.last {
+            if now.duration_since(at) <= SELF_WRITE_SUPPRESS_TTL {
+                if saved == hash {
+                    return true;
+                }
+            } else {
+                self.last = None;
+            }
+        }
+        false
+    }
+}
+
+pub struct ClipboardRuntime {
+    store: Mutex<ClipboardStore>,
+    policy: Mutex<ClipboardPolicy>,
+    paused: AtomicBool,
+    suppress_blur_hide: AtomicBool,
+    self_write: Mutex<SelfWriteGuard>,
+    accessibility_prompted: AtomicBool,
+    prev_target: Mutex<Option<isize>>,
+}
+
+impl ClipboardRuntime {
+    pub fn new(cache_dir: PathBuf, policy: ClipboardPolicy) -> Arc<Self> {
+        let mut store = ClipboardStore::open(cache_dir);
+        let _ = store.enforce_policy(&policy.retention, policy.max_size_mb, now_millis());
+        Arc::new(Self {
+            store: Mutex::new(store),
+            policy: Mutex::new(policy),
+            paused: AtomicBool::new(false),
+            suppress_blur_hide: AtomicBool::new(false),
+            self_write: Mutex::new(SelfWriteGuard::default()),
+            accessibility_prompted: AtomicBool::new(false),
+            prev_target: Mutex::new(None),
+        })
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
+    }
+
+    pub fn set_paused(&self, app: &AppHandle, paused: bool) -> bool {
+        self.paused.store(paused, Ordering::SeqCst);
+        let stats = self.stats();
+        self.broadcast_updated(app, &stats);
+        crate::tray::update_tray_clipboard_paused(app, paused);
+        paused
+    }
+
+    pub fn set_blur_hide_suppressed(&self, suppressed: bool) {
+        self.suppress_blur_hide.store(suppressed, Ordering::SeqCst);
+    }
+
+    pub fn is_blur_hide_suppressed(&self) -> bool {
+        self.suppress_blur_hide.load(Ordering::Relaxed)
+    }
+
+    pub fn list_items(&self) -> Vec<ClipboardItem> {
+        self.store.lock().unwrap().list_items()
+    }
+
+    pub fn get_item(&self, id: &str) -> Option<ClipboardItem> {
+        self.store.lock().unwrap().get_item(id)
+    }
+
+    pub fn read_asset_bytes(&self, rel_path: &str) -> Result<Vec<u8>, String> {
+        let path = self.store.lock().unwrap().resolve_asset_path(rel_path)?;
+        fs::read(&path).map_err(|e| format!("Failed to read clipboard asset: {e}"))
+    }
+
+    pub fn cache_dir(&self) -> PathBuf {
+        self.store.lock().unwrap().cache_dir().to_path_buf()
+    }
+
+    pub fn stats(&self) -> ClipboardStats {
+        let paused = self.is_paused();
+        self.store.lock().unwrap().stats(paused)
+    }
+
+    pub fn sync_policy(&self, app: &AppHandle, next: ClipboardPolicy) {
+        let retention = next.retention.clone();
+        let max_mb = next.max_size_mb;
+        {
+            let mut guard = self.policy.lock().unwrap();
+            *guard = next;
+        }
+        let removed = self
+            .store
+            .lock()
+            .unwrap()
+            .enforce_policy(&retention, max_mb, now_millis())
+            .unwrap_or(0);
+        if removed > 0 {
+            let stats = self.stats();
+            self.broadcast_updated(app, &stats);
+        }
+    }
+
+    pub fn enforce_current_policy(&self, app: &AppHandle) {
+        let (retention, max_mb) = {
+            let p = self.policy.lock().unwrap();
+            (p.retention.clone(), p.max_size_mb)
+        };
+        let removed = self
+            .store
+            .lock()
+            .unwrap()
+            .enforce_policy(&retention, max_mb, now_millis())
+            .unwrap_or(0);
+        if removed > 0 {
+            let stats = self.stats();
+            self.broadcast_updated(app, &stats);
+        }
+    }
+
+    pub fn on_app_exit(&self) {
+        let retention = self.policy.lock().unwrap().retention.clone();
+        if retention == "session" {
+            // Per ADR-023 & Q13: session exit clears non-favorite items while preserving favorites.
+            let _ = self.store.lock().unwrap().clear_history(false);
+        }
+    }
+
+    pub fn toggle_favorite(&self, app: &AppHandle, id: &str) -> Result<ClipboardItem, String> {
+        let updated = self.store.lock().unwrap().toggle_favorite(id)?;
+        let stats = self.stats();
+        self.broadcast_updated(app, &stats);
+        Ok(updated)
+    }
+
+    pub fn rename_item(
+        &self,
+        app: &AppHandle,
+        id: &str,
+        title: Option<String>,
+    ) -> Result<ClipboardItem, String> {
+        let updated = self.store.lock().unwrap().rename_item(id, title)?;
+        let stats = self.stats();
+        self.broadcast_updated(app, &stats);
+        Ok(updated)
+    }
+
+    pub fn delete_item(&self, app: &AppHandle, id: &str) -> Result<bool, String> {
+        let removed = self.store.lock().unwrap().delete_item(id)?;
+        if removed {
+            let stats = self.stats();
+            self.broadcast_updated(app, &stats);
+        }
+        Ok(removed)
+    }
+
+    pub fn clear_history(&self, app: &AppHandle, include_favorites: bool) -> Result<usize, String> {
+        let removed = self.store.lock().unwrap().clear_history(include_favorites)?;
+        let stats = self.stats();
+        self.broadcast_updated(app, &stats);
+        Ok(removed)
+    }
+
+    fn record_self_write_hash(&self, hash: String) {
+        self.self_write.lock().unwrap().record(hash, Instant::now());
+    }
+
+    fn is_self_write(&self, hash: &str) -> bool {
+        self.self_write
+            .lock()
+            .unwrap()
+            .should_suppress(hash, Instant::now())
+    }
+
+    fn broadcast_updated(&self, app: &AppHandle, stats: &ClipboardStats) {
+        let _ = app.emit_to(CLIPBOARD_WINDOW_LABEL, "clipboard://updated", stats);
+        let _ = app.emit_to("main", "clipboard://updated", stats);
+    }
+
+    /// Processes a newly detected OS clipboard change through the strict ADR-023 pipeline:
+    /// Enabled/Paused -> Privacy/File skip -> Ignored apps -> Size guard -> Self-write suppression -> Store & Enforce.
+    pub fn ingest_external_payload(&self, app: &AppHandle, payload: ClipboardPayload) {
+        if self.is_paused() {
+            return;
+        }
+        let policy = self.policy.lock().unwrap().clone();
+        if !policy.enabled {
+            return;
+        }
+
+        let now = now_millis();
+        let inserted = match payload {
+            ClipboardPayload::Empty | ClipboardPayload::Skipped => None,
+            ClipboardPayload::Text { text, source } => {
+                if matches_ignored_app(&policy.ignored_apps, &source.app_id, &source.app_name) {
+                    return;
+                }
+                let hash = compute_sha256_hex(text.as_bytes());
+                if self.is_self_write(&hash) {
+                    return;
+                }
+                let mut store = self.store.lock().unwrap();
+                let res = store.upsert_text(text, &source, now).ok().flatten();
+                if res.is_some() {
+                    let _ = store.enforce_policy(&policy.retention, policy.max_size_mb, now);
+                }
+                res
+            }
+            ClipboardPayload::Image { png_bytes, source } => {
+                if matches_ignored_app(&policy.ignored_apps, &source.app_id, &source.app_name) {
+                    return;
+                }
+                let hash = compute_sha256_hex(&png_bytes);
+                if self.is_self_write(&hash) {
+                    return;
+                }
+                let mut store = self.store.lock().unwrap();
+                let res = store.upsert_image(&png_bytes, &source, now).ok().flatten();
+                if res.is_some() {
+                    let _ = store.enforce_policy(&policy.retention, policy.max_size_mb, now);
+                }
+                res
+            }
+        };
+
+        if inserted.is_some() {
+            let stats = self.stats();
+            self.broadcast_updated(app, &stats);
+        }
+    }
+
+    /// Writes an Anchor screenshot image directly to OS clipboard AND clipboard history with
+    /// self-write suppression so it appears exactly once under "Anchor 截图".
+    pub fn record_anchor_screenshot_image(
+        &self,
+        app: &AppHandle,
+        png_bytes: &[u8],
+    ) -> Result<Option<ClipboardItem>, String> {
+        let hash = compute_sha256_hex(png_bytes);
+        self.record_self_write_hash(hash);
+        write_png_to_os_clipboard(png_bytes)?;
+
+        let policy = self.policy.lock().unwrap().clone();
+        if !policy.enabled || self.is_paused() {
+            return Ok(None);
+        }
+
+        let now = now_millis();
+        let item = {
+            let mut store = self.store.lock().unwrap();
+            let res = store.upsert_image(png_bytes, &SourceAppMeta::anchor_screenshot(), now)?;
+            if res.is_some() {
+                let _ = store.enforce_policy(&policy.retention, policy.max_size_mb, now);
+            }
+            res
+        };
+        if item.is_some() {
+            let stats = self.stats();
+            self.broadcast_updated(app, &stats);
+        }
+        Ok(item)
+    }
+
+    /// Writes an Anchor magnifier color hex (`#RRGGBB`) to OS clipboard & clipboard history.
+    pub fn record_anchor_screenshot_color(
+        &self,
+        app: &AppHandle,
+        hex_color: &str,
+    ) -> Result<Option<ClipboardItem>, String> {
+        let trimmed = hex_color.trim().to_string();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let hash = compute_sha256_hex(trimmed.as_bytes());
+        self.record_self_write_hash(hash);
+        write_text_to_os_clipboard(&trimmed)?;
+
+        let policy = self.policy.lock().unwrap().clone();
+        if !policy.enabled || self.is_paused() {
+            return Ok(None);
+        }
+
+        let now = now_millis();
+        let item = {
+            let mut store = self.store.lock().unwrap();
+            let res = store.upsert_text(trimmed, &SourceAppMeta::anchor_screenshot(), now)?;
+            if res.is_some() {
+                let _ = store.enforce_policy(&policy.retention, policy.max_size_mb, now);
+            }
+            res
+        };
+        if item.is_some() {
+            let stats = self.stats();
+            self.broadcast_updated(app, &stats);
+        }
+        Ok(item)
+    }
+
+    pub fn copy_item_to_os_clipboard(&self, app: &AppHandle, id: &str) -> Result<ClipboardItem, String> {
+        let item = self
+            .get_item(id)
+            .ok_or_else(|| "剪贴板条目不存在或已被清理".to_string())?;
+        self.write_item_to_os(&item)?;
+
+        let touched = self
+            .store
+            .lock()
+            .unwrap()
+            .touch_item_top(id, now_millis())?
+            .unwrap_or(item);
+        let stats = self.stats();
+        self.broadcast_updated(app, &stats);
+        Ok(touched)
+    }
+
+    fn write_item_to_os(&self, item: &ClipboardItem) -> Result<(), String> {
+        if item.kind == "image" {
+            let rel = item
+                .image_rel_path
+                .as_deref()
+                .ok_or_else(|| "图片缓存路径缺失".to_string())?;
+            let bytes = self.read_asset_bytes(rel)?;
+            self.record_self_write_hash(item.content_hash.clone());
+            write_png_to_os_clipboard(&bytes)?;
+        } else {
+            let text = item
+                .text
+                .as_deref()
+                .ok_or_else(|| "文本内容缺失".to_string())?;
+            self.record_self_write_hash(item.content_hash.clone());
+            write_text_to_os_clipboard(text)?;
+        }
+        Ok(())
+    }
+
+    pub fn paste_item_blocking(&self, app: &AppHandle, id: &str) -> Result<PasteClipboardResult, String> {
+        let _ = self.copy_item_to_os_clipboard(app, id)?;
+        self.set_blur_hide_suppressed(false);
+        hide_clothesline_window(app)?;
+
+        let target = *self.prev_target.lock().unwrap();
+        if let Some(target_id) = target {
+            reactivate_previous_target(target_id);
+        }
+
+        // Check Accessibility permission on macOS before synthesizing Cmd+V
+        if !permissions::check_accessibility_permission() {
+            let already_prompted = self.accessibility_prompted.swap(true, Ordering::SeqCst);
+            let prompted = !already_prompted;
+            if prompted {
+                let _ = permissions::request_accessibility_permission();
+            }
+            return Ok(PasteClipboardResult {
+                copied: true,
+                auto_pasted: false,
+                needs_accessibility_permission: true,
+                prompted_permission: prompted,
+            });
+        }
+
+        // Wait briefly for the previous app window to regain key focus before pasting
+        std::thread::sleep(Duration::from_millis(65));
+        let pasted = simulate_os_paste().is_ok();
+        Ok(PasteClipboardResult {
+            copied: true,
+            auto_pasted: pasted,
+            needs_accessibility_permission: false,
+            prompted_permission: false,
+        })
+    }
+
+    pub fn snapshot_focus_before_show(&self) {
+        if let Some(target) = snapshot_os_frontmost_target() {
+            *self.prev_target.lock().unwrap() = Some(target);
+        }
+    }
+
+    pub fn toggle_window(&self, app: &AppHandle) -> Result<(), String> {
+        let paused = self.is_paused();
+        let target_arc = app.state::<Arc<ClipboardRuntime>>().inner().clone();
+        toggle_os_clothesline_window(app, paused, move || {
+            target_arc.snapshot_focus_before_show();
+        })
+    }
+}
+
+pub fn write_text_to_os_clipboard(text: &str) -> Result<(), String> {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        platform::write_text_to_clipboard(text)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = text;
+        Err("Clipboard write unsupported on this platform".to_string())
+    }
+}
+
+pub fn write_png_to_os_clipboard(png_bytes: &[u8]) -> Result<(), String> {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        platform::write_png_to_clipboard(png_bytes)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = png_bytes;
+        Err("Clipboard image write unsupported on this platform".to_string())
+    }
+}
+
+fn snapshot_os_frontmost_target() -> Option<isize> {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        platform::snapshot_frontmost_target()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        None
+    }
+}
+
+fn reactivate_previous_target(target_id: isize) {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        platform::reactivate_target(target_id);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = target_id;
+    }
+}
+
+fn simulate_os_paste() -> Result<(), String> {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        platform::simulate_paste_shortcut()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        Err("Auto paste unsupported on this platform".to_string())
+    }
+}
+
+pub fn ensure_clothesline_window(app: &AppHandle) -> Result<(), String> {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        platform::ensure_clothesline_window(app).map(|_| ())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = app;
+        Ok(())
+    }
+}
+
+fn toggle_os_clothesline_window(
+    app: &AppHandle,
+    paused: bool,
+    on_before_show: impl FnOnce() + Send + 'static,
+) -> Result<(), String> {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        platform::toggle_clothesline_window(app, paused, on_before_show)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (app, paused, on_before_show);
+        Ok(())
+    }
+}
+
+pub fn hide_clothesline_window(app: &AppHandle) -> Result<(), String> {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        platform::hide_clothesline_window(app)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = app;
+        Ok(())
+    }
+}
+
+pub fn is_clothesline_visible(app: &AppHandle) -> bool {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        platform::is_clothesline_visible(app)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = app;
+        false
+    }
+}
+
+/// Starts OS clipboard listener & hourly retention cleanup background task.
+pub fn start_clipboard_background_tasks(app: AppHandle, runtime: Arc<ClipboardRuntime>) {
+    // 1. OS clipboard monitoring
+    #[cfg(target_os = "macos")]
+    {
+        let app_c = app.clone();
+        let rt_c = runtime.clone();
+        std::thread::spawn(move || {
+            // Initialize to current pasteboard changeCount so pre-existing clipboard contents on boot
+            // are not suddenly imported as brand-new copies.
+            let mut last_count = platform::current_change_count();
+            loop {
+                std::thread::sleep(Duration::from_millis(350));
+                let cur = platform::current_change_count();
+                if cur != last_count {
+                    last_count = cur;
+                    let payload = platform::read_system_clipboard();
+                    rt_c.ingest_external_payload(&app_c, payload);
+                }
+            }
+        });
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let app_c = app.clone();
+        let rt_c = runtime.clone();
+        platform::spawn_win_clipboard_listener(Box::new(move || {
+            let payload = platform::read_system_clipboard();
+            rt_c.ingest_external_payload(&app_c, payload);
+        }));
+    }
+
+    // 2. Hourly TTL / LRU cache sweep
+    let app_sweep = app;
+    let rt_sweep = runtime;
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(3600));
+        rt_sweep.enforce_current_policy(&app_sweep);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn self_write_guard_suppresses_matching_hash_within_two_seconds_only() {
+        let mut guard = SelfWriteGuard::default();
+        let t0 = Instant::now();
+        guard.record("abc123".to_string(), t0);
+
+        assert!(guard.should_suppress("abc123", t0 + Duration::from_millis(500)));
+        assert!(!guard.should_suppress("other", t0 + Duration::from_millis(500)));
+        assert!(!guard.should_suppress("abc123", t0 + Duration::from_secs(3)));
+    }
+}

@@ -1,14 +1,20 @@
 import { useState } from 'react';
 import { motion, useReducedMotion } from 'motion/react';
 import {
+  Camera,
   CheckCircle,
+  ClipboardText,
   ClockCounterClockwise,
   Command,
+  Crop,
   Image,
   Keyboard,
   MagnifyingGlass,
   Palette,
+  PencilSimple,
+  PushPin,
   ShieldCheck,
+  Star,
 } from '@phosphor-icons/react';
 import type { AccentKey, Lang, SiteCopy, ThemeMode } from '@/i18n/copy';
 import { SpecularCard } from './SpecularCard';
@@ -30,10 +36,52 @@ const ACCENT_SWATCHES: Array<{ key: AccentKey; color: string }> = [
 ];
 
 const SEARCH_CORPUS = [
-  { id: 's1', kindZh: '日程排期', kindEn: 'Schedule', zh: '十一月迭代排期与农历甘特', en: 'November sprint calendar & lunar view' },
-  { id: 's2', kindZh: '知识库', kindEn: 'Docs', zh: 'v1.0 白瓷与曜石玻璃设计规范.md', en: 'v1.0 Porcelain & Obsidian spec.md' },
+  { id: 's1', kindZh: '日程排期', kindEn: 'Schedule', zh: '十二月迭代排期与农历甘特', en: 'December sprint calendar & lunar view' },
+  { id: 's2', kindZh: '知识库', kindEn: 'Docs', zh: 'v1.1 悬链剪贴板与智能截图架构.md', en: 'v1.1 Clothesline & screenshot spec.md' },
   { id: 's3', kindZh: '附件', kindEn: 'PDF', zh: '架构评审报告导出 A4 矢量 PDF', en: 'Architecture review A4 vector PDF export' },
   { id: 's4', kindZh: '待办', kindEn: 'Task', zh: '校准 Git 同步记录级 LWW 合并用例', en: 'Verify Git record-level LWW merge suite' },
+];
+
+const CLOTHESLINE_DEMO_CARDS = [
+  {
+    id: 'c1',
+    kind: 'image' as const,
+    titleZh: '报销发票二维码',
+    titleEn: 'Invoice QR Code',
+    subZh: '图片 · 刚刚 · Anchor 截图',
+    subEn: 'Image · Just now · Anchor',
+    meta: '1280 × 720',
+    banner: '#2563EB',
+    favorite: true,
+    tilt: -3.2,
+    dropY: 8,
+  },
+  {
+    id: 'c2',
+    kind: 'color' as const,
+    titleZh: '品牌主色',
+    titleEn: 'Brand Accent',
+    subZh: '色值 · 2 分钟前 · Figma',
+    subEn: 'Color · 2m ago · Figma',
+    meta: '#0A84FF',
+    banner: '#7C3AED',
+    favorite: false,
+    tilt: 0,
+    dropY: 16,
+  },
+  {
+    id: 'c3',
+    kind: 'text' as const,
+    titleZh: '订单查询 API',
+    titleEn: 'Orders Query API',
+    subZh: '文本 · 5 分钟前 · IDEA',
+    subEn: 'Text · 5m ago · IDEA',
+    meta: 'GET /v2/orders?status=paid',
+    banner: '#E11D48',
+    favorite: true,
+    tilt: 3.2,
+    dropY: 8,
+  },
 ];
 
 export function FeatureBento({
@@ -46,6 +94,8 @@ export function FeatureBento({
 }: FeatureBentoProps) {
   const reduceMotion = useReducedMotion();
   const [query, setQuery] = useState('');
+  const [clipQuery, setClipQuery] = useState('');
+  const [shotStage, setShotStage] = useState<'window' | 'annotate' | 'pin'>('window');
   const [pasted, setPasted] = useState(false);
   const [snapshotVerified, setSnapshotVerified] = useState(false);
 
@@ -53,6 +103,12 @@ export function FeatureBento({
     const q = query.trim().toLowerCase();
     if (!q) return true;
     return `${item.zh} ${item.en} ${item.kindZh} ${item.kindEn}`.toLowerCase().includes(q);
+  });
+
+  const filteredClips = CLOTHESLINE_DEMO_CARDS.filter((c) => {
+    const q = clipQuery.trim().toLowerCase();
+    if (!q) return true;
+    return `${c.titleZh} ${c.titleEn} ${c.subZh} ${c.subEn} ${c.meta}`.toLowerCase().includes(q);
   });
 
   const bannerArt =
@@ -208,6 +264,275 @@ export function FeatureBento({
             </div>
           </motion.div>
 
+          {/* v1.1.0 Featured Row (7+5): Top Clothesline Clipboard + Instant Smart Window Screenshot */}
+          <motion.div
+            initial={reduceMotion ? false : { opacity: 0, y: 20 }}
+            whileInView={{ opacity: 1, y: 0 }}
+            viewport={{ once: true, amount: 0.2 }}
+            transition={{ duration: 0.48 }}
+            className="lg:col-span-7"
+          >
+            <SpecularCard className="site-glass-shell flex h-full flex-col justify-between rounded-[22px] border p-6">
+              <div>
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5">
+                    <ClipboardText size={20} weight="duotone" style={{ color: 'var(--accent)' }} />
+                    <h3 className="text-[18px] font-semibold" style={{ color: 'var(--text-1)' }}>
+                      {copy.bento.clotheslineTitle}
+                    </h3>
+                    <span
+                      className="rounded-full px-2 py-0.5 text-[10.5px] font-semibold"
+                      style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+                    >
+                      v1.1.0
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1">
+                    <kbd className="site-kbd">⌥</kbd>
+                    <kbd className="site-kbd">V</kbd>
+                  </div>
+                </div>
+                <p className="mt-2 text-[14px] leading-[1.6]" style={{ color: 'var(--text-2)' }}>
+                  {copy.bento.clotheslineDesc}
+                </p>
+              </div>
+
+              {/* Miniature Interactive Catenary Clothesline Demo */}
+              <div
+                className="site-card relative mt-4 overflow-hidden rounded-[16px] px-4 pt-3 pb-4"
+                style={{
+                  background:
+                    theme === 'dark'
+                      ? 'linear-gradient(180deg, rgba(15,23,42,0.58) 0%, rgba(15,23,42,0.22) 100%)'
+                      : 'linear-gradient(180deg, rgba(226,232,240,0.45) 0%, rgba(255,255,255,0.65) 100%)',
+                }}
+              >
+                {/* Mini Search Capsule */}
+                <div className="mx-auto mb-3 flex max-w-[340px] items-center gap-2 rounded-full border px-3 py-1 text-[12px]" style={{ background: 'var(--bg-card-solid)', borderColor: 'var(--hairline)' }}>
+                  <MagnifyingGlass size={13} style={{ color: 'var(--text-3)' }} />
+                  <input
+                    type="text"
+                    value={clipQuery}
+                    onChange={(e) => setClipQuery(e.target.value)}
+                    placeholder={copy.bento.clotheslinePlaceholder}
+                    aria-label={copy.bento.clotheslineTitle}
+                    className="w-full bg-transparent text-[12px] outline-none placeholder:text-[var(--text-3)]"
+                    style={{ color: 'var(--text-1)' }}
+                  />
+                  <span className="shrink-0 text-[10.5px]" style={{ color: 'var(--text-3)' }}>
+                    <PencilSimple size={12} />
+                  </span>
+                </div>
+
+                {/* Natural Catenary Rope SVG */}
+                <div className="relative pt-2">
+                  <svg
+                    viewBox="0 0 600 44"
+                    preserveAspectRatio="none"
+                    className="pointer-events-none absolute inset-x-0 top-0 h-11 w-full"
+                    aria-hidden="true"
+                  >
+                    <path
+                      d="M 0 10 Q 300 38 600 10"
+                      fill="none"
+                      stroke="rgba(30,20,10,0.32)"
+                      strokeWidth="4.2"
+                      strokeLinecap="round"
+                    />
+                    <path
+                      d="M 0 10 Q 300 38 600 10"
+                      fill="none"
+                      stroke="#d9ad7c"
+                      strokeWidth="2.8"
+                      strokeLinecap="round"
+                    />
+                  </svg>
+
+                  <div className="relative z-10 grid grid-cols-1 gap-3 pt-3 sm:grid-cols-3">
+                    {filteredClips.map((card) => (
+                      <div
+                        key={card.id}
+                        className="group flex flex-col items-center transition-transform duration-200 hover:-translate-y-1"
+                        style={{
+                          marginTop: card.dropY,
+                          transform: `rotate(${card.tilt}deg)`,
+                        }}
+                      >
+                        {/* Wooden / Gold Clothespin */}
+                        <div
+                          className="z-10 h-4 w-2.5 rounded-sm shadow"
+                          style={{
+                            marginBottom: -4,
+                            background: card.favorite
+                              ? 'linear-gradient(90deg, #d97706, #fbbf24, #b45309)'
+                              : 'linear-gradient(90deg, #b88454, #ecc698, #9c6a3d)',
+                          }}
+                        />
+                        <div
+                          className="w-full overflow-hidden rounded-[12px] border shadow-md"
+                          style={{
+                            background: 'var(--bg-card-solid)',
+                            borderColor: 'var(--hairline)',
+                          }}
+                        >
+                          <div
+                            className="flex items-center justify-between px-2.5 py-1.5 text-white"
+                            style={{ background: card.banner }}
+                          >
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1 text-[11.5px] font-semibold">
+                                <span className="truncate">
+                                  {lang === 'zh' ? card.titleZh : card.titleEn}
+                                </span>
+                                {card.favorite && (
+                                  <Star size={10} weight="fill" className="shrink-0 text-amber-200" />
+                                )}
+                              </div>
+                              <div className="truncate text-[9.5px] text-white/80">
+                                {lang === 'zh' ? card.subZh : card.subEn}
+                              </div>
+                            </div>
+                          </div>
+                          <div className="flex h-16 items-center justify-center px-2.5 py-2 text-center">
+                            {card.kind === 'image' ? (
+                              <div className="flex flex-col items-center gap-1">
+                                <div className="flex h-8 w-14 items-center justify-center rounded-md border border-dashed border-blue-400/50 bg-blue-500/10 text-blue-400">
+                                  <Camera size={16} weight="duotone" />
+                                </div>
+                                <span className="font-mono text-[9.5px]" style={{ color: 'var(--text-3)' }}>
+                                  {card.meta}
+                                </span>
+                              </div>
+                            ) : card.kind === 'color' ? (
+                              <div className="flex w-full flex-col items-center gap-1">
+                                <div className="h-7 w-full rounded-md" style={{ background: card.meta }} />
+                                <span className="font-mono text-[10px] font-semibold" style={{ color: 'var(--text-1)' }}>
+                                  {card.meta}
+                                </span>
+                              </div>
+                            ) : (
+                              <code className="line-clamp-2 font-mono text-[10.5px]" style={{ color: 'var(--text-2)' }}>
+                                {card.meta}
+                              </code>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                    {filteredClips.length === 0 && (
+                      <div className="col-span-3 py-8 text-center text-[12px]" style={{ color: 'var(--text-3)' }}>
+                        {lang === 'zh' ? '未匹配到演示卡片，试试清空搜索词' : 'No matching clip cards'}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </SpecularCard>
+          </motion.div>
+
+          <motion.div
+            initial={reduceMotion ? false : { opacity: 0, y: 20 }}
+            whileInView={{ opacity: 1, y: 0 }}
+            viewport={{ once: true, amount: 0.2 }}
+            transition={{ duration: 0.48, delay: 0.06 }}
+            className="site-card flex flex-col justify-between rounded-[22px] p-6 lg:col-span-5"
+          >
+            <div>
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Crop size={20} weight="duotone" style={{ color: 'var(--accent)' }} />
+                  <h3 className="text-[18px] font-semibold" style={{ color: 'var(--text-1)' }}>
+                    {copy.bento.screenshotTitle}
+                  </h3>
+                </div>
+                <div className="flex items-center gap-1">
+                  <kbd className="site-kbd">⌥</kbd>
+                  <kbd className="site-kbd">⇧</kbd>
+                  <kbd className="site-kbd">A</kbd>
+                </div>
+              </div>
+              <p className="mt-2 text-[14px] leading-[1.6]" style={{ color: 'var(--text-2)' }}>
+                {copy.bento.screenshotDesc}
+              </p>
+            </div>
+
+            {/* Interactive 3-Stage Screenshot Workflow Preview */}
+            <div className="mt-4 space-y-3">
+              <div className="grid grid-cols-3 gap-1.5 rounded-[12px] p-1" style={{ background: 'var(--bg-subtle)' }}>
+                {(
+                  [
+                    { id: 'window', zh: '窗口预选', en: 'Auto Snap' },
+                    { id: 'annotate', zh: '5 项标注', en: 'Annotate' },
+                    { id: 'pin', zh: '屏幕贴图', en: 'Screen Pin' },
+                  ] as const
+                ).map((step) => {
+                  const active = shotStage === step.id;
+                  return (
+                    <button
+                      key={step.id}
+                      type="button"
+                      onClick={() => setShotStage(step.id)}
+                      className="rounded-[9px] px-2 py-1.5 text-[12px] font-semibold transition-all cursor-pointer"
+                      style={{
+                        background: active ? 'var(--accent)' : 'transparent',
+                        color: active ? '#ffffff' : 'var(--text-2)',
+                      }}
+                    >
+                      {lang === 'zh' ? step.zh : step.en}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div
+                className="relative flex h-[142px] flex-col justify-between overflow-hidden rounded-[14px] border p-3.5"
+                style={{
+                  background: theme === 'dark' ? 'rgba(9, 13, 22, 0.85)' : 'rgba(241, 245, 249, 0.9)',
+                  borderColor: 'var(--accent)',
+                  boxShadow: '0 0 0 1px color-mix(in srgb, var(--accent) 30%, transparent)',
+                }}
+              >
+                <div className="flex items-center justify-between text-[11px]">
+                  <span
+                    className="inline-flex items-center gap-1.5 rounded-md px-2 py-0.5 font-mono text-[10.5px] font-semibold text-white"
+                    style={{ background: 'rgba(15, 23, 42, 0.88)' }}
+                  >
+                    {shotStage === 'window' && (lang === 'zh' ? 'Anchor · 1440 × 900' : 'Anchor · 1440 × 900')}
+                    {shotStage === 'annotate' && (lang === 'zh' ? '矩形 · 箭头 · 马赛克 · 文字 · 撤销' : 'Rect · Arrow · Mosaic · Text · Undo')}
+                    {shotStage === 'pin' && (lang === 'zh' ? '跨全屏等比贴图 · 125%' : 'Aspect-Locked Pin · 125%')}
+                  </span>
+                  <PushPin
+                    size={15}
+                    weight={shotStage === 'pin' ? 'fill' : 'duotone'}
+                    style={{ color: 'var(--accent)' }}
+                  />
+                </div>
+
+                <p className="text-[12.5px] leading-[1.6]" style={{ color: 'var(--text-1)' }}>
+                  {shotStage === 'window'
+                    ? lang === 'zh'
+                      ? '零编码 RGBA 毫秒冻结屏幕，首帧即高亮鼠标所在 App 窗口；单击锁定、双击秒复制、拖动无缝切换自由框选。'
+                      : 'Zero-encode RGBA capture highlights the App window under your cursor on frame 0. Click to lock, double-click to copy, or drag to crop.'
+                    : shotStage === 'annotate'
+                      ? lang === 'zh'
+                        ? '支持 8× 像素放大镜按 C 取色、3 档画笔涂抹马赛克，以及支持原地二次编辑、与保存成图零跳变对齐的中文文字标注。'
+                        : '8× pixel magnifier with C color pick, 3-size brush mosaic, and IME-safe re-editable text aligned to sub-pixel precision.'
+                      : lang === 'zh'
+                        ? '贴图悬浮于全屏应用之上且原生锁定宽高比绝不拉伸，滚轮 25%–400% 缩放与 4 档透明度，同时自动存入剪贴板随时再贴。'
+                        : 'Floats above fullscreen apps with native aspect-ratio lock, 25%–400% wheel zoom, 4 opacity presets, and automatic clipboard history sync.'}
+                </p>
+
+                <div className="flex items-center gap-2 font-mono text-[10.5px]" style={{ color: 'var(--text-3)' }}>
+                  <span>~53ms RGBA</span>
+                  <span>·</span>
+                  <span>{lang === 'zh' ? '零额外权限' : 'Zero Extra Perms'}</span>
+                  <span>·</span>
+                  <span>{lang === 'zh' ? '最多 10 张贴图' : 'Up to 10 Pins'}</span>
+                </div>
+              </div>
+            </div>
+          </motion.div>
+
           {/* Cell 3 (4 cols): Smart Paste Screenshot & Local Path */}
           <motion.div
             initial={reduceMotion ? false : { opacity: 0, y: 20 }}
@@ -294,7 +619,7 @@ export function FeatureBento({
             </div>
           </motion.div>
 
-          {/* Cell 5 (4 cols): Dual Global Hotkeys & Tray */}
+          {/* Cell 5 (4 cols): Four Global Hotkeys & Tray */}
           <motion.div
             initial={reduceMotion ? false : { opacity: 0, y: 20 }}
             whileInView={{ opacity: 1, y: 0 }}
@@ -312,32 +637,32 @@ export function FeatureBento({
               </p>
             </div>
 
-            <div className="mt-5 space-y-2">
-              <div
-                className="flex items-center justify-between rounded-[10px] px-3 py-2 text-[12px]"
-                style={{ background: 'var(--bg-subtle)' }}
-              >
-                <span style={{ color: 'var(--text-2)' }}>
-                  {lang === 'zh' ? '快捷灵感小窗' : 'Quick Capture'}
-                </span>
-                <span className="flex items-center gap-1">
-                  <kbd className="site-kbd">⌥</kbd>
-                  <kbd className="site-kbd">Space</kbd>
-                </span>
-              </div>
-              <div
-                className="flex items-center justify-between rounded-[10px] px-3 py-2 text-[12px]"
-                style={{ background: 'var(--bg-subtle)' }}
-              >
-                <span style={{ color: 'var(--text-2)' }}>
-                  {lang === 'zh' ? '新建置顶便签' : 'New Sticky'}
-                </span>
-                <span className="flex items-center gap-1">
-                  <kbd className="site-kbd">⌥</kbd>
-                  <kbd className="site-kbd">⇧</kbd>
-                  <kbd className="site-kbd">N</kbd>
-                </span>
-              </div>
+            <div className="mt-4 grid grid-cols-1 gap-1.5">
+              {(
+                [
+                  { zh: '快捷灵感小窗', en: 'Quick Capture', keys: ['⌥', 'Space'] },
+                  { zh: '新建置顶便签', en: 'New Sticky', keys: ['⌥', '⇧', 'N'] },
+                  { zh: '悬链剪贴板', en: 'Clipboard', keys: ['⌥', 'V'] },
+                  { zh: '智能区域截图', en: 'Screenshot', keys: ['⌥', '⇧', 'A'] },
+                ] as const
+              ).map((item) => (
+                <div
+                  key={item.en}
+                  className="flex items-center justify-between rounded-[10px] px-3 py-1.5 text-[12px]"
+                  style={{ background: 'var(--bg-subtle)' }}
+                >
+                  <span style={{ color: 'var(--text-2)' }}>
+                    {lang === 'zh' ? item.zh : item.en}
+                  </span>
+                  <span className="flex items-center gap-1">
+                    {item.keys.map((k) => (
+                      <kbd key={k} className="site-kbd">
+                        {k}
+                      </kbd>
+                    ))}
+                  </span>
+                </div>
+              ))}
             </div>
           </motion.div>
 

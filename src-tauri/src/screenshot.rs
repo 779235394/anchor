@@ -1,0 +1,1627 @@
+use crate::clipboard_monitor::{
+    hide_clothesline_window, is_clothesline_visible, ClipboardRuntime,
+};
+use crate::permissions;
+use chrono::Local;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri_plugin_dialog::DialogExt;
+use xcap::Monitor;
+
+pub const SCREENSHOT_OVERLAY_LABEL: &str = "screenshot-overlay";
+pub const SCREEN_PIN_LABEL_PREFIX: &str = "screenshot-pin-";
+pub const MAX_SCREEN_PINS: usize = 10;
+pub const MIN_PIN_OPACITY: f64 = 0.4;
+pub const MAX_PIN_OPACITY: f64 = 1.0;
+
+static SCREENSHOT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DetectedWindowRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenshotMonitorSession {
+    pub session_id: String,
+    pub monitor_x: f64,
+    pub monitor_y: f64,
+    pub logical_width: f64,
+    pub logical_height: f64,
+    pub physical_width: u32,
+    pub physical_height: u32,
+    pub scale_factor: f64,
+    #[serde(default)]
+    pub initial_cursor_x: f64,
+    #[serde(default)]
+    pub initial_cursor_y: f64,
+    #[serde(default)]
+    pub window_rects: Vec<DetectedWindowRect>,
+    #[serde(skip)]
+    pub physical_x: i32,
+    #[serde(skip)]
+    pub physical_y: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LogicalRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenPinMeta {
+    pub pin_id: String,
+    pub image_width: u32,
+    pub image_height: u32,
+    pub logical_width: f64,
+    pub logical_height: f64,
+    pub scale: f64,
+    pub opacity: f64,
+}
+
+struct ActiveCapture {
+    session: ScreenshotMonitorSession,
+    frame_rgba: Vec<u8>,
+    revealed: bool,
+}
+
+struct ActivePin {
+    meta: ScreenPinMeta,
+    file_path: PathBuf,
+}
+
+pub struct ScreenshotRuntime {
+    pins_dir: PathBuf,
+    active_capture: Mutex<Option<ActiveCapture>>,
+    active_pins: Mutex<HashMap<String, ActivePin>>,
+}
+
+impl ScreenshotRuntime {
+    pub fn new(pins_dir: PathBuf) -> Arc<Self> {
+        // Pins are strictly ephemeral per session (ADR-024): wipe any leftover temp files on boot.
+        let _ = fs::remove_dir_all(&pins_dir);
+        let _ = fs::create_dir_all(&pins_dir);
+        Arc::new(Self {
+            pins_dir,
+            active_capture: Mutex::new(None),
+            active_pins: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn get_session(&self) -> Option<ScreenshotMonitorSession> {
+        self.active_capture
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|c| c.session.clone())
+    }
+
+    pub fn read_frame_rgba(&self, session_id: &str) -> Result<Vec<u8>, String> {
+        let guard = self.active_capture.lock().unwrap();
+        let cap = guard
+            .as_ref()
+            .ok_or_else(|| "当前没有活动的截图会话".to_string())?;
+        if cap.session.session_id != session_id {
+            return Err("截图会话已过期".to_string());
+        }
+        Ok(cap.frame_rgba.clone())
+    }
+
+    pub fn clear_capture(&self) {
+        *self.active_capture.lock().unwrap() = None;
+    }
+
+    pub fn get_pin_meta(&self, pin_id: &str) -> Option<ScreenPinMeta> {
+        self.active_pins
+            .lock()
+            .unwrap()
+            .get(pin_id)
+            .map(|p| p.meta.clone())
+    }
+
+    pub fn read_pin_bytes(&self, pin_id: &str) -> Result<Vec<u8>, String> {
+        validate_pin_id(pin_id)?;
+        let path = self
+            .active_pins
+            .lock()
+            .unwrap()
+            .get(pin_id)
+            .map(|p| p.file_path.clone())
+            .ok_or_else(|| "屏幕贴图不存在或已关闭".to_string())?;
+        fs::read(&path).map_err(|e| format!("读取贴图原图失败：{e}"))
+    }
+
+    pub fn open_pin_count(&self) -> usize {
+        self.active_pins.lock().unwrap().len()
+    }
+
+    pub fn on_app_exit(&self) {
+        self.clear_capture();
+        self.active_pins.lock().unwrap().clear();
+        let _ = fs::remove_dir_all(&self.pins_dir);
+    }
+}
+
+pub fn pin_id_from_label(label: &str) -> Option<&str> {
+    label.strip_prefix(SCREEN_PIN_LABEL_PREFIX)
+}
+
+pub fn validate_pin_id(id: &str) -> Result<(), String> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return Err("无效的贴图 ID".to_string());
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(format!("非法贴图 ID：{id}"));
+    }
+    Ok(())
+}
+
+fn next_id(prefix: &str) -> String {
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let seq = SCREENSHOT_SEQ.fetch_add(1, Ordering::Relaxed) & 0xFFFF;
+    format!("{prefix}_{ms:x}_{seq:x}")
+}
+
+pub fn clamp_pin_opacity(val: f64) -> f64 {
+    if !val.is_finite() {
+        return 1.0;
+    }
+    val.clamp(MIN_PIN_OPACITY, MAX_PIN_OPACITY)
+}
+
+pub fn clamp_pin_dimensions_to_screen(
+    image_w: u32,
+    image_h: u32,
+    screen_w: f64,
+    screen_h: f64,
+    max_ratio: f64,
+) -> (f64, f64) {
+    let iw = (image_w.max(1)) as f64;
+    let ih = (image_h.max(1)) as f64;
+    let max_w = (screen_w * max_ratio).max(120.0);
+    let max_h = (screen_h * max_ratio).max(120.0);
+    let mut ratio = 1.0_f64.min(max_w / iw).min(max_h / ih);
+    let long_edge = iw.max(ih) * ratio;
+    if long_edge < 48.0 {
+        ratio = 48.0 / iw.max(ih);
+    }
+    (
+        (iw * ratio).round().max(1.0),
+        (ih * ratio).round().max(1.0),
+    )
+}
+
+/// Zero-dependency RFC 4648 base64 decoder for IPC PNG transfer.
+pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity((input.len() * 3) / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+
+    for byte in input.bytes() {
+        let val = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\r' | b'\n' | b' ' | b'\t' => continue,
+            _ => return Err("Invalid base64 character in PNG payload".to_string()),
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
+
+pub fn clip_window_rect_to_monitor(
+    win_x: f64,
+    win_y: f64,
+    win_w: f64,
+    win_h: f64,
+    mon_x: f64,
+    mon_y: f64,
+    mon_w: f64,
+    mon_h: f64,
+    title: Option<String>,
+) -> Option<DetectedWindowRect> {
+    if !win_w.is_finite() || !win_h.is_finite() || win_w < 28.0 || win_h < 28.0 {
+        return None;
+    }
+    let left = (win_x - mon_x).clamp(0.0, mon_w);
+    let top = (win_y - mon_y).clamp(0.0, mon_h);
+    let right = (win_x + win_w - mon_x).clamp(0.0, mon_w);
+    let bottom = (win_y + win_h - mon_y).clamp(0.0, mon_h);
+    let width = (right - left).round();
+    let height = (bottom - top).round();
+    if width < 28.0 || height < 28.0 {
+        return None;
+    }
+    Some(DetectedWindowRect {
+        x: left.round(),
+        y: top.round(),
+        width,
+        height,
+        title: title.filter(|s| !s.trim().is_empty()),
+    })
+}
+
+fn push_unique_window_rect(out: &mut Vec<DetectedWindowRect>, rect: DetectedWindowRect) {
+    if out.len() >= 64 {
+        return;
+    }
+    let duplicate = out.iter().any(|existing| {
+        (existing.x - rect.x).abs() < 2.0
+            && (existing.y - rect.y).abs() < 2.0
+            && (existing.width - rect.width).abs() < 2.0
+            && (existing.height - rect.height).abs() < 2.0
+    });
+    if !duplicate {
+        out.push(rect);
+    }
+}
+
+// ==================== PLATFORM CURSOR & PANEL HELPERS ====================
+
+#[cfg(target_os = "macos")]
+mod macos_capture {
+    use super::{
+        clamp_pin_opacity, clip_window_rect_to_monitor, push_unique_window_rect,
+        DetectedWindowRect, SCREENSHOT_OVERLAY_LABEL,
+    };
+    use objc2_app_kit::{
+        NSScreen, NSWindowAnimationBehavior, NSWindowCollectionBehavior, NSWindowStyleMask,
+    };
+    use objc2_foundation::NSString;
+    use std::ffi::{c_char, c_void, CStr};
+    use std::ptr;
+    use tauri::{AppHandle, Manager, WebviewWindow};
+    use tauri_nspanel::{tauri_panel, ManagerExt, PanelHandle, PanelLevel, WebviewWindowExt};
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct CgPoint {
+        x: f64,
+        y: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct CgSize {
+        width: f64,
+        height: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct CgRect {
+        origin: CgPoint,
+        size: CgSize,
+    }
+
+    const CG_WINDOW_LIST_ON_SCREEN_ONLY: u32 = 1 << 0;
+    const CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS: u32 = 1 << 4;
+    const CF_NUMBER_SINT32_TYPE: isize = 3;
+    const CF_NUMBER_FLOAT64_TYPE: isize = 6;
+    const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGEventCreate(source: *const c_void) -> *mut c_void;
+        fn CGEventGetLocation(event: *const c_void) -> CgPoint;
+        fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> *const c_void;
+        fn CGRectMakeWithDictionaryRepresentation(
+            dict: *const c_void,
+            rect: *mut CgRect,
+        ) -> bool;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFRelease(cf: *const c_void);
+        fn CFArrayGetCount(the_array: *const c_void) -> isize;
+        fn CFArrayGetValueAtIndex(the_array: *const c_void, idx: isize) -> *const c_void;
+        fn CFDictionaryGetValue(the_dict: *const c_void, key: *const c_void) -> *const c_void;
+        fn CFNumberGetValue(
+            number: *const c_void,
+            the_type: isize,
+            value_ptr: *mut c_void,
+        ) -> bool;
+        fn CFStringGetCString(
+            the_string: *const c_void,
+            buffer: *mut c_char,
+            buffer_size: isize,
+            encoding: u32,
+        ) -> bool;
+    }
+
+    unsafe fn cf_dict_i32(dict: *const c_void, key: &NSString) -> Option<i32> {
+        let key_ptr = (key as *const NSString).cast::<c_void>();
+        let val = CFDictionaryGetValue(dict, key_ptr);
+        if val.is_null() {
+            return None;
+        }
+        let mut out: i32 = 0;
+        if CFNumberGetValue(val, CF_NUMBER_SINT32_TYPE, (&mut out as *mut i32).cast()) {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    unsafe fn cf_dict_f64(dict: *const c_void, key: &NSString) -> Option<f64> {
+        let key_ptr = (key as *const NSString).cast::<c_void>();
+        let val = CFDictionaryGetValue(dict, key_ptr);
+        if val.is_null() {
+            return None;
+        }
+        let mut out: f64 = 0.0;
+        if CFNumberGetValue(val, CF_NUMBER_FLOAT64_TYPE, (&mut out as *mut f64).cast()) {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    unsafe fn cf_dict_string(dict: *const c_void, key: &NSString) -> Option<String> {
+        let key_ptr = (key as *const NSString).cast::<c_void>();
+        let val = CFDictionaryGetValue(dict, key_ptr);
+        if val.is_null() {
+            return None;
+        }
+        let mut buf = [0u8; 256];
+        if CFStringGetCString(
+            val,
+            buf.as_mut_ptr().cast::<c_char>(),
+            buf.len() as isize,
+            CF_STRING_ENCODING_UTF8,
+        ) {
+            let s = CStr::from_ptr(buf.as_ptr().cast::<c_char>())
+                .to_string_lossy()
+                .trim()
+                .to_string();
+            if s.is_empty() {
+                None
+            } else {
+                Some(s)
+            }
+        } else {
+            None
+        }
+    }
+
+    /// Collects visible App windows on the active monitor in exact front-to-back Z-order (< 1ms).
+    /// Zero extra permissions required beyond Screen Recording.
+    pub fn collect_visible_window_rects(
+        mon_x: f64,
+        mon_y: f64,
+        mon_w: f64,
+        mon_h: f64,
+    ) -> Vec<DetectedWindowRect> {
+        let mut out = Vec::new();
+        let my_pid = std::process::id() as i32;
+
+        let k_layer = NSString::from_str("kCGWindowLayer");
+        let k_alpha = NSString::from_str("kCGWindowAlpha");
+        let k_sharing = NSString::from_str("kCGWindowSharingState");
+        let k_bounds = NSString::from_str("kCGWindowBounds");
+        let k_owner = NSString::from_str("kCGWindowOwnerName");
+        let k_owner_pid = NSString::from_str("kCGWindowOwnerPID");
+        let k_name = NSString::from_str("kCGWindowName");
+
+        unsafe {
+            let arr = CGWindowListCopyWindowInfo(
+                CG_WINDOW_LIST_ON_SCREEN_ONLY | CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
+                0,
+            );
+            if arr.is_null() {
+                return out;
+            }
+            let count = CFArrayGetCount(arr);
+            for i in 0..count {
+                let dict = CFArrayGetValueAtIndex(arr, i);
+                if dict.is_null() {
+                    continue;
+                }
+                let layer = cf_dict_i32(dict, &k_layer).unwrap_or(-1);
+                let owner_pid = cf_dict_i32(dict, &k_owner_pid).unwrap_or(-1);
+                // Keep normal app windows (layer == 0) plus Anchor's own visible stickies/pins.
+                let allowed_layer = layer == 0 || (owner_pid == my_pid && layer > 0 && layer < 100);
+                if !allowed_layer {
+                    continue;
+                }
+                if cf_dict_i32(dict, &k_sharing).unwrap_or(1) == 0 {
+                    continue;
+                }
+                if cf_dict_f64(dict, &k_alpha).unwrap_or(1.0) <= 0.05 {
+                    continue;
+                }
+
+                let owner_name = cf_dict_string(dict, &k_owner);
+                if let Some(ref owner) = owner_name {
+                    if matches!(
+                        owner.as_str(),
+                        "Window Server" | "Dock" | "Spotlight" | "Notification Center" | "Control Center"
+                    ) {
+                        continue;
+                    }
+                }
+                if owner_pid == my_pid {
+                    if let Some(win_name) = cf_dict_string(dict, &k_name) {
+                        if win_name == "Anchor Screenshot" || win_name == "Anchor Clipboard" {
+                            continue;
+                        }
+                    }
+                }
+
+                let bounds_key = ((&*k_bounds) as *const NSString).cast::<c_void>();
+                let bounds_dict = CFDictionaryGetValue(dict, bounds_key);
+                if bounds_dict.is_null() {
+                    continue;
+                }
+                let mut cg_rect = CgRect::default();
+                if !CGRectMakeWithDictionaryRepresentation(bounds_dict, &mut cg_rect) {
+                    continue;
+                }
+
+                if let Some(clipped) = clip_window_rect_to_monitor(
+                    cg_rect.origin.x,
+                    cg_rect.origin.y,
+                    cg_rect.size.width,
+                    cg_rect.size.height,
+                    mon_x,
+                    mon_y,
+                    mon_w,
+                    mon_h,
+                    owner_name,
+                ) {
+                    push_unique_window_rect(&mut out, clipped);
+                }
+            }
+            CFRelease(arr);
+        }
+
+        out
+    }
+
+    tauri_panel! {
+        panel!(ScreenshotOverlayPanel {
+            config: {
+                can_become_key_window: true,
+                is_floating_panel: true
+            }
+        })
+    }
+
+    mod pin_panel_def {
+        use tauri_nspanel::tauri_panel;
+        tauri_panel! {
+            panel!(ScreenPinPanel {
+                config: {
+                    can_become_key_window: true,
+                    is_floating_panel: true
+                }
+            })
+        }
+    }
+    use pin_panel_def::ScreenPinPanel;
+
+    /// Returns the global CoreGraphics top-left cursor coordinates in logical points.
+    pub fn cursor_cg_point() -> (i32, i32) {
+        unsafe {
+            let ev = CGEventCreate(ptr::null());
+            if ev.is_null() {
+                return (0, 0);
+            }
+            let pt = CGEventGetLocation(ev);
+            CFRelease(ev);
+            (pt.x.round() as i32, pt.y.round() as i32)
+        }
+    }
+
+    fn primary_screen_height(mtm: MainThreadMarker) -> f64 {
+        NSScreen::screens(mtm)
+            .firstObject()
+            .map(|s| s.frame().size.height)
+            .unwrap_or(900.0)
+    }
+
+    /// Converts a CoreGraphics top-left logical rect `(x, y, w, h)` to AppKit bottom-left `NSRect`.
+    fn cg_rect_to_appkit(mtm: MainThreadMarker, x: f64, y: f64, w: f64, h: f64) -> NSRect {
+        let primary_h = primary_screen_height(mtm);
+        let appkit_y = primary_h - y - h;
+        NSRect::new(NSPoint::new(x, appkit_y), NSSize::new(w, h))
+    }
+
+    fn apply_overlay_panel_style(panel: &PanelHandle<tauri::Wry>) {
+        panel.set_floating_panel(true);
+        panel.set_hides_on_deactivate(false);
+        panel.set_works_when_modal(true);
+        panel.set_released_when_closed(false);
+        panel.set_transparent(true);
+        panel.set_has_shadow(false);
+        // Bug #6 fix: disable AppKit's default window-open scale/zoom animation so the frozen
+        // 1:1 desktop screenshot snaps in instantaneously with zero zoom-in bounce!
+        panel
+            .as_panel()
+            .setAnimationBehavior(NSWindowAnimationBehavior::None);
+        panel.as_panel().setMovable(false);
+        let _ = panel.add_style_mask(NSWindowStyleMask::NonactivatingPanel);
+        // ScreenSaver level (1000) floats above menu bar, Dock, and native fullscreen Spaces
+        // so the user can freely capture any region on the screen.
+        panel.set_level(PanelLevel::ScreenSaver.value());
+        panel.set_collection_behavior(
+            NSWindowCollectionBehavior::CanJoinAllSpaces
+                | NSWindowCollectionBehavior::FullScreenAuxiliary
+                | NSWindowCollectionBehavior::Stationary
+                | NSWindowCollectionBehavior::IgnoresCycle,
+        );
+    }
+
+    fn set_panel_frame_if_changed(panel: &PanelHandle<tauri::Wry>, rect: NSRect) {
+        let cur = panel.as_panel().frame();
+        let changed = (cur.origin.x - rect.origin.x).abs() > 0.5
+            || (cur.origin.y - rect.origin.y).abs() > 0.5
+            || (cur.size.width - rect.size.width).abs() > 0.5
+            || (cur.size.height - rect.size.height).abs() > 0.5;
+        if changed {
+            panel.as_panel().setFrame_display(rect, true);
+        }
+    }
+
+    pub fn prepare_overlay_hidden_on_main(
+        app: &AppHandle,
+        win: &WebviewWindow,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+    ) {
+        let panel = match app.get_webview_panel(SCREENSHOT_OVERLAY_LABEL) {
+            Ok(existing) => Some(existing),
+            Err(_) => win.to_panel::<ScreenshotOverlayPanel>().ok(),
+        };
+        if let Some(panel) = panel {
+            apply_overlay_panel_style(&panel);
+            if let Some(mtm) = MainThreadMarker::new() {
+                let rect = cg_rect_to_appkit(mtm, x, y, w, h);
+                set_panel_frame_if_changed(&panel, rect);
+            }
+        }
+    }
+
+    pub fn reveal_overlay_on_main(
+        app: &AppHandle,
+        win: &WebviewWindow,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+    ) {
+        let panel = match app.get_webview_panel(SCREENSHOT_OVERLAY_LABEL) {
+            Ok(existing) => Some(existing),
+            Err(_) => win.to_panel::<ScreenshotOverlayPanel>().ok(),
+        };
+        if let Some(panel) = panel {
+            apply_overlay_panel_style(&panel);
+            if let Some(mtm) = MainThreadMarker::new() {
+                let rect = cg_rect_to_appkit(mtm, x, y, w, h);
+                set_panel_frame_if_changed(&panel, rect);
+            }
+            panel.show_and_make_key();
+        } else {
+            let _ = win.show();
+            let _ = win.set_focus();
+        }
+    }
+
+    pub fn hide_overlay_on_main(app: &AppHandle) {
+        if let Ok(panel) = app.get_webview_panel(SCREENSHOT_OVERLAY_LABEL) {
+            panel
+                .as_panel()
+                .setAnimationBehavior(NSWindowAnimationBehavior::None);
+            panel.hide();
+        } else if let Some(win) = app.get_webview_window(SCREENSHOT_OVERLAY_LABEL) {
+            let _ = win.hide();
+        }
+    }
+
+    fn apply_pin_panel_style(panel: &PanelHandle<tauri::Wry>, opacity: f64) {
+        panel.set_floating_panel(true);
+        panel.set_hides_on_deactivate(false);
+        panel.set_works_when_modal(true);
+        panel.set_released_when_closed(false);
+        panel.set_transparent(true);
+        panel.set_has_shadow(true);
+        panel.set_alpha_value(clamp_pin_opacity(opacity));
+        panel
+            .as_panel()
+            .setAnimationBehavior(NSWindowAnimationBehavior::None);
+        let _ = panel.add_style_mask(NSWindowStyleMask::NonactivatingPanel);
+        panel.set_level(PanelLevel::Status.value());
+        panel.set_collection_behavior(
+            NSWindowCollectionBehavior::CanJoinAllSpaces
+                | NSWindowCollectionBehavior::FullScreenAuxiliary
+                | NSWindowCollectionBehavior::Stationary
+                | NSWindowCollectionBehavior::IgnoresCycle,
+        );
+    }
+
+    pub fn show_pin_on_main(
+        app: &AppHandle,
+        win: &WebviewWindow,
+        label: &str,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        opacity: f64,
+    ) {
+        let panel = match app.get_webview_panel(label) {
+            Ok(existing) => Some(existing),
+            Err(_) => win.to_panel::<ScreenPinPanel>().ok(),
+        };
+        if let Some(panel) = panel {
+            apply_pin_panel_style(&panel, opacity);
+            let safe_w = w.max(1.0);
+            let safe_h = h.max(1.0);
+            // Bug #7 fix: natively lock NSWindow content aspect ratio + proportional min size
+            // so edge/corner drag resizing ALWAYS scales the screenshot proportionally at 60fps!
+            panel
+                .as_panel()
+                .setContentAspectRatio(NSSize::new(safe_w, safe_h));
+            let long_edge = safe_w.max(safe_h);
+            let short_edge = safe_w.min(safe_h);
+            let min_scale = (64.0 / long_edge).max((24.0 / short_edge).min(1.0)).min(1.0);
+            panel.as_panel().setContentMinSize(NSSize::new(
+                (safe_w * min_scale).round().max(1.0),
+                (safe_h * min_scale).round().max(1.0),
+            ));
+            if let Some(mtm) = MainThreadMarker::new() {
+                let rect = cg_rect_to_appkit(mtm, x, y, safe_w, safe_h);
+                panel.as_panel().setFrame_display(rect, true);
+            }
+            panel.show_and_make_key();
+        } else {
+            let _ = win.show();
+            let _ = win.set_focus();
+        }
+    }
+
+    pub fn update_pin_opacity_on_main(app: &AppHandle, label: &str, opacity: f64) {
+        if let Ok(panel) = app.get_webview_panel(label) {
+            panel.set_alpha_value(clamp_pin_opacity(opacity));
+        }
+    }
+
+    pub fn destroy_pin_panel_on_main(app: &AppHandle, label: &str) {
+        // Same safe NSPanel teardown pattern as StickyNotePanel (restore Tao NSWindow before destroy).
+        let win_to_destroy = if let Ok(panel) = app.get_webview_panel(label) {
+            panel.hide();
+            let converted = panel.to_window();
+            drop(panel);
+            converted
+        } else {
+            app.get_webview_window(label)
+        };
+        if let Some(win) = win_to_destroy {
+            let _ = win.hide();
+            let _ = win.destroy();
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod win_capture {
+    use super::{clip_window_rect_to_monitor, push_unique_window_rect, DetectedWindowRect};
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+    pub fn cursor_physical_point() -> (i32, i32) {
+        unsafe {
+            let mut pt = POINT { x: 0, y: 0 };
+            if GetCursorPos(&mut pt) != 0 {
+                return (pt.x, pt.y);
+            }
+        }
+        (0, 0)
+    }
+
+    pub fn collect_visible_window_rects(
+        phys_x: i32,
+        phys_y: i32,
+        scale_factor: f64,
+        mon_w: f64,
+        mon_h: f64,
+    ) -> Vec<DetectedWindowRect> {
+        let mut out = Vec::new();
+        let sf = if scale_factor.is_finite() && scale_factor > 0.25 {
+            scale_factor
+        } else {
+            1.0
+        };
+        let Ok(windows) = xcap::Window::all() else {
+            return out;
+        };
+        for w in windows {
+            if w.is_minimized().unwrap_or(false) {
+                continue;
+            }
+            let Ok(wx) = w.x() else { continue };
+            let Ok(wy) = w.y() else { continue };
+            let Ok(ww) = w.width() else { continue };
+            let Ok(wh) = w.height() else { continue };
+            let title = w
+                .app_name()
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| w.title().ok().filter(|s| !s.trim().is_empty()));
+            if let Some(clipped) = clip_window_rect_to_monitor(
+                (wx - phys_x) as f64 / sf,
+                (wy - phys_y) as f64 / sf,
+                ww as f64 / sf,
+                wh as f64 / sf,
+                0.0,
+                0.0,
+                mon_w,
+                mon_h,
+                title,
+            ) {
+                push_unique_window_rect(&mut out, clipped);
+            }
+        }
+        out
+    }
+}
+
+fn find_cursor_monitor() -> Result<Monitor, String> {
+    #[cfg(target_os = "macos")]
+    let (cx, cy) = macos_capture::cursor_cg_point();
+    #[cfg(target_os = "windows")]
+    let (cx, cy) = win_capture::cursor_physical_point();
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let (cx, cy) = (0, 0);
+
+    if let Ok(mon) = Monitor::from_point(cx, cy) {
+        return Ok(mon);
+    }
+    let all = Monitor::all().map_err(|e| format!("无法枚举显示器：{e}"))?;
+    if let Some(primary) = all.iter().find(|m| m.is_primary().unwrap_or(false)) {
+        return Ok(primary.clone());
+    }
+    all.into_iter()
+        .next()
+        .ok_or_else(|| "未检测到可用显示器".to_string())
+}
+
+fn monitor_geometry(mon: &Monitor, phys_w: u32, phys_h: u32) -> ScreenshotMonitorSession {
+    let raw_sf = mon.scale_factor().unwrap_or(1.0) as f64;
+    let sf = if raw_sf.is_finite() && raw_sf > 0.25 {
+        raw_sf
+    } else {
+        1.0
+    };
+    let raw_x = mon.x().unwrap_or(0);
+    let raw_y = mon.y().unwrap_or(0);
+    let raw_w = mon.width().unwrap_or(phys_w);
+    let raw_h = mon.height().unwrap_or(phys_h);
+
+    #[cfg(target_os = "macos")]
+    let (mon_x, mon_y, log_w, log_h, phys_x, phys_y) = {
+        // On macOS, xcap::Monitor::x/y/width/height return CoreGraphics logical points.
+        let lw = if raw_w > 0 { raw_w as f64 } else { phys_w as f64 / sf };
+        let lh = if raw_h > 0 { raw_h as f64 } else { phys_h as f64 / sf };
+        (
+            raw_x as f64,
+            raw_y as f64,
+            lw,
+            lh,
+            (raw_x as f64 * sf).round() as i32,
+            (raw_y as f64 * sf).round() as i32,
+        )
+    };
+
+    #[cfg(not(target_os = "macos"))]
+    let (mon_x, mon_y, log_w, log_h, phys_x, phys_y) = {
+        // On Windows, xcap::Monitor::x/y/width/height return physical screen coordinates.
+        let lw = (phys_w as f64 / sf).max(1.0);
+        let lh = (phys_h as f64 / sf).max(1.0);
+        (
+            raw_x as f64 / sf,
+            raw_y as f64 / sf,
+            lw,
+            lh,
+            raw_x,
+            raw_y,
+        )
+    };
+
+    ScreenshotMonitorSession {
+        session_id: next_id("shot"),
+        monitor_x: mon_x,
+        monitor_y: mon_y,
+        logical_width: log_w,
+        logical_height: log_h,
+        physical_width: phys_w,
+        physical_height: phys_h,
+        scale_factor: sf,
+        initial_cursor_x: -100.0,
+        initial_cursor_y: -100.0,
+        window_rects: Vec::new(),
+        physical_x: phys_x,
+        physical_y: phys_y,
+    }
+}
+
+// ==================== SCREENSHOT OVERLAY FLOW ====================
+
+/// Pre-warms the hidden fullscreen screenshot overlay window on startup so triggering
+/// screenshot later has zero WebView cold-start flicker or viewport-resize zoom jump.
+pub fn ensure_screenshot_overlay_window(app: &AppHandle) -> Result<tauri::WebviewWindow, String> {
+    if let Some(existing) = app.get_webview_window(SCREENSHOT_OVERLAY_LABEL) {
+        return Ok(existing);
+    }
+    let (init_x, init_y, init_w, init_h) = match find_cursor_monitor() {
+        Ok(mon) => {
+            let raw_w = mon.width().unwrap_or(1440);
+            let raw_h = mon.height().unwrap_or(900);
+            let geom = monitor_geometry(&mon, raw_w, raw_h);
+            (geom.monitor_x, geom.monitor_y, geom.logical_width, geom.logical_height)
+        }
+        Err(_) => (0.0, 0.0, 1440.0, 900.0),
+    };
+    let win = WebviewWindowBuilder::new(
+        app,
+        SCREENSHOT_OVERLAY_LABEL,
+        WebviewUrl::App("index.html#screenshot-overlay".into()),
+    )
+    .title("Anchor Screenshot")
+    .inner_size(init_w.max(320.0), init_h.max(200.0))
+    .resizable(false)
+    .decorations(false)
+    .transparent(true)
+    .shadow(false)
+    .always_on_top(true)
+    .visible_on_all_workspaces(true)
+    .skip_taskbar(true)
+    .visible(false)
+    .build()
+    .map_err(|e| format!("创建截图遮罩窗口失败：{e}"))?;
+
+    #[cfg(target_os = "macos")]
+    {
+        let app_c = app.clone();
+        let win_c = win.clone();
+        let _ = app.run_on_main_thread(move || {
+            macos_capture::prepare_overlay_hidden_on_main(
+                &app_c, &win_c, init_x, init_y, init_w, init_h,
+            );
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (init_x, init_y);
+    }
+
+    Ok(win)
+}
+
+/// Reveals the positioned screenshot overlay ONLY once the frontend canvas has decoded &
+/// painted the fresh frozen screenshot frame (zero white/dark/stale-frame flash).
+pub fn reveal_screenshot_overlay(app: &AppHandle, session_id: &str) -> Result<(), String> {
+    let ss_rt = app
+        .try_state::<Arc<ScreenshotRuntime>>()
+        .ok_or_else(|| "ScreenshotRuntime not initialized".to_string())?;
+
+    let session_opt = {
+        let mut guard = ss_rt.active_capture.lock().unwrap();
+        if let Some(cap) = guard.as_mut() {
+            if cap.session.session_id == session_id && !cap.revealed {
+                cap.revealed = true;
+                Some(cap.session.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+
+    let Some(session) = session_opt else {
+        return Ok(());
+    };
+    let Some(win) = app.get_webview_window(SCREENSHOT_OVERLAY_LABEL) else {
+        return Ok(());
+    };
+
+    #[cfg(target_os = "macos")]
+    {
+        let app_c = app.clone();
+        let win_c = win.clone();
+        let (x, y, w, h) = (
+            session.monitor_x,
+            session.monitor_y,
+            session.logical_width,
+            session.logical_height,
+        );
+        let _ = app.run_on_main_thread(move || {
+            macos_capture::reveal_overlay_on_main(&app_c, &win_c, x, y, w, h);
+        });
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = win.set_always_on_top(true);
+        let _ = win.set_size(tauri::PhysicalSize::new(
+            session.physical_width,
+            session.physical_height,
+        ));
+        let _ = win.set_position(tauri::PhysicalPosition::new(
+            session.physical_x,
+            session.physical_y,
+        ));
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+
+    Ok(())
+}
+
+pub fn start_screenshot_blocking(
+    app: &AppHandle,
+) -> Result<Option<ScreenshotMonitorSession>, String> {
+    // 1. macOS Screen Recording TCC check -> directly invoke native OS prompt if ungranted!
+    if !permissions::check_screen_recording_permission() {
+        let _ = permissions::request_screen_recording_permission();
+        let _ = app.emit_to(
+            "main",
+            "macos://permission-required",
+            serde_json::json!({ "kind": "screen" }),
+        );
+        crate::tray::show_main_window(app);
+        return Ok(None);
+    }
+
+    // 2. Per Q12: Hide open clipboard clothesline before freezing the screen,
+    // while keeping desktop stickies and existing screen pins visible.
+    if is_clothesline_visible(app) {
+        let _ = hide_clothesline_window(app);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // 3. Locate active cursor monitor, capture raw RGBA frame, and snapshot visible Z-order window rects (< 2ms).
+    let mon = find_cursor_monitor()?;
+    let rgba = mon
+        .capture_image()
+        .map_err(|e| format!("截屏失败，请确认已授予屏幕录制权限：{e}"))?;
+    let (phys_w, phys_h) = rgba.dimensions();
+    let frame_rgba = rgba.into_raw();
+    let mut session = monitor_geometry(&mon, phys_w, phys_h);
+
+    #[cfg(target_os = "macos")]
+    {
+        let (cx, cy) = macos_capture::cursor_cg_point();
+        session.initial_cursor_x = (cx as f64 - session.monitor_x).clamp(0.0, session.logical_width);
+        session.initial_cursor_y = (cy as f64 - session.monitor_y).clamp(0.0, session.logical_height);
+        session.window_rects = macos_capture::collect_visible_window_rects(
+            session.monitor_x,
+            session.monitor_y,
+            session.logical_width,
+            session.logical_height,
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let (cx, cy) = win_capture::cursor_physical_point();
+        session.initial_cursor_x = ((cx - session.physical_x) as f64 / session.scale_factor)
+            .clamp(0.0, session.logical_width);
+        session.initial_cursor_y = ((cy - session.physical_y) as f64 / session.scale_factor)
+            .clamp(0.0, session.logical_height);
+        session.window_rects = win_capture::collect_visible_window_rects(
+            session.physical_x,
+            session.physical_y,
+            session.scale_factor,
+            session.logical_width,
+            session.logical_height,
+        );
+    }
+
+    let ss_rt = app
+        .try_state::<Arc<ScreenshotRuntime>>()
+        .ok_or_else(|| "ScreenshotRuntime not initialized".to_string())?;
+    *ss_rt.active_capture.lock().unwrap() = Some(ActiveCapture {
+        session: session.clone(),
+        frame_rgba,
+        revealed: false,
+    });
+
+    // 4. Synchronously position hidden pre-warmed overlay window to exact monitor bounds BEFORE
+    // emitting `screenshot://ready` so WKWebView already matches the target screen's logical size.
+    let win = ensure_screenshot_overlay_window(app)?;
+
+    #[cfg(target_os = "macos")]
+    {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let app_c = app.clone();
+        let win_c = win.clone();
+        let (x, y, w, h) = (
+            session.monitor_x,
+            session.monitor_y,
+            session.logical_width,
+            session.logical_height,
+        );
+        let _ = app.run_on_main_thread(move || {
+            macos_capture::prepare_overlay_hidden_on_main(&app_c, &win_c, x, y, w, h);
+            let _ = tx.send(());
+        });
+        let _ = rx.recv_timeout(Duration::from_millis(120));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = win.set_size(tauri::PhysicalSize::new(
+            session.physical_width,
+            session.physical_height,
+        ));
+        let _ = win.set_position(tauri::PhysicalPosition::new(
+            session.physical_x,
+            session.physical_y,
+        ));
+    }
+
+    // Emit ready event so frontend paints the frozen bitmap onto canvas and invokes `reveal_screenshot_overlay_cmd`.
+    let _ = app.emit_to(SCREENSHOT_OVERLAY_LABEL, "screenshot://ready", &session);
+
+    // Safety fallback: if pre-warmed WebView was still initializing, ensure reveal happens within 250ms.
+    let app_fallback = app.clone();
+    let sid_fallback = session.session_id.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(250));
+        let _ = reveal_screenshot_overlay(&app_fallback, &sid_fallback);
+    });
+
+    Ok(Some(session))
+}
+
+pub fn hide_screenshot_overlay(app: &AppHandle, clear_capture: bool) {
+    if clear_capture {
+        if let Some(ss_rt) = app.try_state::<Arc<ScreenshotRuntime>>() {
+            ss_rt.clear_capture();
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let app_c = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            macos_capture::hide_overlay_on_main(&app_c);
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Some(win) = app.get_webview_window(SCREENSHOT_OVERLAY_LABEL) {
+            let _ = win.hide();
+        }
+    }
+    if clear_capture {
+        let _ = app.emit_to(SCREENSHOT_OVERLAY_LABEL, "screenshot://cleared", ());
+    }
+}
+
+pub fn complete_screenshot_copy(app: &AppHandle, png_bytes: &[u8]) -> Result<(), String> {
+    let cb = app
+        .try_state::<Arc<ClipboardRuntime>>()
+        .ok_or_else(|| "ClipboardRuntime not initialized".to_string())?;
+    cb.record_anchor_screenshot_image(app, png_bytes)?;
+    hide_screenshot_overlay(app, true);
+    Ok(())
+}
+
+pub fn copy_screenshot_color(app: &AppHandle, hex_color: &str) -> Result<(), String> {
+    let cb = app
+        .try_state::<Arc<ClipboardRuntime>>()
+        .ok_or_else(|| "ClipboardRuntime not initialized".to_string())?;
+    cb.record_anchor_screenshot_color(app, hex_color)?;
+    hide_screenshot_overlay(app, true);
+    Ok(())
+}
+
+pub fn save_screenshot_file_blocking(
+    app: &AppHandle,
+    png_bytes: &[u8],
+) -> Result<Option<String>, String> {
+    // Hide fullscreen overlay BEFORE opening OS save dialog so the dialog is never covered.
+    hide_screenshot_overlay(app, true);
+    let default_name = format!(
+        "Anchor-Screenshot-{}.png",
+        Local::now().format("%Y%m%d-%H%M%S")
+    );
+    let picked = app
+        .dialog()
+        .file()
+        .set_file_name(&default_name)
+        .add_filter("PNG Image", &["png"])
+        .blocking_save_file();
+    let Some(dest) = picked else {
+        return Ok(None);
+    };
+    let mut dest_path = PathBuf::from(dest.to_string());
+    if dest_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| !e.eq_ignore_ascii_case("png"))
+        .unwrap_or(true)
+    {
+        dest_path.set_extension("png");
+    }
+    fs::write(&dest_path, png_bytes).map_err(|e| format!("保存截图失败：{e}"))?;
+    Ok(Some(dest_path.to_string_lossy().to_string()))
+}
+
+// ==================== SCREEN PIN (CROSS-FULLSCREEN FLOATING IMAGE) ====================
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_pin_window_blocking(
+    app: &AppHandle,
+    png_bytes: &[u8],
+    image_width: u32,
+    image_height: u32,
+    target_x_logical: f64,
+    target_y_logical: f64,
+    logical_width: f64,
+    logical_height: f64,
+    phys_pos_and_size: Option<(i32, i32, u32, u32)>,
+) -> Result<ScreenPinMeta, String> {
+    let ss_rt = app
+        .try_state::<Arc<ScreenshotRuntime>>()
+        .ok_or_else(|| "ScreenshotRuntime not initialized".to_string())?;
+
+    if ss_rt.open_pin_count() >= MAX_SCREEN_PINS {
+        return Err(format!(
+            "最多同时打开 {MAX_SCREEN_PINS} 张屏幕贴图，请先关闭旧贴图后再试"
+        ));
+    }
+
+    let pin_id = next_id("pin");
+    let label = format!("{SCREEN_PIN_LABEL_PREFIX}{pin_id}");
+    let _ = fs::create_dir_all(&ss_rt.pins_dir);
+    let file_path = ss_rt.pins_dir.join(format!("{pin_id}.png"));
+    fs::write(&file_path, png_bytes).map_err(|e| format!("写入贴图缓存失败：{e}"))?;
+
+    let w = logical_width.max(1.0);
+    let h = logical_height.max(1.0);
+    let meta = ScreenPinMeta {
+        pin_id: pin_id.clone(),
+        image_width: image_width.max(1),
+        image_height: image_height.max(1),
+        logical_width: w,
+        logical_height: h,
+        scale: 1.0,
+        opacity: 1.0,
+    };
+
+    ss_rt.active_pins.lock().unwrap().insert(
+        pin_id.clone(),
+        ActivePin {
+            meta: meta.clone(),
+            file_path,
+        },
+    );
+
+    let win = WebviewWindowBuilder::new(
+        app,
+        &label,
+        WebviewUrl::App(format!("index.html#screenshot-pin/{pin_id}").into()),
+    )
+    .title("Anchor Screen Pin")
+    .inner_size(w, h)
+    .resizable(true)
+    .decorations(false)
+    .transparent(true)
+    .shadow(true)
+    .always_on_top(true)
+    .visible_on_all_workspaces(true)
+    .skip_taskbar(true)
+    .visible(false)
+    .build()
+    .map_err(|e| {
+        ss_rt.active_pins.lock().unwrap().remove(&pin_id);
+        format!("创建屏幕贴图窗口失败：{e}")
+    })?;
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = phys_pos_and_size;
+        let app_c = app.clone();
+        let win_c = win.clone();
+        let label_c = label.clone();
+        let _ = app.run_on_main_thread(move || {
+            macos_capture::show_pin_on_main(
+                &app_c,
+                &win_c,
+                &label_c,
+                target_x_logical,
+                target_y_logical,
+                w,
+                h,
+                1.0,
+            );
+        });
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = win.set_always_on_top(true);
+        let _ = win.set_visible_on_all_workspaces(true);
+        if let Some((px, py, pw, ph)) = phys_pos_and_size {
+            let _ = win.set_size(tauri::PhysicalSize::new(pw.max(1), ph.max(1)));
+            let _ = win.set_position(tauri::PhysicalPosition::new(px, py));
+        } else {
+            let _ = win.set_size(tauri::LogicalSize::new(w, h));
+            let _ = win.set_position(tauri::LogicalPosition::new(target_x_logical, target_y_logical));
+        }
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+
+    crate::tray::update_tray_pin_count(app, ss_rt.open_pin_count());
+    Ok(meta)
+}
+
+/// Pins a freshly captured screenshot at its exact crop rect AND simultaneously copies it to
+/// the system clipboard & clipboard history so the user can always re-pin it later!
+pub fn pin_screenshot_blocking(
+    app: &AppHandle,
+    png_bytes: &[u8],
+    width: u32,
+    height: u32,
+    rect: LogicalRect,
+) -> Result<ScreenPinMeta, String> {
+    let ss_rt = app
+        .try_state::<Arc<ScreenshotRuntime>>()
+        .ok_or_else(|| "ScreenshotRuntime not initialized".to_string())?;
+    let session = ss_rt.get_session();
+
+    // 1. Simultaneously write to OS clipboard & clipboard history (per user requirement!)
+    if let Some(cb) = app.try_state::<Arc<ClipboardRuntime>>() {
+        let _ = cb.record_anchor_screenshot_image(app, png_bytes);
+    }
+
+    // 2. Compute exact proportional screen coordinates matching the user's crop selection
+    let aspect = (width.max(1) as f64) / (height.max(1) as f64);
+    let mut pin_w = rect.width.max(1.0);
+    let mut pin_h = (pin_w / aspect).max(1.0);
+    let long_edge = pin_w.max(pin_h);
+    if long_edge < 48.0 {
+        let up = 48.0 / long_edge;
+        pin_w = (pin_w * up).round();
+        pin_h = (pin_h * up).round();
+    }
+
+    let (tx, ty, phys_opt) = if let Some(s) = session {
+        let px = s.physical_x + (rect.x * s.scale_factor).round() as i32;
+        let py = s.physical_y + (rect.y * s.scale_factor).round() as i32;
+        let pw = (pin_w * s.scale_factor).round().max(1.0) as u32;
+        let ph = (pin_h * s.scale_factor).round().max(1.0) as u32;
+        (s.monitor_x + rect.x, s.monitor_y + rect.y, Some((px, py, pw, ph)))
+    } else {
+        (rect.x, rect.y, None)
+    };
+
+    let meta = spawn_pin_window_blocking(
+        app,
+        png_bytes,
+        width,
+        height,
+        tx,
+        ty,
+        pin_w,
+        pin_h,
+        phys_opt,
+    )?;
+
+    hide_screenshot_overlay(app, true);
+    Ok(meta)
+}
+
+/// Re-pins an existing image from Clipboard History onto the active cursor monitor,
+/// centered and clamped to <= 70% of screen size, WITHOUT duplicating it in clipboard history.
+pub fn pin_clipboard_image_blocking(app: &AppHandle, item_id: &str) -> Result<ScreenPinMeta, String> {
+    let cb = app
+        .try_state::<Arc<ClipboardRuntime>>()
+        .ok_or_else(|| "ClipboardRuntime not initialized".to_string())?;
+    let item = cb
+        .get_item(item_id)
+        .ok_or_else(|| "剪贴板图片条目不存在".to_string())?;
+    if item.kind != "image" {
+        return Err("仅图片类型的剪贴板卡片支持屏幕贴图".to_string());
+    }
+    let rel = item
+        .image_rel_path
+        .as_deref()
+        .ok_or_else(|| "剪贴板原图路径缺失".to_string())?;
+    let png_bytes = cb.read_asset_bytes(rel)?;
+    let img_w = item.image_width.unwrap_or(640);
+    let img_h = item.image_height.unwrap_or(480);
+
+    let _ = hide_clothesline_window(app);
+
+    // Determine active cursor screen logical dimensions
+    let (mon_x, mon_y, screen_w, screen_h, sf, phys_x, phys_y) = match find_cursor_monitor() {
+        Ok(mon) => {
+            let dummy = monitor_geometry(
+                &mon,
+                mon.width().unwrap_or(1440),
+                mon.height().unwrap_or(900),
+            );
+            (
+                dummy.monitor_x,
+                dummy.monitor_y,
+                dummy.logical_width,
+                dummy.logical_height,
+                dummy.scale_factor,
+                dummy.physical_x,
+                dummy.physical_y,
+            )
+        }
+        Err(_) => (0.0, 0.0, 1440.0, 900.0, 1.0, 0, 0),
+    };
+
+    // Convert physical image pixels into logical points while strictly preserving aspect ratio
+    let natural_log_w = (img_w as f64 / sf).round().max(1.0) as u32;
+    let natural_log_h = (img_h as f64 / sf).round().max(1.0) as u32;
+    let (pin_w, pin_h) = clamp_pin_dimensions_to_screen(natural_log_w, natural_log_h, screen_w, screen_h, 0.7);
+    let tx = mon_x + (screen_w - pin_w) / 2.0;
+    let ty = mon_y + (screen_h - pin_h) / 2.0;
+    let phys_opt = Some((
+        phys_x + (((screen_w - pin_w) / 2.0) * sf).round() as i32,
+        phys_y + (((screen_h - pin_h) / 2.0) * sf).round() as i32,
+        (pin_w * sf).round() as u32,
+        (pin_h * sf).round() as u32,
+    ));
+
+    spawn_pin_window_blocking(app, &png_bytes, img_w, img_h, tx, ty, pin_w, pin_h, phys_opt)
+}
+
+pub fn set_pin_opacity(app: &AppHandle, pin_id: &str, opacity: f64) -> Result<f64, String> {
+    validate_pin_id(pin_id)?;
+    let clamped = clamp_pin_opacity(opacity);
+    if let Some(ss_rt) = app.try_state::<Arc<ScreenshotRuntime>>() {
+        if let Some(entry) = ss_rt.active_pins.lock().unwrap().get_mut(pin_id) {
+            entry.meta.opacity = clamped;
+        }
+    }
+    let label = format!("{SCREEN_PIN_LABEL_PREFIX}{pin_id}");
+    #[cfg(target_os = "macos")]
+    {
+        let app_c = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            macos_capture::update_pin_opacity_on_main(&app_c, &label, clamped);
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = label;
+    }
+    Ok(clamped)
+}
+
+pub fn close_pin_window(app: &AppHandle, pin_id: &str) -> Result<(), String> {
+    validate_pin_id(pin_id)?;
+    let label = format!("{SCREEN_PIN_LABEL_PREFIX}{pin_id}");
+    let remaining = if let Some(ss_rt) = app.try_state::<Arc<ScreenshotRuntime>>() {
+        let removed = ss_rt.active_pins.lock().unwrap().remove(pin_id);
+        if let Some(entry) = removed {
+            let _ = fs::remove_file(entry.file_path);
+        }
+        ss_rt.open_pin_count()
+    } else {
+        0
+    };
+
+    #[cfg(target_os = "macos")]
+    {
+        let app_c = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            macos_capture::destroy_pin_panel_on_main(&app_c, &label);
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Some(win) = app.get_webview_window(&label) {
+            let _ = win.hide();
+            let _ = win.destroy();
+        }
+    }
+
+    crate::tray::update_tray_pin_count(app, remaining);
+    Ok(())
+}
+
+pub fn close_all_pin_windows(app: &AppHandle) {
+    let ids: Vec<String> = app
+        .try_state::<Arc<ScreenshotRuntime>>()
+        .map(|rt| rt.active_pins.lock().unwrap().keys().cloned().collect())
+        .unwrap_or_default();
+    for id in ids {
+        let _ = close_pin_window(app, &id);
+    }
+}
+
+pub fn copy_pin_image(app: &AppHandle, pin_id: &str) -> Result<(), String> {
+    let ss_rt = app
+        .try_state::<Arc<ScreenshotRuntime>>()
+        .ok_or_else(|| "ScreenshotRuntime not initialized".to_string())?;
+    let bytes = ss_rt.read_pin_bytes(pin_id)?;
+    let cb = app
+        .try_state::<Arc<ClipboardRuntime>>()
+        .ok_or_else(|| "ClipboardRuntime not initialized".to_string())?;
+    cb.record_anchor_screenshot_image(app, &bytes)?;
+    Ok(())
+}
+
+pub fn save_pin_image_blocking(app: &AppHandle, pin_id: &str) -> Result<Option<String>, String> {
+    let ss_rt = app
+        .try_state::<Arc<ScreenshotRuntime>>()
+        .ok_or_else(|| "ScreenshotRuntime not initialized".to_string())?;
+    let bytes = ss_rt.read_pin_bytes(pin_id)?;
+    let default_name = format!("Anchor-Pin-{}.png", Local::now().format("%Y%m%d-%H%M%S"));
+    let picked = app
+        .dialog()
+        .file()
+        .set_file_name(&default_name)
+        .add_filter("PNG Image", &["png"])
+        .blocking_save_file();
+    let Some(dest) = picked else {
+        return Ok(None);
+    };
+    let mut dest_path = PathBuf::from(dest.to_string());
+    if dest_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| !e.eq_ignore_ascii_case("png"))
+        .unwrap_or(true)
+    {
+        dest_path.set_extension("png");
+    }
+    fs::write(&dest_path, &bytes).map_err(|e| format!("保存贴图失败：{e}"))?;
+    Ok(Some(dest_path.to_string_lossy().to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_standard_base64_payloads() {
+        assert_eq!(decode_base64("SGVsbG8sIEFuY2hvciE=").unwrap(), b"Hello, Anchor!");
+        assert_eq!(decode_base64("YWJj").unwrap(), b"abc");
+        assert!(decode_base64("!!!invalid!!!").is_err());
+    }
+
+    #[test]
+    fn clamps_large_clipboard_pin_to_70_percent_while_preserving_small_images() {
+        assert_eq!(
+            clamp_pin_dimensions_to_screen(400, 300, 1440.0, 900.0, 0.7),
+            (400.0, 300.0)
+        );
+        let (w, h) = clamp_pin_dimensions_to_screen(2880, 1800, 1440.0, 900.0, 0.7);
+        assert!(w <= (1440.0_f64 * 0.7).round());
+        assert!(h <= (900.0_f64 * 0.7).round());
+        assert!((w / h - 1.6).abs() < 0.05);
+    }
+
+    #[test]
+    fn validates_pin_ids_strictly() {
+        assert!(validate_pin_id("pin_1234_abc").is_ok());
+        assert!(validate_pin_id("../evil").is_err());
+        assert!(validate_pin_id("").is_err());
+    }
+
+    #[test]
+    fn reads_raw_rgba_frame_for_active_session_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = ScreenshotRuntime::new(dir.path().join("pins"));
+        let sample_rgba = vec![10u8, 20, 30, 255, 40, 50, 60, 255];
+        *rt.active_capture.lock().unwrap() = Some(ActiveCapture {
+            session: ScreenshotMonitorSession {
+                session_id: "shot_test_1".to_string(),
+                monitor_x: 0.0,
+                monitor_y: 0.0,
+                logical_width: 2.0,
+                logical_height: 1.0,
+                physical_width: 2,
+                physical_height: 1,
+                scale_factor: 1.0,
+                initial_cursor_x: 0.0,
+                initial_cursor_y: 0.0,
+                window_rects: Vec::new(),
+                physical_x: 0,
+                physical_y: 0,
+            },
+            frame_rgba: sample_rgba.clone(),
+            revealed: false,
+        });
+
+        assert_eq!(rt.read_frame_rgba("shot_test_1").unwrap(), sample_rgba);
+        assert!(rt.read_frame_rgba("shot_stale").is_err());
+        rt.clear_capture();
+        assert!(rt.read_frame_rgba("shot_test_1").is_err());
+    }
+
+    #[test]
+    fn clips_and_dedupes_detected_window_rects_for_monitor() {
+        // Window overlapping left/top edge of monitor (1440x900 at origin 0,0) gets clipped cleanly
+        let clipped = clip_window_rect_to_monitor(
+            -50.0,
+            -20.0,
+            600.0,
+            400.0,
+            0.0,
+            0.0,
+            1440.0,
+            900.0,
+            Some("Chrome".into()),
+        )
+        .unwrap();
+        assert_eq!(clipped.x, 0.0);
+        assert_eq!(clipped.y, 0.0);
+        assert_eq!(clipped.width, 550.0);
+        assert_eq!(clipped.height, 380.0);
+        assert_eq!(clipped.title.as_deref(), Some("Chrome"));
+
+        // Off-monitor window returns None
+        assert!(
+            clip_window_rect_to_monitor(2000.0, 100.0, 500.0, 400.0, 0.0, 0.0, 1440.0, 900.0, None)
+                .is_none()
+        );
+        // Tiny tracking window (< 28px) returns None
+        assert!(
+            clip_window_rect_to_monitor(100.0, 100.0, 20.0, 20.0, 0.0, 0.0, 1440.0, 900.0, None)
+                .is_none()
+        );
+
+        // Deduplicates near-identical rects while preserving Z-order
+        let mut rects = Vec::new();
+        push_unique_window_rect(&mut rects, clipped.clone());
+        push_unique_window_rect(
+            &mut rects,
+            DetectedWindowRect {
+                x: 0.5,
+                y: 0.5,
+                width: 550.0,
+                height: 380.0,
+                title: Some("Chrome Shadow".into()),
+            },
+        );
+        assert_eq!(rects.len(), 1);
+    }
+}

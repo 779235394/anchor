@@ -48,6 +48,25 @@ fn default_quick_capture_mode() -> String {
 pub fn default_sticky_shortcut() -> String {
     "Alt+Shift+N".to_string()
 }
+pub fn default_clipboard_shortcut() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        "Alt+V".to_string()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        "Alt+Shift+V".to_string()
+    }
+}
+pub fn default_clipboard_retention() -> String {
+    "7d".to_string()
+}
+pub fn default_clipboard_max_size_mb() -> u32 {
+    500
+}
+pub fn default_screenshot_shortcut() -> String {
+    "Alt+Shift+A".to_string()
+}
 fn default_mobile_auto_stop_minutes() -> u32 {
     120
 }
@@ -80,6 +99,20 @@ pub struct AppConfig {
     pub sticky_shortcut_enabled: bool,
     #[serde(default = "default_sticky_shortcut")]
     pub sticky_shortcut: String,
+    #[serde(default = "default_true")]
+    pub clipboard_enabled: bool,
+    #[serde(default = "default_clipboard_shortcut")]
+    pub clipboard_shortcut: String,
+    #[serde(default = "default_clipboard_retention")]
+    pub clipboard_retention: String,
+    #[serde(default = "default_clipboard_max_size_mb")]
+    pub clipboard_max_size_mb: u32,
+    #[serde(default)]
+    pub clipboard_ignored_apps: Vec<String>,
+    #[serde(default = "default_true")]
+    pub screenshot_enabled: bool,
+    #[serde(default = "default_screenshot_shortcut")]
+    pub screenshot_shortcut: String,
     #[serde(default)]
     pub git_remote_url: String,
     #[serde(default = "default_branch")]
@@ -135,6 +168,13 @@ impl AppConfig {
             quick_capture_default_mode: "last".to_string(),
             sticky_shortcut_enabled: true,
             sticky_shortcut: default_sticky_shortcut(),
+            clipboard_enabled: true,
+            clipboard_shortcut: default_clipboard_shortcut(),
+            clipboard_retention: default_clipboard_retention(),
+            clipboard_max_size_mb: default_clipboard_max_size_mb(),
+            clipboard_ignored_apps: Vec::new(),
+            screenshot_enabled: true,
+            screenshot_shortcut: default_screenshot_shortcut(),
             git_remote_url: String::new(),
             git_branch: "main".to_string(),
             git_auth_mode: "system".to_string(),

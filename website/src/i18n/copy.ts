@@ -7,7 +7,7 @@ export const REPO_SLUG = '779235394/anchor';
 export const REPO_URL = `https://github.com/${REPO_SLUG}`;
 export const RELEASES_URL = `${REPO_URL}/releases`;
 export const CHANGELOG_URL = `${REPO_URL}/blob/main/CHANGELOG.md`;
-export const FALLBACK_VERSION = '1.0.1';
+export const FALLBACK_VERSION = '1.1.0';
 
 export interface SiteCopy {
   nav: {
@@ -86,6 +86,11 @@ export interface SiteCopy {
     snapshotRestored: string;
     panelTitle: string;
     panelDesc: string;
+    clotheslineTitle: string;
+    clotheslineDesc: string;
+    clotheslinePlaceholder: string;
+    screenshotTitle: string;
+    screenshotDesc: string;
     sovereigntyTitle: string;
     sovereigntyDesc: string;
   };
@@ -139,12 +144,12 @@ export const SITE_COPY: Record<Lang, SiteCopy> = {
     hero: {
       titleLine1: '锚定每天最重要的一件事',
       titleLine2: '本地优先的个人桌面工作台',
-      subtext: '用白瓷与曜石玻璃重塑个人推进节奏。待办、看板、农历排期、知识库与手机扫码直连，数据 100% 留在本机。',
+      subtext: '用白瓷与曜石玻璃重塑个人推进节奏。待办、看板、农历排期、悬链剪贴板、智能截图贴图、知识库与手机扫码直连，数据 100% 留在本机。',
       stageTodoTitle: '今天推进',
       stageTodoItems: [
         { id: 'h1', text: '评审 Q4 核心接口方案并确认边界', prio: 'P1', done: false },
         { id: 'h2', text: '整理客户反馈沉淀至知识库文档', prio: 'P2', done: true },
-        { id: 'h3', text: '发布 Anchor v1.0.1 双端更新包', prio: 'P1', done: false },
+        { id: 'h3', text: '发布 Anchor v1.1.0 悬链剪贴板与智能截图', prio: 'P1', done: false },
       ],
       stageQuickLabel: '全局悬浮速记',
       stageQuickHint: '跨全屏瞬时唤起',
@@ -174,9 +179,9 @@ export const SITE_COPY: Record<Lang, SiteCopy> = {
         },
         {
           id: 'capture',
-          label: '快捷小窗与便签',
-          shortLabel: '快捷与便签',
-          summary: '全局快捷键跨原生全屏悬浮唤起速记，多开六色磨砂桌面便签逐张独立置顶。',
+          label: '悬浮小窗、便签与截图',
+          shortLabel: '悬浮与截图',
+          summary: '全局四组快捷键跨全屏瞬时呼出：速记浮岛、六色置顶便签、悬链剪贴板与智能窗口截图贴图。',
         },
         {
           id: 'knowledge',
@@ -255,8 +260,13 @@ export const SITE_COPY: Record<Lang, SiteCopy> = {
       snapshotDesc: '每日首次写入自动留存恢复点，配合损坏文件自动备份自愈，安心推进不怕误操作。',
       snapshotRestore: '一键演练回溯',
       snapshotRestored: '已校验 7 份快照完整可用',
-      panelTitle: '全局双热键与托盘计数',
-      panelDesc: 'macOS 与 Windows 双端统一正式图标，托盘实时显示今日未完成数，快捷键随时录制热更新。',
+      panelTitle: '全局四热键与托盘计数',
+      panelDesc: 'macOS 与 Windows 双端统一正式图标，4 组全局热键原子防重热更新，随时跨全屏瞬时响应。',
+      clotheslineTitle: '顶部「自然悬链衣夹」剪贴板历史',
+      clotheslineDesc: '全透明弧形悬链挂卡，跳过文件与密码隐私且独立缓存不入 Git；支持给图片与文本原地重命名，输入关键词秒搜直贴。',
+      clotheslinePlaceholder: '试试搜索「发票」「色值」「API」…',
+      screenshotTitle: '瞬时智能窗口截图 & 屏幕贴图',
+      screenshotDesc: '零编码毫秒冻结当前屏，悬停自动预选 App 窗口、单击锁定、拖动自由框选；内置 5 项标注与原生锁等比跨全屏贴图。',
       sovereigntyTitle: '纯净独立，保留所有权利',
       sovereigntyDesc: '无强制登录、无广告推荐、无示例数据污染。开箱即是一张干净的个人深度工作台。',
     },
@@ -313,12 +323,12 @@ export const SITE_COPY: Record<Lang, SiteCopy> = {
       titleLine1: 'Anchor what matters most',
       titleLine2: 'Your local-first desktop workbench',
       subtext:
-        'Tasks, Kanban flow, lunar calendar, Markdown knowledge base, floating stickies, and QR mobile sync. Everything stays plain text on your disk.',
+        'Tasks, Kanban flow, lunar calendar, top clothesline clipboard history, instant smart window screenshot & pins, Markdown knowledge base, floating stickies, and QR mobile sync.',
       stageTodoTitle: 'Today Focus',
       stageTodoItems: [
         { id: 'h1', text: 'Finalize Q4 API schema boundaries', prio: 'P1', done: false },
         { id: 'h2', text: 'Consolidate field notes into knowledge doc', prio: 'P2', done: true },
-        { id: 'h3', text: 'Ship Anchor v1.0.1 signed installers', prio: 'P1', done: false },
+        { id: 'h3', text: 'Ship Anchor v1.1.0 clipboard & screenshot release', prio: 'P1', done: false },
       ],
       stageQuickLabel: 'Global Quick Capture',
       stageQuickHint: 'Floats over fullscreen',
@@ -349,9 +359,9 @@ export const SITE_COPY: Record<Lang, SiteCopy> = {
         },
         {
           id: 'capture',
-          label: 'Quick Entry & Stickies',
+          label: 'Floating Tools & Screenshot',
           shortLabel: 'Capture',
-          summary: 'Summon an L4 floating island over fullscreen spaces and pin six-tone frosted desktop stickies.',
+          summary: 'Four fullscreen global hotkeys for quick capture, frosted stickies, top clothesline clipboard, and instant window screenshot pins.',
         },
         {
           id: 'knowledge',
@@ -430,8 +440,13 @@ export const SITE_COPY: Record<Lang, SiteCopy> = {
       snapshotDesc: 'Automatic daily recovery points with corruption self-healing keep your workspace safe.',
       snapshotRestore: 'Verify snapshots',
       snapshotRestored: '7 daily snapshots verified healthy',
-      panelTitle: 'Dual Global Hotkeys & Tray Badge',
-      panelDesc: 'Unified native icons on macOS and Windows with live remaining-task counters and custom shortcut recording.',
+      panelTitle: 'Four Global Hotkeys & Tray Badge',
+      panelDesc: 'Unified native icons on macOS and Windows with conflict-safe custom recording across all four system-wide overlays.',
+      clotheslineTitle: 'Top Clothesline Clipboard History',
+      clotheslineDesc: 'Transparent catenary rope overlay isolated in local cache (never in Git). Skips file copies & passwords, supports inline card naming for instant image search.',
+      clotheslinePlaceholder: 'Try "Invoice", "#0A84FF", "API"…',
+      screenshotTitle: 'Instant Smart Screenshot & Screen Pins',
+      screenshotDesc: 'Zero-encode millisecond capture with automatic App window hover pre-selection, 8× color magnifier, 5 annotations, and aspect-locked fullscreen pins.',
       sovereigntyTitle: 'Zero Accounts, Zero Ads',
       sovereigntyDesc: 'No mandatory sign-in, no telemetry clutter, no sample-data pollution. Just a clean personal workbench.',
     },

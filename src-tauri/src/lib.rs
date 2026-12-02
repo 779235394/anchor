@@ -1,13 +1,36 @@
+#[cfg(target_os = "macos")]
+mod clipboard_macos;
+mod clipboard_monitor;
+mod clipboard_store;
+#[cfg(target_os = "windows")]
+mod clipboard_win;
 mod docs;
 mod git_sync;
 mod mobile_server;
 mod mobile_tunnel;
 mod pdf_export;
+mod permissions;
 mod quick_capture;
+mod screenshot;
 mod sticky;
 mod storage;
 mod tray;
 mod watcher;
+
+use clipboard_monitor::{
+    ensure_clothesline_window, hide_clothesline_window, start_clipboard_background_tasks,
+    ClipboardPolicy, ClipboardRuntime, PasteClipboardResult, CLIPBOARD_WINDOW_LABEL,
+};
+use clipboard_store::{ClipboardItem, ClipboardStats};
+use permissions::MacosPermissionsStatus;
+use screenshot::{
+    close_all_pin_windows, close_pin_window, complete_screenshot_copy, copy_pin_image,
+    copy_screenshot_color, decode_base64, ensure_screenshot_overlay_window,
+    hide_screenshot_overlay, pin_clipboard_image_blocking, pin_id_from_label,
+    pin_screenshot_blocking, reveal_screenshot_overlay, save_pin_image_blocking,
+    save_screenshot_file_blocking, set_pin_opacity, start_screenshot_blocking, LogicalRect,
+    ScreenPinMeta, ScreenshotMonitorSession, ScreenshotRuntime, SCREENSHOT_OVERLAY_LABEL,
+};
 
 use docs::{
     create_doc_folder, delete_doc_entry, import_doc_paths_into_dir, import_md_file_into_dir,
@@ -22,7 +45,7 @@ use git_sync::{
 };
 use quick_capture::{
     ensure_quick_capture_window, hide_quick_capture_window, sync_all_global_shortcuts,
-    toggle_quick_capture_window, QUICK_CAPTURE_LABEL,
+    toggle_quick_capture_window, GlobalShortcutsSpec, QUICK_CAPTURE_LABEL,
 };
 use sticky::{
     apply_sticky_opacity, apply_sticky_pinned, capture_window_bounds, close_all_sticky_windows,
@@ -92,6 +115,7 @@ fn get_app_config(state: State<'_, AppRuntime>) -> AppConfig {
 
 #[tauri::command]
 fn save_app_config_cmd(
+    app: AppHandle,
     mut config: AppConfig,
     state: State<'_, AppRuntime>,
 ) -> Result<AppConfig, String> {
@@ -100,8 +124,29 @@ fn save_app_config_cmd(
     }
     config.data_dir = config.active_data_dir().to_string_lossy().to_string();
     save_app_config(&state.config_path, &config)?;
-    let mut guard = state.config.lock().unwrap();
-    *guard = config.clone();
+    {
+        let mut guard = state.config.lock().unwrap();
+        *guard = config.clone();
+    }
+    if let Some(cb) = app.try_state::<Arc<ClipboardRuntime>>() {
+        cb.sync_policy(
+            &app,
+            ClipboardPolicy {
+                enabled: config.clipboard_enabled,
+                retention: config.clipboard_retention.clone(),
+                max_size_mb: config.clipboard_max_size_mb,
+                ignored_apps: config.clipboard_ignored_apps.clone(),
+            },
+        );
+    }
+    let _ = app.emit(
+        "clipboard://prefs-changed",
+        serde_json::json!({
+            "theme": config.theme,
+            "accent": config.accent,
+            "lang": config.lang,
+        }),
+    );
     Ok(config)
 }
 
@@ -313,6 +358,324 @@ fn hide_quick_capture_cmd(app: AppHandle) -> Result<(), String> {
     hide_quick_capture_window(&app)
 }
 
+fn read_shortcuts_spec(cfg: &AppConfig) -> GlobalShortcutsSpec {
+    GlobalShortcutsSpec {
+        quick_capture: (cfg.quick_capture_shortcut.clone(), cfg.quick_capture_enabled),
+        sticky: (cfg.sticky_shortcut.clone(), cfg.sticky_shortcut_enabled),
+        clipboard: (cfg.clipboard_shortcut.clone(), cfg.clipboard_enabled),
+        screenshot: (cfg.screenshot_shortcut.clone(), cfg.screenshot_enabled),
+    }
+}
+
+pub fn trigger_clipboard_from_shortcut(app: &AppHandle) {
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(cb) = app_handle.try_state::<Arc<ClipboardRuntime>>() {
+            if let Err(err) = cb.toggle_window(&app_handle) {
+                eprintln!("[Anchor] Failed to toggle clipboard clothesline: {err}");
+            }
+        }
+    });
+}
+
+pub fn trigger_screenshot_from_shortcut(app: &AppHandle) {
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Err(err) = start_screenshot_blocking(&app_handle) {
+            eprintln!("[Anchor] Failed to start area screenshot: {err}");
+        }
+    });
+}
+
+pub fn close_all_screen_pins_from_tray(app: &AppHandle) {
+    close_all_pin_windows(app);
+}
+
+// ================= SCREENSHOT & SCREEN PIN COMMANDS =================
+
+#[tauri::command]
+async fn start_screenshot_cmd(
+    app: AppHandle,
+) -> Result<Option<ScreenshotMonitorSession>, String> {
+    tauri::async_runtime::spawn_blocking(move || start_screenshot_blocking(&app))
+        .await
+        .map_err(|e| format!("Failed to schedule screenshot start: {e}"))?
+}
+
+#[tauri::command]
+fn get_screenshot_session_cmd(
+    ss: State<'_, Arc<ScreenshotRuntime>>,
+) -> Option<ScreenshotMonitorSession> {
+    ss.get_session()
+}
+
+#[tauri::command]
+fn read_screenshot_frame_cmd(
+    session_id: String,
+    ss: State<'_, Arc<ScreenshotRuntime>>,
+) -> Result<tauri::ipc::Response, String> {
+    let bytes = ss.read_frame_rgba(&session_id)?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command]
+fn reveal_screenshot_overlay_cmd(app: AppHandle, session_id: String) -> Result<(), String> {
+    reveal_screenshot_overlay(&app, &session_id)
+}
+
+#[tauri::command]
+fn cancel_screenshot_cmd(app: AppHandle) {
+    hide_screenshot_overlay(&app, true);
+}
+
+#[tauri::command]
+fn complete_screenshot_copy_cmd(
+    app: AppHandle,
+    png_base64: String,
+    _width: u32,
+    _height: u32,
+) -> Result<(), String> {
+    let bytes = decode_base64(&png_base64)?;
+    complete_screenshot_copy(&app, &bytes)
+}
+
+#[tauri::command]
+fn copy_screenshot_color_cmd(app: AppHandle, hex_color: String) -> Result<(), String> {
+    copy_screenshot_color(&app, &hex_color)
+}
+
+#[tauri::command]
+async fn save_screenshot_file_cmd(
+    app: AppHandle,
+    png_base64: String,
+) -> Result<Option<String>, String> {
+    let bytes = decode_base64(&png_base64)?;
+    tauri::async_runtime::spawn_blocking(move || save_screenshot_file_blocking(&app, &bytes))
+        .await
+        .map_err(|e| format!("Failed to save screenshot file: {e}"))?
+}
+
+#[tauri::command]
+async fn pin_screenshot_cmd(
+    app: AppHandle,
+    png_base64: String,
+    width: u32,
+    height: u32,
+    rect: LogicalRect,
+) -> Result<ScreenPinMeta, String> {
+    let bytes = decode_base64(&png_base64)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        pin_screenshot_blocking(&app, &bytes, width, height, rect)
+    })
+    .await
+    .map_err(|e| format!("Failed to pin screenshot: {e}"))?
+}
+
+#[tauri::command]
+async fn pin_clipboard_image_cmd(
+    app: AppHandle,
+    item_id: String,
+) -> Result<ScreenPinMeta, String> {
+    tauri::async_runtime::spawn_blocking(move || pin_clipboard_image_blocking(&app, &item_id))
+        .await
+        .map_err(|e| format!("Failed to pin clipboard image: {e}"))?
+}
+
+#[tauri::command]
+fn read_pin_image_cmd(
+    pin_id: String,
+    ss: State<'_, Arc<ScreenshotRuntime>>,
+) -> Result<tauri::ipc::Response, String> {
+    let bytes = ss.read_pin_bytes(&pin_id)?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command]
+fn get_pin_meta_cmd(
+    pin_id: String,
+    ss: State<'_, Arc<ScreenshotRuntime>>,
+) -> Option<ScreenPinMeta> {
+    ss.get_pin_meta(&pin_id)
+}
+
+#[tauri::command]
+fn set_pin_opacity_cmd(app: AppHandle, pin_id: String, opacity: f64) -> Result<f64, String> {
+    set_pin_opacity(&app, &pin_id, opacity)
+}
+
+#[tauri::command]
+fn close_pin_window_cmd(app: AppHandle, pin_id: String) -> Result<(), String> {
+    close_pin_window(&app, &pin_id)
+}
+
+#[tauri::command]
+fn close_all_pin_windows_cmd(app: AppHandle) {
+    close_all_pin_windows(&app);
+}
+
+#[tauri::command]
+fn copy_pin_image_cmd(app: AppHandle, pin_id: String) -> Result<(), String> {
+    copy_pin_image(&app, &pin_id)
+}
+
+#[tauri::command]
+async fn save_pin_image_cmd(app: AppHandle, pin_id: String) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || save_pin_image_blocking(&app, &pin_id))
+        .await
+        .map_err(|e| format!("Failed to save pin image: {e}"))?
+}
+
+// ================= CLIPBOARD CLOTHESLINE & PERMISSION COMMANDS =================
+
+#[tauri::command]
+async fn toggle_clipboard_window_cmd(app: AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cb = app
+            .try_state::<Arc<ClipboardRuntime>>()
+            .ok_or_else(|| "Clipboard runtime not initialized".to_string())?;
+        cb.toggle_window(&app)
+    })
+    .await
+    .map_err(|e| format!("Failed to schedule clipboard clothesline toggle: {e}"))?
+}
+
+#[tauri::command]
+fn hide_clipboard_window_cmd(
+    app: AppHandle,
+    cb: State<'_, Arc<ClipboardRuntime>>,
+) -> Result<(), String> {
+    cb.set_blur_hide_suppressed(false);
+    hide_clothesline_window(&app)
+}
+
+#[tauri::command]
+fn set_clipboard_blur_suppressed_cmd(
+    suppressed: bool,
+    cb: State<'_, Arc<ClipboardRuntime>>,
+) {
+    cb.set_blur_hide_suppressed(suppressed);
+}
+
+#[tauri::command]
+fn list_clipboard_items_cmd(cb: State<'_, Arc<ClipboardRuntime>>) -> Vec<ClipboardItem> {
+    cb.list_items()
+}
+
+#[tauri::command]
+fn read_clipboard_asset_cmd(
+    rel_path: String,
+    cb: State<'_, Arc<ClipboardRuntime>>,
+) -> Result<tauri::ipc::Response, String> {
+    let bytes = cb.read_asset_bytes(&rel_path)?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command]
+async fn paste_clipboard_item_cmd(
+    app: AppHandle,
+    id: String,
+) -> Result<PasteClipboardResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cb = app
+            .try_state::<Arc<ClipboardRuntime>>()
+            .ok_or_else(|| "Clipboard runtime not initialized".to_string())?;
+        cb.paste_item_blocking(&app, &id)
+    })
+    .await
+    .map_err(|e| format!("Failed to paste clipboard item: {e}"))?
+}
+
+#[tauri::command]
+fn copy_clipboard_item_cmd(
+    app: AppHandle,
+    id: String,
+    cb: State<'_, Arc<ClipboardRuntime>>,
+) -> Result<ClipboardItem, String> {
+    cb.copy_item_to_os_clipboard(&app, &id)
+}
+
+#[tauri::command]
+fn toggle_clipboard_favorite_cmd(
+    app: AppHandle,
+    id: String,
+    cb: State<'_, Arc<ClipboardRuntime>>,
+) -> Result<ClipboardItem, String> {
+    cb.toggle_favorite(&app, &id)
+}
+
+#[tauri::command]
+fn rename_clipboard_item_cmd(
+    app: AppHandle,
+    id: String,
+    title: Option<String>,
+    cb: State<'_, Arc<ClipboardRuntime>>,
+) -> Result<ClipboardItem, String> {
+    cb.rename_item(&app, &id, title)
+}
+
+#[tauri::command]
+fn delete_clipboard_item_cmd(
+    app: AppHandle,
+    id: String,
+    cb: State<'_, Arc<ClipboardRuntime>>,
+) -> Result<bool, String> {
+    cb.delete_item(&app, &id)
+}
+
+#[tauri::command]
+fn clear_clipboard_history_cmd(
+    app: AppHandle,
+    include_favorites: bool,
+    cb: State<'_, Arc<ClipboardRuntime>>,
+) -> Result<usize, String> {
+    cb.clear_history(&app, include_favorites)
+}
+
+#[tauri::command]
+fn set_clipboard_paused_cmd(
+    app: AppHandle,
+    paused: bool,
+    cb: State<'_, Arc<ClipboardRuntime>>,
+) -> bool {
+    cb.set_paused(&app, paused)
+}
+
+#[tauri::command]
+fn get_clipboard_stats_cmd(cb: State<'_, Arc<ClipboardRuntime>>) -> ClipboardStats {
+    cb.stats()
+}
+
+#[tauri::command]
+fn open_clipboard_cache_dir_cmd(
+    app: AppHandle,
+    cb: State<'_, Arc<ClipboardRuntime>>,
+) -> Result<(), String> {
+    let dir = cb.cache_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    app.opener()
+        .open_path(dir.to_string_lossy().to_string(), None::<&str>)
+        .map_err(|e| format!("无法打开剪贴板缓存目录：{e}"))
+}
+
+#[tauri::command]
+fn check_macos_permissions_cmd() -> MacosPermissionsStatus {
+    permissions::get_permissions_status()
+}
+
+#[tauri::command]
+fn request_macos_permission_cmd(kind: String) -> Result<bool, String> {
+    match kind.as_str() {
+        "screen" | "screenRecording" => Ok(permissions::request_screen_recording_permission()),
+        "accessibility" => Ok(permissions::request_accessibility_permission()),
+        other => Err(format!("Unknown permission kind: {other}")),
+    }
+}
+
+#[tauri::command]
+fn open_macos_privacy_settings_cmd(app: AppHandle, kind: String) -> Result<(), String> {
+    permissions::open_privacy_settings(&app, &kind)
+}
+
 #[tauri::command]
 fn update_quick_capture_shortcut_cmd(
     app: AppHandle,
@@ -321,23 +684,14 @@ fn update_quick_capture_shortcut_cmd(
     state: State<'_, AppRuntime>,
 ) -> Result<AppConfig, String> {
     let trimmed = shortcut.trim().to_string();
-    let (prev_qc_sc, prev_qc_en, sticky_sc, sticky_en) = {
+    let prev = {
         let guard = state.config.lock().unwrap();
-        (
-            guard.quick_capture_shortcut.clone(),
-            guard.quick_capture_enabled,
-            guard.sticky_shortcut.clone(),
-            guard.sticky_shortcut_enabled,
-        )
+        read_shortcuts_spec(&guard)
     };
+    let mut next = prev.clone();
+    next.quick_capture = (trimmed.clone(), enabled);
 
-    sync_all_global_shortcuts(
-        &app,
-        (&prev_qc_sc, prev_qc_en),
-        (&sticky_sc, sticky_en),
-        (&trimmed, enabled),
-        (&sticky_sc, sticky_en),
-    )?;
+    sync_all_global_shortcuts(&app, &prev, &next)?;
 
     let mut guard = state.config.lock().unwrap();
     guard.quick_capture_shortcut = trimmed;
@@ -354,27 +708,66 @@ fn update_sticky_shortcut_cmd(
     state: State<'_, AppRuntime>,
 ) -> Result<AppConfig, String> {
     let trimmed = shortcut.trim().to_string();
-    let (qc_sc, qc_en, prev_sticky_sc, prev_sticky_en) = {
+    let prev = {
         let guard = state.config.lock().unwrap();
-        (
-            guard.quick_capture_shortcut.clone(),
-            guard.quick_capture_enabled,
-            guard.sticky_shortcut.clone(),
-            guard.sticky_shortcut_enabled,
-        )
+        read_shortcuts_spec(&guard)
     };
+    let mut next = prev.clone();
+    next.sticky = (trimmed.clone(), enabled);
 
-    sync_all_global_shortcuts(
-        &app,
-        (&qc_sc, qc_en),
-        (&prev_sticky_sc, prev_sticky_en),
-        (&qc_sc, qc_en),
-        (&trimmed, enabled),
-    )?;
+    sync_all_global_shortcuts(&app, &prev, &next)?;
 
     let mut guard = state.config.lock().unwrap();
     guard.sticky_shortcut = trimmed;
     guard.sticky_shortcut_enabled = enabled;
+    save_app_config(&state.config_path, &guard)?;
+    Ok(guard.clone())
+}
+
+#[tauri::command]
+fn update_clipboard_shortcut_cmd(
+    app: AppHandle,
+    shortcut: String,
+    enabled: bool,
+    state: State<'_, AppRuntime>,
+) -> Result<AppConfig, String> {
+    let trimmed = shortcut.trim().to_string();
+    let prev = {
+        let guard = state.config.lock().unwrap();
+        read_shortcuts_spec(&guard)
+    };
+    let mut next = prev.clone();
+    next.clipboard = (trimmed.clone(), enabled);
+
+    sync_all_global_shortcuts(&app, &prev, &next)?;
+
+    let mut guard = state.config.lock().unwrap();
+    guard.clipboard_shortcut = trimmed;
+    guard.clipboard_enabled = enabled;
+    save_app_config(&state.config_path, &guard)?;
+    Ok(guard.clone())
+}
+
+#[tauri::command]
+fn update_screenshot_shortcut_cmd(
+    app: AppHandle,
+    shortcut: String,
+    enabled: bool,
+    state: State<'_, AppRuntime>,
+) -> Result<AppConfig, String> {
+    let trimmed = shortcut.trim().to_string();
+    let prev = {
+        let guard = state.config.lock().unwrap();
+        read_shortcuts_spec(&guard)
+    };
+    let mut next = prev.clone();
+    next.screenshot = (trimmed.clone(), enabled);
+
+    sync_all_global_shortcuts(&app, &prev, &next)?;
+
+    let mut guard = state.config.lock().unwrap();
+    guard.screenshot_shortcut = trimmed;
+    guard.screenshot_enabled = enabled;
     save_app_config(&state.config_path, &guard)?;
     Ok(guard.clone())
 }
@@ -1090,11 +1483,23 @@ pub fn run() {
             let data_dir = PathBuf::from(&config.data_dir);
             let _ = std::fs::create_dir_all(&data_dir);
 
-            let initial_qc_enabled = config.quick_capture_enabled;
-            let initial_qc_shortcut = config.quick_capture_shortcut.clone();
-            let initial_sticky_enabled = config.sticky_shortcut_enabled;
-            let initial_sticky_shortcut = config.sticky_shortcut.clone();
+            let initial_shortcuts = read_shortcuts_spec(&config);
+            let initial_clipboard_policy = ClipboardPolicy {
+                enabled: config.clipboard_enabled,
+                retention: config.clipboard_retention.clone(),
+                max_size_mb: config.clipboard_max_size_mb,
+                ignored_apps: config.clipboard_ignored_apps.clone(),
+            };
             let initial_mobile_auto_stop = config.mobile_auto_stop_minutes;
+
+            let base_cache_dir = app
+                .path()
+                .app_cache_dir()
+                .unwrap_or_else(|_| config_dir.join("cache"));
+            let clipboard_cache_dir = base_cache_dir.join("clipboard");
+            let clipboard_runtime = ClipboardRuntime::new(clipboard_cache_dir, initial_clipboard_policy);
+            app.manage(clipboard_runtime.clone());
+            app.manage(ScreenshotRuntime::new(base_cache_dir.join("pins")));
 
             let tracker = SelfWriteTracker::default();
             let shard_lock = Arc::new(Mutex::new(()));
@@ -1159,14 +1564,16 @@ pub fn run() {
                 app.manage(tray_state);
             }
 
-            // Pre-warm hidden floating Quick Capture window & register global shortcuts (Quick Capture + New Sticky)
+            // Pre-warm hidden floating Quick Capture, Clipboard Clothesline & Screenshot Overlay windows,
+            // start system clipboard monitor, and register all 4 global shortcuts
             let _ = ensure_quick_capture_window(app.handle());
+            let _ = ensure_clothesline_window(app.handle());
+            let _ = ensure_screenshot_overlay_window(app.handle());
+            start_clipboard_background_tasks(app.handle().clone(), clipboard_runtime);
             if let Err(err) = sync_all_global_shortcuts(
                 app.handle(),
-                ("", false),
-                ("", false),
-                (&initial_qc_shortcut, initial_qc_enabled),
-                (&initial_sticky_shortcut, initial_sticky_enabled),
+                &GlobalShortcutsSpec::default(),
+                &initial_shortcuts,
             ) {
                 eprintln!("[Anchor] Global shortcut registration warning: {err}");
             }
@@ -1189,10 +1596,37 @@ pub fn run() {
                     }
                 }
             }
+            WindowEvent::Focused(false) => {
+                if window.label() == CLIPBOARD_WINDOW_LABEL {
+                    let app = window.app_handle();
+                    let suppressed = app
+                        .try_state::<Arc<ClipboardRuntime>>()
+                        .map(|cb| cb.is_blur_hide_suppressed())
+                        .unwrap_or(false);
+                    if !suppressed {
+                        let _ = hide_clothesline_window(app);
+                    }
+                }
+            }
             WindowEvent::CloseRequested { api, .. } => {
                 if window.label() == QUICK_CAPTURE_LABEL {
                     api.prevent_close();
                     let _ = hide_quick_capture_window(window.app_handle());
+                    return;
+                }
+                if window.label() == CLIPBOARD_WINDOW_LABEL {
+                    api.prevent_close();
+                    let _ = hide_clothesline_window(window.app_handle());
+                    return;
+                }
+                if window.label() == SCREENSHOT_OVERLAY_LABEL {
+                    api.prevent_close();
+                    hide_screenshot_overlay(window.app_handle(), true);
+                    return;
+                }
+                if let Some(pid) = pin_id_from_label(window.label()) {
+                    api.prevent_close();
+                    let _ = close_pin_window(window.app_handle(), pid);
                     return;
                 }
                 if let Some(sid) = sticky_id_from_label(window.label()) {
@@ -1237,7 +1671,43 @@ pub fn run() {
             hide_quick_capture_cmd,
             update_quick_capture_shortcut_cmd,
             update_sticky_shortcut_cmd,
+            update_clipboard_shortcut_cmd,
+            update_screenshot_shortcut_cmd,
             notify_quick_capture_saved_cmd,
+            toggle_clipboard_window_cmd,
+            hide_clipboard_window_cmd,
+            set_clipboard_blur_suppressed_cmd,
+            list_clipboard_items_cmd,
+            read_clipboard_asset_cmd,
+            paste_clipboard_item_cmd,
+            copy_clipboard_item_cmd,
+            toggle_clipboard_favorite_cmd,
+            rename_clipboard_item_cmd,
+            delete_clipboard_item_cmd,
+            clear_clipboard_history_cmd,
+            set_clipboard_paused_cmd,
+            get_clipboard_stats_cmd,
+            open_clipboard_cache_dir_cmd,
+            check_macos_permissions_cmd,
+            request_macos_permission_cmd,
+            open_macos_privacy_settings_cmd,
+            start_screenshot_cmd,
+            get_screenshot_session_cmd,
+            read_screenshot_frame_cmd,
+            reveal_screenshot_overlay_cmd,
+            cancel_screenshot_cmd,
+            complete_screenshot_copy_cmd,
+            copy_screenshot_color_cmd,
+            save_screenshot_file_cmd,
+            pin_screenshot_cmd,
+            pin_clipboard_image_cmd,
+            read_pin_image_cmd,
+            get_pin_meta_cmd,
+            set_pin_opacity_cmd,
+            close_pin_window_cmd,
+            close_all_pin_windows_cmd,
+            copy_pin_image_cmd,
+            save_pin_image_cmd,
             open_new_draft_sticky_cmd,
             upsert_sticky_cmd,
             open_sticky_window_cmd,
@@ -1293,6 +1763,12 @@ pub fn run() {
                     if let Some(mobile) = app_handle.try_state::<MobileServerState>() {
                         let _ = mobile.stop();
                     }
+                    if let Some(cb) = app_handle.try_state::<Arc<ClipboardRuntime>>() {
+                        cb.on_app_exit();
+                    }
+                    if let Some(ss) = app_handle.try_state::<Arc<ScreenshotRuntime>>() {
+                        ss.on_app_exit();
+                    }
                 }
                 #[cfg(target_os = "macos")]
                 tauri::RunEvent::Reopen { .. } => {
@@ -1315,6 +1791,10 @@ mod tests {
             "open_new_draft_sticky_cmd",
             "open_sticky_window_cmd",
             "toggle_quick_capture_cmd",
+            "toggle_clipboard_window_cmd",
+            "start_screenshot_cmd",
+            "pin_screenshot_cmd",
+            "pin_clipboard_image_cmd",
             "export_doc_pdf_cmd",
         ] {
             let expected = format!("async fn {cmd}(");

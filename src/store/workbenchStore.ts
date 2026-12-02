@@ -1,4 +1,6 @@
 import { create } from 'zustand';
+import { clipboardApi } from '@/services/clipboard';
+import { screenshotApi } from '@/services/screenshot';
 import {
   createId,
   isActive,
@@ -142,6 +144,14 @@ interface WorkbenchState {
     enabled: boolean,
   ) => Promise<{ ok: boolean; error?: string }>;
   updateStickyShortcut: (
+    shortcut: string,
+    enabled: boolean,
+  ) => Promise<{ ok: boolean; error?: string }>;
+  updateClipboardShortcut: (
+    shortcut: string,
+    enabled: boolean,
+  ) => Promise<{ ok: boolean; error?: string }>;
+  updateScreenshotShortcut: (
     shortcut: string,
     enabled: boolean,
   ) => Promise<{ ok: boolean; error?: string }>;
@@ -933,6 +943,50 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
             : zh
               ? '已暂停桌面便签全局快捷键'
               : 'Sticky global shortcut paused',
+        );
+        return { ok: true };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        get().pushToast(msg, 'err');
+        return { ok: false, error: msg };
+      }
+    },
+
+    updateClipboardShortcut: async (shortcut, enabled) => {
+      const zh = get().config.lang === 'zh';
+      try {
+        const saved = await clipboardApi.updateShortcut(shortcut, enabled);
+        set({ config: saved });
+        get().pushToast(
+          enabled
+            ? zh
+              ? `剪贴板晾衣绳快捷键已生效（${saved.clipboardShortcut}）`
+              : `Clipboard clothesline shortcut active (${saved.clipboardShortcut})`
+            : zh
+              ? '已停用剪贴板历史全局快捷键'
+              : 'Clipboard history shortcut disabled',
+        );
+        return { ok: true };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        get().pushToast(msg, 'err');
+        return { ok: false, error: msg };
+      }
+    },
+
+    updateScreenshotShortcut: async (shortcut, enabled) => {
+      const zh = get().config.lang === 'zh';
+      try {
+        const saved = await screenshotApi.updateShortcut(shortcut, enabled);
+        set({ config: saved });
+        get().pushToast(
+          enabled
+            ? zh
+              ? `区域截图快捷键已生效（${saved.screenshotShortcut}）`
+              : `Screenshot shortcut active (${saved.screenshotShortcut})`
+            : zh
+              ? '已停用区域截图全局快捷键'
+              : 'Screenshot shortcut disabled',
         );
         return { ok: true };
       } catch (err) {

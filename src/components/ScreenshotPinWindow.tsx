@@ -1,0 +1,424 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
+import { LogicalPosition, LogicalSize } from '@tauri-apps/api/dpi';
+import { Copy, Download, Eye, Maximize2, X } from 'lucide-react';
+import {
+  PIN_OPACITY_PRESETS,
+  clampPinScale,
+  computeProportionalPinSize,
+  lockAspectRatioResize,
+  type ScreenPinMeta,
+} from '@/domain/screenshot';
+import type { Lang } from '@/domain/types';
+import { clipboardApi } from '@/services/clipboard';
+import { screenshotApi } from '@/services/screenshot';
+import { isMacPlatform, storageApi } from '@/services/storage';
+
+interface Props {
+  pinId: string;
+}
+
+export const ScreenshotPinWindow: React.FC<Props> = ({ pinId }) => {
+  const [meta, setMeta] = useState<ScreenPinMeta | null>(null);
+  const [imageUrl, setImageUrl] = useState<string | null>(null);
+  const [scale, setScale] = useState(1.0);
+  const [opacity, setOpacity] = useState(1.0);
+  const [zoomHud, setZoomHud] = useState<string | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+  const [menuPos, setMenuPos] = useState<{ x: number; y: number } | null>(null);
+  const [lang, setLang] = useState<Lang>('zh');
+
+  const baseSizeRef = useRef<{ w: number; h: number }>({ w: 320, h: 240 });
+  const lastSizeRef = useRef<{ w: number; h: number }>({ w: 320, h: 240 });
+  const resizingProgrammaticallyRef = useRef(false);
+  const resizeTimerRef = useRef<number | null>(null);
+  const scaleRef = useRef(1.0);
+  const hudTimerRef = useRef<number | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const isMac = isMacPlatform();
+  const isEn = lang === 'en';
+
+  const showHud = useCallback((text: string) => {
+    setZoomHud(text);
+    if (hudTimerRef.current) window.clearTimeout(hudTimerRef.current);
+    hudTimerRef.current = window.setTimeout(() => setZoomHud(null), 900);
+  }, []);
+
+  const showToast = useCallback((text: string) => {
+    setToast(text);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 1600);
+  }, []);
+
+  useEffect(() => {
+    document.documentElement.classList.add('ap-transparent-root');
+    document.documentElement.style.background = 'transparent';
+    document.body.style.background = 'transparent';
+
+    let disposed = false;
+    let urlToRevoke: string | null = null;
+    let unlistenPrefs: (() => void) | null = null;
+    let unlistenResized: (() => void) | null = null;
+
+    storageApi.getAppConfig().then((cfg) => {
+      if (!disposed) setLang(cfg.lang);
+    });
+    clipboardApi.onPrefsChanged((p) => {
+      if (!disposed) setLang(p.lang);
+    }).then((fn) => {
+      unlistenPrefs = fn;
+    });
+
+    Promise.all([
+      screenshotApi.getPinMeta(pinId),
+      screenshotApi.readPinImageBlobUrl(pinId),
+    ]).then(([loadedMeta, url]) => {
+      if (disposed) {
+        if (url) URL.revokeObjectURL(url);
+        return;
+      }
+      if (loadedMeta) {
+        setMeta(loadedMeta);
+        baseSizeRef.current = {
+          w: loadedMeta.logicalWidth,
+          h: loadedMeta.logicalHeight,
+        };
+        lastSizeRef.current = {
+          w: loadedMeta.logicalWidth,
+          h: loadedMeta.logicalHeight,
+        };
+        setOpacity(loadedMeta.opacity);
+      }
+      if (url) {
+        urlToRevoke = url;
+        setImageUrl(url);
+      }
+    });
+
+    // Keep zoom indicator in sync when user drags window corners/edges, and enforce
+    // strict aspect ratio on platforms without native NSWindow.setContentAspectRatio.
+    const win = getCurrentWebviewWindow();
+    win
+      .onResized(({ payload }) => {
+        if (disposed || resizingProgrammaticallyRef.current) return;
+        void win.scaleFactor().then((sf) => {
+          if (disposed || resizingProgrammaticallyRef.current) return;
+          const curW = Math.max(1, payload.width / sf);
+          const curH = Math.max(1, payload.height / sf);
+          const baseW = Math.max(1, baseSizeRef.current.w);
+          const baseH = Math.max(1, baseSizeRef.current.h);
+          const aspect = baseW / baseH;
+
+          if (!isMac && Math.abs(curW / curH - aspect) > 0.015) {
+            if (resizeTimerRef.current) window.clearTimeout(resizeTimerRef.current);
+            resizeTimerRef.current = window.setTimeout(() => {
+              const locked = lockAspectRatioResize(
+                curW,
+                curH,
+                lastSizeRef.current.w,
+                lastSizeRef.current.h,
+                aspect,
+              );
+              const nextScale = clampPinScale(locked.width / baseW);
+              lastSizeRef.current = { w: locked.width, h: locked.height };
+              scaleRef.current = nextScale;
+              setScale(nextScale);
+              resizingProgrammaticallyRef.current = true;
+              void win.setSize(new LogicalSize(locked.width, locked.height)).finally(() => {
+                window.setTimeout(() => {
+                  resizingProgrammaticallyRef.current = false;
+                }, 60);
+              });
+            }, 16);
+            return;
+          }
+
+          lastSizeRef.current = { w: curW, h: curH };
+          const nextScale = clampPinScale(curW / baseW);
+          if (Math.abs(nextScale - scaleRef.current) >= 0.01) {
+            scaleRef.current = nextScale;
+            setScale(nextScale);
+          }
+        });
+      })
+      .then((fn) => {
+        unlistenResized = fn;
+      })
+      .catch(() => {});
+
+    return () => {
+      disposed = true;
+      unlistenPrefs?.();
+      unlistenResized?.();
+      if (resizeTimerRef.current) window.clearTimeout(resizeTimerRef.current);
+      if (urlToRevoke) URL.revokeObjectURL(urlToRevoke);
+    };
+  }, [pinId, isMac]);
+
+  const applyScale = useCallback(
+    async (nextRaw: number) => {
+      const target = computeProportionalPinSize(
+        baseSizeRef.current.w,
+        baseSizeRef.current.h,
+        nextRaw,
+      );
+      const prev = scaleRef.current;
+      if (Math.abs(target.scale - prev) < 0.005) return;
+      scaleRef.current = target.scale;
+      setScale(target.scale);
+      showHud(`${Math.round(target.scale * 100)}%`);
+
+      try {
+        resizingProgrammaticallyRef.current = true;
+        const win = getCurrentWebviewWindow();
+        const sf = await win.scaleFactor();
+        const oldPos = await win.outerPosition();
+        const oldSize = await win.innerSize();
+        const oldLogW = oldSize.width / sf;
+        const oldLogH = oldSize.height / sf;
+        const newLogW = target.width;
+        const newLogH = target.height;
+        const dx = (oldLogW - newLogW) / 2;
+        const dy = (oldLogH - newLogH) / 2;
+        const newLogX = Math.round(oldPos.x / sf + dx);
+        const newLogY = Math.round(oldPos.y / sf + dy);
+        lastSizeRef.current = { w: newLogW, h: newLogH };
+        await win.setSize(new LogicalSize(newLogW, newLogH));
+        await win.setPosition(new LogicalPosition(newLogX, newLogY));
+      } catch {
+        // ignore if window closing
+      } finally {
+        window.setTimeout(() => {
+          resizingProgrammaticallyRef.current = false;
+        }, 80);
+      }
+    },
+    [showHud],
+  );
+
+  const handleClose = useCallback(async () => {
+    await screenshotApi.closePinWindow(pinId);
+  }, [pinId]);
+
+  const handleCopy = useCallback(async () => {
+    setMenuPos(null);
+    await screenshotApi.copyPinImage(pinId);
+    showToast(isEn ? 'Copied to clipboard' : '已复制到剪贴板');
+  }, [pinId, isEn, showToast]);
+
+  const handleSave = useCallback(async () => {
+    setMenuPos(null);
+    const saved = await screenshotApi.savePinImage(pinId);
+    if (saved) showToast(isEn ? 'Saved PNG' : '已保存 PNG');
+  }, [pinId, isEn, showToast]);
+
+  const handleSelectOpacity = useCallback(
+    async (next: number) => {
+      setMenuPos(null);
+      const applied = await screenshotApi.setPinOpacity(pinId, next);
+      setOpacity(applied);
+      showHud(`${Math.round(applied * 100)}%`);
+    },
+    [pinId, showHud],
+  );
+
+  const handleCycleOpacity = useCallback(() => {
+    const idx = PIN_OPACITY_PRESETS.findIndex((p) => Math.abs(p - opacity) < 0.05);
+    const next = PIN_OPACITY_PRESETS[(idx + 1) % PIN_OPACITY_PRESETS.length];
+    void handleSelectOpacity(next);
+  }, [opacity, handleSelectOpacity]);
+
+  // Esc closes pin window; +/- zooms; 0 resets to 1:1
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        if (menuPos) setMenuPos(null);
+        else void handleClose();
+      } else if (e.key === '+' || e.key === '=') {
+        e.preventDefault();
+        void applyScale(scaleRef.current + 0.12);
+      } else if (e.key === '-') {
+        e.preventDefault();
+        void applyScale(scaleRef.current - 0.12);
+      } else if (e.key === '0') {
+        e.preventDefault();
+        void applyScale(1.0);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [menuPos, handleClose, applyScale]);
+
+  return (
+    <div
+      onMouseDown={(e) => {
+        if (e.button !== 0) return;
+        const target = e.target as HTMLElement;
+        if (target.closest('[data-pin-ui]')) return;
+        setMenuPos(null);
+        void getCurrentWebviewWindow().startDragging();
+      }}
+      onDoubleClick={(e) => {
+        const target = e.target as HTMLElement;
+        if (target.closest('[data-pin-ui]')) return;
+        void handleClose();
+      }}
+      onWheel={(e) => {
+        e.preventDefault();
+        const step = e.deltaY < 0 ? 0.1 : -0.1;
+        void applyScale(scaleRef.current + step);
+      }}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        setMenuPos({
+          x: Math.min(e.clientX, Math.max(8, window.innerWidth - 156)),
+          y: Math.min(e.clientY, Math.max(8, window.innerHeight - 190)),
+        });
+      }}
+      className="group relative w-screen h-screen overflow-hidden select-none rounded-lg"
+      style={{
+        opacity: isMac ? 1 : opacity,
+        boxShadow: '0 10px 28px rgba(0, 0, 0, 0.32)',
+        background: 'transparent',
+        cursor: 'grab',
+      }}
+    >
+      {imageUrl && (
+        <img
+          src={imageUrl}
+          alt={meta ? `${meta.imageWidth}×${meta.imageHeight}` : 'Screen Pin'}
+          className="w-full h-full object-contain block pointer-events-none"
+          draggable={false}
+        />
+      )}
+
+      {/* Non-intrusive inset border ring so 1.5px frame never skews image aspect ratio */}
+      <div
+        className="pointer-events-none absolute inset-0 rounded-lg"
+        style={{ boxShadow: 'inset 0 0 0 1.5px rgba(59, 130, 246, 0.55)' }}
+      />
+
+      {/* Hover Quick Toolbar */}
+      <div
+        data-pin-ui
+        className="opacity-0 group-hover:opacity-100 transition-opacity duration-150 absolute top-2 right-2 flex items-center gap-0.5 px-1.5 py-1 rounded-lg bg-slate-900/82 text-white backdrop-blur-md border border-white/15 shadow-lg"
+      >
+        <button
+          type="button"
+          title={isEn ? 'Copy' : '复制图片'}
+          onClick={() => void handleCopy()}
+          className="p-1 rounded hover:bg-white/18 cursor-pointer"
+        >
+          <Copy className="w-3.5 h-3.5" />
+        </button>
+        <button
+          type="button"
+          title={isEn ? 'Save PNG' : '另存为 PNG'}
+          onClick={() => void handleSave()}
+          className="p-1 rounded hover:bg-white/18 cursor-pointer"
+        >
+          <Download className="w-3.5 h-3.5" />
+        </button>
+        <button
+          type="button"
+          title={isEn ? 'Cycle Opacity' : '切换透明度'}
+          onClick={handleCycleOpacity}
+          className="p-1 rounded hover:bg-white/18 cursor-pointer"
+        >
+          <Eye className="w-3.5 h-3.5" />
+        </button>
+        {Math.abs(scale - 1) > 0.02 && (
+          <button
+            type="button"
+            title={isEn ? 'Reset 1:1' : '恢复 1:1'}
+            onClick={() => void applyScale(1.0)}
+            className="p-1 rounded hover:bg-white/18 cursor-pointer"
+          >
+            <Maximize2 className="w-3.5 h-3.5" />
+          </button>
+        )}
+        <button
+          type="button"
+          title={isEn ? 'Close (Esc / Double-click)' : '关闭贴图 (Esc / 双击)'}
+          onClick={() => void handleClose()}
+          className="p-1 rounded hover:bg-rose-500/80 cursor-pointer"
+        >
+          <X className="w-3.5 h-3.5" />
+        </button>
+      </div>
+
+      {/* Transient Zoom / Opacity Pill */}
+      {zoomHud && (
+        <div className="pointer-events-none absolute bottom-2 left-2 px-2 py-0.5 rounded-md bg-slate-900/82 text-white text-[11px] font-mono tabular-nums shadow">
+          {zoomHud}
+        </div>
+      )}
+
+      {toast && (
+        <div className="pointer-events-none absolute bottom-2 left-1/2 -translate-x-1/2 px-2.5 py-1 rounded-full bg-slate-900/88 text-white text-[11px] shadow">
+          {toast}
+        </div>
+      )}
+
+      {/* Right-Click Context Menu */}
+      {menuPos && (
+        <div
+          data-pin-ui
+          className="fixed z-50 w-36 py-1 rounded-xl bg-slate-900/95 text-slate-100 border border-white/15 shadow-2xl backdrop-blur-xl text-xs"
+          style={{ left: menuPos.x, top: menuPos.y }}
+        >
+          <button
+            type="button"
+            onClick={() => void handleCopy()}
+            className="w-full px-3 py-1.5 text-left hover:bg-white/12 cursor-pointer"
+          >
+            {isEn ? 'Copy Image' : '复制图片'}
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleSave()}
+            className="w-full px-3 py-1.5 text-left hover:bg-white/12 cursor-pointer"
+          >
+            {isEn ? 'Save as PNG' : '另存为 PNG'}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setMenuPos(null);
+              void applyScale(1.0);
+            }}
+            className="w-full px-3 py-1.5 text-left hover:bg-white/12 cursor-pointer"
+          >
+            {isEn ? 'Reset 1:1' : '复位 1:1 比例'}
+          </button>
+          <div className="my-1 h-px bg-white/12" />
+          <div className="px-3 py-1 flex items-center justify-between gap-1">
+            {PIN_OPACITY_PRESETS.map((preset) => (
+              <button
+                key={preset}
+                type="button"
+                onClick={() => void handleSelectOpacity(preset)}
+                className="px-1 py-0.5 rounded text-[10px] font-mono cursor-pointer"
+                style={{
+                  background:
+                    Math.abs(opacity - preset) < 0.05 ? '#2563EB' : 'rgba(255,255,255,0.08)',
+                }}
+              >
+                {Math.round(preset * 100)}%
+              </button>
+            ))}
+          </div>
+          <div className="my-1 h-px bg-white/12" />
+          <button
+            type="button"
+            onClick={() => void handleClose()}
+            className="w-full px-3 py-1.5 text-left text-rose-400 hover:bg-rose-500/15 cursor-pointer"
+          >
+            {isEn ? 'Close Pin' : '关闭贴图'}
+          </button>
+        </div>
+      )}
+    </div>
+  );
+};

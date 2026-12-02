@@ -42,6 +42,7 @@ import { defaultStickyShortcut, isMacPlatform, isTauriRuntime, storageApi } from
 import { APP_VERSION, REPO_URL, WEBSITE_URL, formatBytesMb } from '@/services/updater';
 import { useWorkbenchStore } from '@/store/workbenchStore';
 import { SegmentedControl } from '@/components/SegmentedControl';
+import { ClipboardAndScreenshotSettingsCard } from '@/components/ClipboardAndScreenshotSettingsCard';
 import { ChoiceDialog, ConfirmDialog } from '@/components/Dialogs';
 import { RichTextView } from '@/components/RichTextView';
 import { ShortcutRecorder } from '@/components/ShortcutRecorder';
@@ -586,6 +587,9 @@ export function SettingsView() {
             </div>
           </div>
         </section>
+
+        {/* 1.6 Clipboard Clothesline & Area Screenshot */}
+        <ClipboardAndScreenshotSettingsCard />
 
         {/* 2. Mutually-Exclusive Data Storage Mode (Local Folder OR Git Cloud Sync) */}
         <section className="ap-card p-5 space-y-4">

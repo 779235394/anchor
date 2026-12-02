@@ -35,7 +35,7 @@ export function detectVisitorOS(): VisitorOS {
 const FALLBACK_DATA: Omit<ReleaseInfo, 'loading'> = {
   version: FALLBACK_VERSION,
   tagName: `v${FALLBACK_VERSION}`,
-  publishedAt: '2026-11-27',
+  publishedAt: '2026-12-02',
   body: '',
   htmlUrl: `${RELEASES_URL}/latest`,
   macDmgUrl: `${RELEASES_URL}/latest`,

@@ -98,6 +98,14 @@ export function defaultStickyShortcut(): string {
   return 'Alt+Shift+N';
 }
 
+export function defaultClipboardShortcut(): string {
+  return isMacPlatform() ? 'Alt+V' : 'Alt+Shift+V';
+}
+
+export function defaultScreenshotShortcut(): string {
+  return 'Alt+Shift+A';
+}
+
 const WEB_CONFIG_KEY = 'anchor_web_config_v1';
 const WEB_DATA_KEY = 'anchor_web_data_v1';
 
@@ -115,6 +123,13 @@ const DEFAULT_WEB_CONFIG: AppConfig = {
   quickCaptureDefaultMode: 'last',
   stickyShortcutEnabled: true,
   stickyShortcut: defaultStickyShortcut(),
+  clipboardEnabled: true,
+  clipboardShortcut: defaultClipboardShortcut(),
+  clipboardRetention: '7d',
+  clipboardMaxSizeMb: 500,
+  clipboardIgnoredApps: [],
+  screenshotEnabled: true,
+  screenshotShortcut: defaultScreenshotShortcut(),
   gitRemoteUrl: '',
   gitBranch: 'main',
   gitAuthMode: 'system',
@@ -163,6 +178,13 @@ export const storageApi = {
         quickCaptureShortcut: cfg.quickCaptureShortcut || defaultQuickCaptureShortcut(),
         quickCaptureDefaultMode: cfg.quickCaptureDefaultMode || 'last',
         stickyShortcut: cfg.stickyShortcut || defaultStickyShortcut(),
+        clipboardEnabled: cfg.clipboardEnabled ?? true,
+        clipboardShortcut: cfg.clipboardShortcut || defaultClipboardShortcut(),
+        clipboardRetention: cfg.clipboardRetention || '7d',
+        clipboardMaxSizeMb: cfg.clipboardMaxSizeMb ?? 500,
+        clipboardIgnoredApps: Array.isArray(cfg.clipboardIgnoredApps) ? cfg.clipboardIgnoredApps : [],
+        screenshotEnabled: cfg.screenshotEnabled ?? true,
+        screenshotShortcut: cfg.screenshotShortcut || defaultScreenshotShortcut(),
       };
     }
     if (isWebsiteDemoMode()) {
