@@ -1,10 +1,17 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowRight,
   ArrowUpRight,
   Check,
+  Copy,
   Download,
+  Eye,
   Grid2x2,
+  Languages,
+  Loader2,
   Pin,
+  ScanText,
+  Settings,
   Square,
   Type,
   Undo2,
@@ -45,9 +52,26 @@ import {
   type ScreenshotTool,
   type StrokeSize,
 } from '@/domain/screenshot';
+import {
+  TRANSLATION_LANGUAGES,
+  computeTranslatedOverlayBounds,
+  getTranslationLanguageLabel,
+  groupOcrLinesIntoParagraphs,
+  layoutTranslatedParagraphBlocks,
+  resolveSmartTargetLanguage,
+  sampleBlockBackdropStyle,
+  type OcrResult,
+  type ParagraphBlock,
+  type RenderedTranslatedBlock,
+  type TranslationDownloadProgress,
+  type TranslationEngineInfo,
+  type TranslationLangCode,
+  type TranslationTargetPref,
+} from '@/domain/screenshotOcr';
 import type { Lang } from '@/domain/types';
 import { clipboardApi } from '@/services/clipboard';
 import { screenshotApi } from '@/services/screenshot';
+import { screenshotOcrApi } from '@/services/screenshotOcr';
 import { isMacPlatform, storageApi } from '@/services/storage';
 
 const HANDLES: ResizeHandle[] = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'];
@@ -236,6 +260,102 @@ function drawAnnotationOp(
   }
 }
 
+function drawRoundedRectPath(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number,
+) {
+  const radius = Math.max(0, Math.min(r, w / 2, h / 2));
+  ctx.beginPath();
+  ctx.moveTo(x + radius, y);
+  ctx.lineTo(x + w - radius, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + radius);
+  ctx.lineTo(x + w, y + h - radius);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - radius, y + h);
+  ctx.lineTo(x + radius, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - radius);
+  ctx.lineTo(x, y + radius);
+  ctx.quadraticCurveTo(x, y, x + radius, y);
+  ctx.closePath();
+}
+
+function drawTranslatedBlocks(
+  ctx: CanvasRenderingContext2D,
+  blocks: readonly RenderedTranslatedBlock[],
+  selectionX: number,
+  selectionY: number,
+  offsetX = 0,
+  offsetY = 0,
+) {
+  const padX = 5;
+  const padY = 3;
+  for (const block of blocks) {
+    const { box, fontSize, lineHeight, lines } = block.layout;
+    const rx = selectionX + box.x - offsetX;
+    const ry = selectionY + box.y - offsetY;
+
+    ctx.save();
+    drawRoundedRectPath(ctx, rx, ry, box.width, box.height, 4);
+    ctx.fillStyle = block.backdrop.fillStyle;
+    ctx.fill();
+    if (block.backdrop.borderColor) {
+      ctx.strokeStyle = block.backdrop.borderColor;
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    }
+
+    ctx.fillStyle = block.backdrop.textColor;
+    ctx.font = `500 ${fontSize}px ${ANNOTATION_FONT_FAMILY}`;
+    ctx.textBaseline = 'alphabetic';
+    const metrics = ctx.measureText('Ag中文');
+    const baselineOffset = computeCanvasTextBaselineOffset(fontSize, lineHeight, metrics);
+    for (let i = 0; i < lines.length; i++) {
+      ctx.fillText(lines[i], rx + padX, ry + padY + i * lineHeight + baselineOffset);
+    }
+    ctx.restore();
+  }
+}
+
+function sampleEdgePixelsForBlock(
+  srcCtx: CanvasRenderingContext2D,
+  srcW: number,
+  srcH: number,
+  selection: LogicalRect,
+  block: ParagraphBlock,
+  actualSf: number,
+): [number, number, number][] {
+  const samples: [number, number, number][] = [];
+  const x0 = Math.round((selection.x + block.x * selection.width) * actualSf);
+  const y0 = Math.round((selection.y + block.y * selection.height) * actualSf);
+  const x1 = Math.round((selection.x + (block.x + block.width) * selection.width) * actualSf);
+  const y1 = Math.round((selection.y + (block.y + block.height) * selection.height) * actualSf);
+  const margin = Math.max(2, Math.round(3 * actualSf));
+
+  const pushAt = (px: number, py: number) => {
+    const cx = Math.max(0, Math.min(srcW - 1, px));
+    const cy = Math.max(0, Math.min(srcH - 1, py));
+    const d = srcCtx.getImageData(cx, cy, 1, 1).data;
+    samples.push([d[0], d[1], d[2]]);
+  };
+
+  const stepsX = 8;
+  for (let i = 0; i <= stepsX; i++) {
+    const px = Math.round(x0 + ((x1 - x0) * i) / stepsX);
+    pushAt(px, y0 - margin);
+    pushAt(px, y1 + margin);
+  }
+  const stepsY = 4;
+  for (let i = 1; i < stepsY; i++) {
+    const py = Math.round(y0 + ((y1 - y0) * i) / stepsY);
+    pushAt(x0 - margin, py);
+    pushAt(x1 + margin, py);
+  }
+  return samples;
+}
+
 interface TextDraft {
   editingIndex: number | null;
   x: number;
@@ -260,13 +380,36 @@ export const ScreenshotOverlayWindow: React.FC = () => {
   const [cursorHex, setCursorHex] = useState<string>('#000000');
   const [busy, setBusy] = useState(false);
   const [errorToast, setErrorToast] = useState<string | null>(null);
+  const [infoToast, setInfoToast] = useState<string | null>(null);
+  const [preferredTargetLang, setPreferredTargetLang] = useState<TranslationTargetPref>('auto');
+  const [engineInfo, setEngineInfo] = useState<TranslationEngineInfo | null>(null);
+
+  // In-place OCR & offline translation states
+  const [ocrResult, setOcrResult] = useState<OcrResult | null>(null);
+  const [paragraphBlocks, setParagraphBlocks] = useState<ParagraphBlock[]>([]);
+  const [ocrLoading, setOcrLoading] = useState(false);
+  const [translateLoading, setTranslateLoading] = useState(false);
+  const [sourceLang, setSourceLang] = useState<TranslationLangCode>('en');
+  const [targetLang, setTargetLang] = useState<TranslationLangCode>('zh-Hans');
+  const [renderedTranslations, setRenderedTranslations] = useState<RenderedTranslatedBlock[]>([]);
+  const [translationActive, setTranslationActive] = useState(false);
+  const [showOriginalCompare, setShowOriginalCompare] = useState(false);
+  const [missingLangs, setMissingLangs] = useState<TranslationLangCode[]>([]);
+  const [downloadingLang, setDownloadingLang] = useState<TranslationLangCode | null>(null);
+  const [downloadProgress, setDownloadProgress] = useState<TranslationDownloadProgress | null>(null);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const magnifierRef = useRef<HTMLCanvasElement | null>(null);
   const sourceCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const measureCtxRef = useRef<CanvasRenderingContext2D | null>(null);
   const textInputRef = useRef<HTMLTextAreaElement | null>(null);
   const isComposingRef = useRef(false);
   const activeSessionIdRef = useRef<string | null>(null);
+  const ocrReqSeqRef = useRef(0);
+  const translateReqSeqRef = useRef(0);
+  const translationPairCacheRef = useRef<Map<string, string[]>>(new Map());
+  const infoToastTimerRef = useRef<number | null>(null);
+  const errorToastTimerRef = useRef<number | null>(null);
 
   const dragRef = useRef<
     | { kind: 'none' }
@@ -280,6 +423,35 @@ export const ScreenshotOverlayWindow: React.FC = () => {
 
   const isEn = lang === 'en';
   const isMac = isMacPlatform();
+
+  const showTransientInfo = useCallback((msg: string) => {
+    setInfoToast(msg);
+    if (infoToastTimerRef.current) window.clearTimeout(infoToastTimerRef.current);
+    infoToastTimerRef.current = window.setTimeout(() => setInfoToast(null), 1800);
+  }, []);
+
+  const showTransientError = useCallback((msg: string) => {
+    setErrorToast(msg);
+    if (errorToastTimerRef.current) window.clearTimeout(errorToastTimerRef.current);
+    errorToastTimerRef.current = window.setTimeout(() => setErrorToast(null), 3200);
+  }, []);
+
+  const clearOcrAndTranslateState = useCallback(() => {
+    ocrReqSeqRef.current += 1;
+    translateReqSeqRef.current += 1;
+    translationPairCacheRef.current.clear();
+    setOcrResult(null);
+    setParagraphBlocks([]);
+    setOcrLoading(false);
+    setTranslateLoading(false);
+    setRenderedTranslations([]);
+    setTranslationActive(false);
+    setShowOriginalCompare(false);
+    setMissingLangs([]);
+    setDownloadingLang(null);
+    setDownloadProgress(null);
+    window.getSelection()?.removeAllRanges();
+  }, []);
 
   const clearDisplayCanvas = useCallback(() => {
     const canvas = canvasRef.current;
@@ -300,8 +472,10 @@ export const ScreenshotOverlayWindow: React.FC = () => {
     setHoveredTextIndex(-1);
     setBusy(false);
     setErrorToast(null);
+    setInfoToast(null);
+    clearOcrAndTranslateState();
     dragRef.current = { kind: 'none' };
-  }, []);
+  }, [clearOcrAndTranslateState]);
 
   const loadSessionFrame = useCallback(
     async (nextSession: ScreenshotMonitorSession) => {
@@ -400,10 +574,21 @@ export const ScreenshotOverlayWindow: React.FC = () => {
     let unlistenReady: (() => void) | null = null;
     let unlistenCleared: (() => void) | null = null;
     let unlistenPrefs: (() => void) | null = null;
+    let unlistenDownload: (() => void) | null = null;
 
     storageApi.getAppConfig().then((cfg) => {
-      if (!disposed) setLang(cfg.lang);
+      if (!disposed) {
+        setLang(cfg.lang);
+        setPreferredTargetLang(cfg.screenshotTranslateTargetLang || 'auto');
+      }
     });
+
+    screenshotOcrApi
+      .getEngineInfo()
+      .then((info) => {
+        if (!disposed) setEngineInfo(info);
+      })
+      .catch(() => {});
 
     screenshotApi.getSession().then((s) => {
       if (!disposed && s) void loadSessionFrame(s);
@@ -426,16 +611,32 @@ export const ScreenshotOverlayWindow: React.FC = () => {
     });
 
     clipboardApi.onPrefsChanged((p) => {
-      if (!disposed) setLang(p.lang);
+      if (!disposed) {
+        setLang(p.lang);
+        if (p.screenshotTranslateTargetLang !== undefined) {
+          setPreferredTargetLang(p.screenshotTranslateTargetLang || 'auto');
+        }
+      }
     }).then((fn) => {
       unlistenPrefs = fn;
     });
+
+    screenshotOcrApi
+      .onDownloadProgress((prog) => {
+        if (!disposed) setDownloadProgress(prog);
+      })
+      .then((fn) => {
+        unlistenDownload = fn;
+      });
 
     return () => {
       disposed = true;
       unlistenReady?.();
       unlistenCleared?.();
       unlistenPrefs?.();
+      unlistenDownload?.();
+      if (infoToastTimerRef.current) window.clearTimeout(infoToastTimerRef.current);
+      if (errorToastTimerRef.current) window.clearTimeout(errorToastTimerRef.current);
     };
   }, [loadSessionFrame, resetCaptureState, clearDisplayCanvas]);
 
@@ -526,16 +727,25 @@ export const ScreenshotOverlayWindow: React.FC = () => {
     ctx.fillRect(0, 0, logW, logH);
 
     if (selection && selection.width >= 2 && selection.height >= 2) {
-      // Clip to selection and reveal crisp un-dimmed frame + annotations
+      const showTranslated =
+        translationActive && !showOriginalCompare && renderedTranslations.length > 0;
+      const revealRect = showTranslated
+        ? computeTranslatedOverlayBounds(selection, renderedTranslations, viewportBounds)
+        : selection;
+
+      // Clip to selection (or union with expanded translated blocks) so long translations never clip
       ctx.save();
       ctx.beginPath();
-      ctx.rect(selection.x, selection.y, selection.width, selection.height);
+      ctx.rect(revealRect.x, revealRect.y, revealRect.width, revealRect.height);
       ctx.clip();
 
       ctx.setTransform(1, 0, 0, 1, 0, 0);
       ctx.drawImage(srcCanvas, 0, 0);
 
       ctx.setTransform(actualSf, 0, 0, actualSf, 0, 0);
+      if (showTranslated) {
+        drawTranslatedBlocks(ctx, renderedTranslations, selection.x, selection.y);
+      }
       for (let i = 0; i < annotations.length; i++) {
         // Hide the currently re-edited text op on canvas so there is no ghost duplicate behind the textarea
         if (textDraft && textDraft.editingIndex === i) continue;
@@ -565,11 +775,11 @@ export const ScreenshotOverlayWindow: React.FC = () => {
       }
       ctx.restore();
 
-      // Selection border
+      // Selection border (wraps expanded translation bounds when active so border never cuts across lines)
       ctx.save();
       ctx.strokeStyle = '#007AFF';
       ctx.lineWidth = 1.5;
-      ctx.strokeRect(selection.x, selection.y, selection.width, selection.height);
+      ctx.strokeRect(revealRect.x, revealRect.y, revealRect.width, revealRect.height);
 
       // 8 circular resize handles when in select mode
       if (tool === 'select') {
@@ -625,6 +835,9 @@ export const ScreenshotOverlayWindow: React.FC = () => {
     tool,
     textDraft,
     hoveredTextIndex,
+    translationActive,
+    showOriginalCompare,
+    renderedTranslations,
   ]);
 
   // Render live 8x pixel magnifier when selecting (reactive state `isCreatingSelection`!)
@@ -701,11 +914,17 @@ export const ScreenshotOverlayWindow: React.FC = () => {
         })
       : annotations;
 
+    const showTranslated =
+      translationActive && !showOriginalCompare && renderedTranslations.length > 0;
+    const exportRect = showTranslated
+      ? computeTranslatedOverlayBounds(selection, renderedTranslations, viewportBounds)
+      : selection;
+
     const actualSf = srcCanvas.width / Math.max(1, viewportBounds.width);
-    const sx = Math.max(0, Math.round(selection.x * actualSf));
-    const sy = Math.max(0, Math.round(selection.y * actualSf));
-    const sw = Math.max(1, Math.min(srcCanvas.width - sx, Math.round(selection.width * actualSf)));
-    const sh = Math.max(1, Math.min(srcCanvas.height - sy, Math.round(selection.height * actualSf)));
+    const sx = Math.max(0, Math.round(exportRect.x * actualSf));
+    const sy = Math.max(0, Math.round(exportRect.y * actualSf));
+    const sw = Math.max(1, Math.min(srcCanvas.width - sx, Math.round(exportRect.width * actualSf)));
+    const sh = Math.max(1, Math.min(srcCanvas.height - sy, Math.round(exportRect.height * actualSf)));
 
     const outCanvas = document.createElement('canvas');
     outCanvas.width = sw;
@@ -716,6 +935,16 @@ export const ScreenshotOverlayWindow: React.FC = () => {
 
     octx.drawImage(srcCanvas, sx, sy, sw, sh, 0, 0, sw, sh);
     octx.setTransform(actualSf, 0, 0, actualSf, 0, 0);
+    if (showTranslated) {
+      drawTranslatedBlocks(
+        octx,
+        renderedTranslations,
+        selection.x,
+        selection.y,
+        exportRect.x,
+        exportRect.y,
+      );
+    }
     for (const op of allOps) {
       drawAnnotationOp(
         octx,
@@ -724,8 +953,8 @@ export const ScreenshotOverlayWindow: React.FC = () => {
         srcCanvas.height,
         op,
         actualSf,
-        selection.x,
-        selection.y,
+        exportRect.x,
+        exportRect.y,
       );
     }
 
@@ -735,7 +964,17 @@ export const ScreenshotOverlayWindow: React.FC = () => {
     if (!blob) return null;
     const buf = await blob.arrayBuffer();
     return { bytes: new Uint8Array(buf), width: sw, height: sh };
-  }, [selection, annotations, textDraft, color, strokeSize, viewportBounds.width]);
+  }, [
+    selection,
+    annotations,
+    textDraft,
+    color,
+    strokeSize,
+    viewportBounds,
+    translationActive,
+    showOriginalCompare,
+    renderedTranslations,
+  ]);
 
   const handleCompleteCopy = useCallback(async () => {
     if (busy || !selection) return;
@@ -784,11 +1023,298 @@ export const ScreenshotOverlayWindow: React.FC = () => {
     await screenshotApi.cancelScreenshot();
   }, [resetCaptureState]);
 
+  const measureTextWidth = useCallback((segment: string, fontSize: number): number => {
+    if (!measureCtxRef.current) {
+      const c = document.createElement('canvas');
+      measureCtxRef.current = c.getContext('2d');
+    }
+    const mctx = measureCtxRef.current;
+    if (!mctx) return segment.length * fontSize * 0.72;
+    mctx.font = `500 ${fontSize}px ${ANNOTATION_FONT_FAMILY}`;
+    return mctx.measureText(segment).width;
+  }, []);
+
+  const buildRenderedTranslations = useCallback(
+    (
+      blocks: readonly ParagraphBlock[],
+      translations: readonly string[],
+      sel: LogicalRect,
+    ): RenderedTranslatedBlock[] => {
+      const srcCanvas = sourceCanvasRef.current;
+      const srcCtx = srcCanvas?.getContext('2d', { willReadFrequently: true }) ?? null;
+      const actualSf = srcCanvas ? srcCanvas.width / Math.max(1, viewportBounds.width) : 1;
+
+      const backdrops = blocks.map((block) => {
+        const samples =
+          srcCanvas && srcCtx
+            ? sampleEdgePixelsForBlock(
+                srcCtx,
+                srcCanvas.width,
+                srcCanvas.height,
+                sel,
+                block,
+                actualSf,
+              )
+            : [];
+        return sampleBlockBackdropStyle(samples);
+      });
+
+      return layoutTranslatedParagraphBlocks(
+        blocks,
+        translations,
+        backdrops,
+        { width: sel.width, height: sel.height },
+        measureTextWidth,
+      );
+    },
+    [viewportBounds.width, measureTextWidth],
+  );
+
+  const ensureOcrForSelection = useCallback(
+    async (preferredOcrLang?: string): Promise<{ ocr: OcrResult; blocks: ParagraphBlock[] } | null> => {
+      if (!session || !selection || selection.width < 4 || selection.height < 4) return null;
+      if (!preferredOcrLang && ocrResult && paragraphBlocks.length > 0) {
+        return { ocr: ocrResult, blocks: paragraphBlocks };
+      }
+      const seq = ++ocrReqSeqRef.current;
+      setOcrLoading(true);
+      try {
+        const res = await screenshotOcrApi.ocrRegion(session.sessionId, selection, preferredOcrLang);
+        if (ocrReqSeqRef.current !== seq) return null;
+        const blocks = groupOcrLinesIntoParagraphs(res.lines);
+        setOcrResult(res);
+        setParagraphBlocks(blocks);
+        setOcrLoading(false);
+        return { ocr: res, blocks };
+      } catch (err) {
+        if (ocrReqSeqRef.current === seq) {
+          setOcrLoading(false);
+          showTransientError(err instanceof Error ? err.message : String(err));
+        }
+        return null;
+      }
+    },
+    [session, selection, ocrResult, paragraphBlocks, showTransientError],
+  );
+
+  const handleActivateOcr = useCallback(async () => {
+    if (!selection || ocrLoading) return;
+    commitTextDraft();
+    setMissingLangs([]);
+    setTool('ocr');
+    const data = await ensureOcrForSelection();
+    if (!data) return;
+    if (data.ocr.lines.length === 0) {
+      showTransientInfo(isEn ? 'No text detected in selection' : '未在选区内识别到文字');
+      setTool('select');
+    }
+  }, [selection, ocrLoading, commitTextDraft, ensureOcrForSelection, showTransientInfo, isEn]);
+
+  const executeTranslation = useCallback(
+    async (
+      src: TranslationLangCode,
+      tgt: TranslationLangCode,
+      blocks: readonly ParagraphBlock[],
+      sel: LogicalRect,
+    ) => {
+      if (blocks.length === 0) return;
+      const cacheKey = `${src}->${tgt}`;
+      const cached = translationPairCacheRef.current.get(cacheKey);
+      if (cached && cached.length === blocks.length) {
+        setMissingLangs([]);
+        setRenderedTranslations(buildRenderedTranslations(blocks, cached, sel));
+        setTranslationActive(true);
+        setShowOriginalCompare(false);
+        return;
+      }
+
+      const seq = ++translateReqSeqRef.current;
+      setTranslateLoading(true);
+      setMissingLangs([]);
+      try {
+        const res = await screenshotOcrApi.translateBatch(
+          src,
+          tgt,
+          blocks.map((b) => b.text),
+        );
+        if (translateReqSeqRef.current !== seq) return;
+        setTranslateLoading(false);
+
+        if (!res.ok) {
+          if (res.missingLangs.length > 0) {
+            setMissingLangs(res.missingLangs);
+            return;
+          }
+          showTransientError(
+            res.error || (isEn ? 'Offline translation failed' : '本地离线翻译失败'),
+          );
+          return;
+        }
+
+        translationPairCacheRef.current.set(cacheKey, res.translations);
+        setRenderedTranslations(buildRenderedTranslations(blocks, res.translations, sel));
+        setTranslationActive(true);
+        setShowOriginalCompare(false);
+      } catch (err) {
+        if (translateReqSeqRef.current === seq) {
+          setTranslateLoading(false);
+          showTransientError(err instanceof Error ? err.message : String(err));
+        }
+      }
+    },
+    [buildRenderedTranslations, showTransientError, isEn],
+  );
+
+  const handleActivateTranslate = useCallback(async () => {
+    if (!selection || ocrLoading || translateLoading) return;
+    commitTextDraft();
+    setTool('translate');
+    const data = await ensureOcrForSelection();
+    if (!data) return;
+    if (data.blocks.length === 0) {
+      showTransientInfo(isEn ? 'No text detected to translate' : '未在选区内识别到可翻译文字');
+      setTool('select');
+      return;
+    }
+
+    const detected = data.ocr.detectedLang;
+    const nextSrc: TranslationLangCode =
+      ocrResult && translationActive ? sourceLang : detected;
+    const nextTgt: TranslationLangCode =
+      ocrResult && translationActive && targetLang !== nextSrc
+        ? targetLang
+        : resolveSmartTargetLanguage(nextSrc, preferredTargetLang);
+
+    setSourceLang(nextSrc);
+    setTargetLang(nextTgt);
+    await executeTranslation(nextSrc, nextTgt, data.blocks, selection);
+  }, [
+    selection,
+    ocrLoading,
+    translateLoading,
+    commitTextDraft,
+    ensureOcrForSelection,
+    showTransientInfo,
+    isEn,
+    ocrResult,
+    translationActive,
+    sourceLang,
+    targetLang,
+    preferredTargetLang,
+    executeTranslation,
+  ]);
+
+  const handleChangeTranslateLanguages = useCallback(
+    async (nextSrc: TranslationLangCode, nextTgt: TranslationLangCode) => {
+      if (!selection) return;
+      const adjustedTgt =
+        nextSrc === nextTgt ? resolveSmartTargetLanguage(nextSrc, 'auto') : nextTgt;
+      setSourceLang(nextSrc);
+      setTargetLang(adjustedTgt);
+      setMissingLangs([]);
+
+      // On Windows, if user switches source language manually (e.g. Japanese), re-run OCR with preferredLang
+      let blocksToUse = paragraphBlocks;
+      if (!isMac && nextSrc !== ocrResult?.detectedLang) {
+        const refreshed = await ensureOcrForSelection(nextSrc);
+        if (refreshed && refreshed.blocks.length > 0) {
+          blocksToUse = refreshed.blocks;
+          translationPairCacheRef.current.clear();
+        }
+      }
+      if (blocksToUse.length > 0) {
+        await executeTranslation(nextSrc, adjustedTgt, blocksToUse, selection);
+      }
+    },
+    [selection, paragraphBlocks, isMac, ocrResult, ensureOcrForSelection, executeTranslation],
+  );
+
+  const handleCopyActiveText = useCallback(
+    async (preferSelection = true) => {
+      const selected = preferSelection ? window.getSelection()?.toString().trim() ?? '' : '';
+      let textToCopy = selected;
+      let label = isEn ? 'Copied selected text' : '已复制选中文字';
+
+      if (!textToCopy) {
+        if (tool === 'translate' && renderedTranslations.length > 0 && !showOriginalCompare) {
+          textToCopy = renderedTranslations.map((b) => b.translatedText).join('\n');
+          label = isEn ? 'Copied translation' : '已复制全部译文';
+        } else if (ocrResult?.fullText) {
+          textToCopy = ocrResult.fullText;
+          label = isEn ? 'Copied all text' : '已复制全部文字';
+        }
+      }
+      if (!textToCopy) return;
+      try {
+        await screenshotOcrApi.copyText(textToCopy);
+        showTransientInfo(label);
+      } catch (err) {
+        showTransientError(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [tool, renderedTranslations, showOriginalCompare, ocrResult, isEn, showTransientInfo, showTransientError],
+  );
+
+  const handleDownloadMissingPacks = useCallback(async () => {
+    if (!selection || missingLangs.length === 0) return;
+    const isNativeMac = engineInfo?.engine === 'macos_native';
+
+    if (isNativeMac) {
+      // Dismiss fullscreen overlay first so macOS's native Download Languages sheet is never obscured.
+      resetCaptureState();
+      try {
+        await screenshotOcrApi.requestMacosDownload(sourceLang, targetLang, true);
+      } catch {
+        // User may cancel native sheet
+      }
+      return;
+    }
+
+    const targets = [...missingLangs];
+    for (const langCode of targets) {
+      setDownloadingLang(langCode);
+      setDownloadProgress({
+        lang: langCode,
+        phase: 'fetching_manifest',
+        downloadedBytes: 0,
+        totalBytes: 0,
+        percent: 0,
+      });
+      try {
+        await screenshotOcrApi.downloadLangPack(langCode);
+      } catch (err) {
+        setDownloadingLang(null);
+        setDownloadProgress(null);
+        showTransientError(err instanceof Error ? err.message : String(err));
+        return;
+      }
+    }
+
+    setDownloadingLang(null);
+    setDownloadProgress(null);
+    setMissingLangs([]);
+    if (paragraphBlocks.length > 0 && selection) {
+      await executeTranslation(sourceLang, targetLang, paragraphBlocks, selection);
+    }
+  }, [
+    selection,
+    missingLangs,
+    engineInfo,
+    resetCaptureState,
+    sourceLang,
+    targetLang,
+    showTransientError,
+    paragraphBlocks,
+    executeTranslation,
+  ]);
+
   // Keyboard shortcuts inside overlay
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (isComposingRef.current || e.isComposing) return;
       const mod = isMac ? e.metaKey : e.ctrlKey;
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      const inFormControl = tag === 'SELECT' || tag === 'INPUT' || tag === 'TEXTAREA';
 
       if (textDraft) {
         if (e.key === 'Escape') {
@@ -804,7 +1330,22 @@ export const ScreenshotOverlayWindow: React.FC = () => {
 
       if (e.key === 'Escape') {
         e.preventDefault();
+        if (tool === 'ocr' || tool === 'translate') {
+          window.getSelection()?.removeAllRanges();
+          if (tool === 'translate') {
+            setTranslationActive(false);
+            setMissingLangs([]);
+          }
+          setTool('select');
+          return;
+        }
         void handleCancel();
+        return;
+      }
+
+      if ((tool === 'ocr' || tool === 'translate') && mod && (e.key === 'c' || e.key === 'C')) {
+        e.preventDefault();
+        void handleCopyActiveText(true);
         return;
       }
 
@@ -814,20 +1355,44 @@ export const ScreenshotOverlayWindow: React.FC = () => {
         return;
       }
 
+      if (selection && !inFormControl && !mod && (e.key === 'o' || e.key === 'O')) {
+        e.preventDefault();
+        void handleActivateOcr();
+        return;
+      }
+
+      if (selection && !inFormControl && !mod && (e.key === 'l' || e.key === 'L')) {
+        e.preventDefault();
+        void handleActivateTranslate();
+        return;
+      }
+
       if (mod && (e.key === 'z' || e.key === 'Z')) {
         e.preventDefault();
         setAnnotations((prev) => undoAnnotation(prev));
         return;
       }
 
-      if (selection && e.key === 'Enter') {
+      if (selection && !inFormControl && e.key === 'Enter') {
         e.preventDefault();
         void handleCompleteCopy();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isMac, textDraft, selection, cursorHex, commitTextDraft, handleCancel, handleCompleteCopy]);
+  }, [
+    isMac,
+    textDraft,
+    tool,
+    selection,
+    cursorHex,
+    commitTextDraft,
+    handleCancel,
+    handleCompleteCopy,
+    handleCopyActiveText,
+    handleActivateOcr,
+    handleActivateTranslate,
+  ]);
 
   const hitTestHandle = (pt: Point2D, rect: LogicalRect): ResizeHandle | null => {
     for (const h of HANDLES) {
@@ -851,13 +1416,22 @@ export const ScreenshotOverlayWindow: React.FC = () => {
       } else if (textDraft) {
         commitTextDraft();
       } else if (tool !== 'select') {
+        window.getSelection()?.removeAllRanges();
+        if (tool === 'translate') {
+          setTranslationActive(false);
+          setMissingLangs([]);
+        }
         setTool('select');
       } else {
         setSelection(null);
         setAnnotations([]);
+        clearOcrAndTranslateState();
       }
       return;
     }
+
+    // Allow native browser text drag-selection inside OCR / Translated text overlay!
+    if (target.closest('[data-screenshot-text-layer]')) return;
     if (e.button !== 0) return;
 
     const pt = { x: e.clientX, y: e.clientY };
@@ -884,6 +1458,7 @@ export const ScreenshotOverlayWindow: React.FC = () => {
     if (tool === 'select') {
       const handle = hitTestHandle(pt, selection);
       if (handle) {
+        clearOcrAndTranslateState();
         dragRef.current = { kind: 'resize', handle, start: pt, originRect: selection };
         return;
       }
@@ -894,12 +1469,14 @@ export const ScreenshotOverlayWindow: React.FC = () => {
         return;
       }
       if (isInsideRect(pt, selection)) {
+        clearOcrAndTranslateState();
         dragRef.current = { kind: 'move', start: pt, originRect: selection };
         return;
       }
       return;
     }
 
+    if (tool === 'ocr' || tool === 'translate') return;
     if (!isInsideRect(pt, selection)) return;
 
     if (tool === 'text') {
@@ -1051,6 +1628,9 @@ export const ScreenshotOverlayWindow: React.FC = () => {
 
   const cursorStyle = useMemo(() => {
     if (!selection || isCreatingSelection) return 'crosshair';
+    if (tool === 'ocr' || tool === 'translate') {
+      return isInsideRect(cursorPos, selection) ? 'text' : 'default';
+    }
     if (tool === 'select') {
       const h = hitTestHandle(cursorPos, selection);
       if (h) return HANDLE_CURSORS[h];
@@ -1067,8 +1647,19 @@ export const ScreenshotOverlayWindow: React.FC = () => {
     if (!selection || selection.width < 8 || selection.height < 8 || isCreatingSelection) {
       return null;
     }
-    return computeFloatingToolbarPos(selection, viewportBounds, { width: 452, height: 46 });
-  }, [selection, viewportBounds, isCreatingSelection]);
+    const anchorRect =
+      translationActive && !showOriginalCompare && renderedTranslations.length > 0
+        ? computeTranslatedOverlayBounds(selection, renderedTranslations, viewportBounds)
+        : selection;
+    return computeFloatingToolbarPos(anchorRect, viewportBounds, { width: 552, height: 46 });
+  }, [
+    selection,
+    viewportBounds,
+    isCreatingSelection,
+    translationActive,
+    showOriginalCompare,
+    renderedTranslations,
+  ]);
 
   const magLeft = cursorPos.x + 22 + 132 > viewportBounds.width ? cursorPos.x - 152 : cursorPos.x + 22;
   const magTop = cursorPos.y + 22 + 168 > viewportBounds.height ? cursorPos.y - 186 : cursorPos.y + 22;
@@ -1258,11 +1849,120 @@ export const ScreenshotOverlayWindow: React.FC = () => {
           );
         })()}
 
+      {/* WeChat-Style In-Place Selectable OCR Text Layer */}
+      {selection && tool === 'ocr' && ocrResult && ocrResult.lines.length > 0 && (
+        <div
+          data-screenshot-text-layer
+          className="fixed z-30 overflow-hidden select-text"
+          style={{
+            left: selection.x,
+            top: selection.y,
+            width: selection.width,
+            height: selection.height,
+            userSelect: 'text',
+            WebkitUserSelect: 'text',
+          }}
+        >
+          {ocrResult.lines.map((line, idx) => {
+            const lx = line.x * selection.width;
+            const ly = line.y * selection.height;
+            const lw = Math.max(8, line.width * selection.width);
+            const lh = Math.max(10, line.height * selection.height);
+            const fs = Math.max(10, Math.round(lh * 0.84 * 10) / 10);
+            const measuredW = Math.max(1, measureTextWidth(line.text, fs));
+            const scaleX = Math.max(0.45, Math.min(2.2, lw / measuredW));
+            return (
+              <span
+                key={`${idx}_${Math.round(lx)}_${Math.round(ly)}`}
+                className="ap-ocr-line-span absolute block whitespace-pre leading-none rounded-[3px]"
+                style={{
+                  left: lx,
+                  top: ly,
+                  width: lw,
+                  height: lh,
+                  fontSize: fs,
+                  lineHeight: `${lh}px`,
+                  fontFamily: ANNOTATION_FONT_FAMILY,
+                  color: 'transparent',
+                  background: 'rgba(59, 130, 246, 0.10)',
+                  boxShadow: 'inset 0 0 0 1px rgba(96, 165, 250, 0.28)',
+                  cursor: 'text',
+                  overflow: 'visible',
+                  userSelect: 'text',
+                  WebkitUserSelect: 'text',
+                }}
+              >
+                <span
+                  className="ap-ocr-line-span inline-block origin-left whitespace-pre"
+                  style={{
+                    transform: `scaleX(${scaleX})`,
+                    color: 'transparent',
+                    userSelect: 'text',
+                    WebkitUserSelect: 'text',
+                  }}
+                >
+                  {line.text}
+                </span>
+                {'\n'}
+              </span>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Selectable Transparent Overlay over In-Place Translated Blocks */}
+      {selection &&
+        tool === 'translate' &&
+        translationActive &&
+        !showOriginalCompare &&
+        renderedTranslations.length > 0 && (
+          <div
+            data-screenshot-text-layer
+            className="fixed z-30 overflow-visible select-text"
+            style={{
+              left: selection.x,
+              top: selection.y,
+              width: selection.width,
+              height: selection.height,
+              userSelect: 'text',
+              WebkitUserSelect: 'text',
+            }}
+          >
+            {renderedTranslations.map((block) => (
+              <div
+                key={block.id}
+                className="ap-translated-select-span absolute overflow-visible"
+                style={{
+                  left: block.layout.box.x,
+                  top: block.layout.box.y,
+                  width: block.layout.box.width,
+                  height: block.layout.box.height,
+                  padding: '3px 5px',
+                  fontFamily: ANNOTATION_FONT_FAMILY,
+                  fontSize: block.layout.fontSize,
+                  fontWeight: 500,
+                  lineHeight: `${block.layout.lineHeight}px`,
+                  color: 'transparent',
+                  whiteSpace: 'pre-wrap',
+                  cursor: 'text',
+                  userSelect: 'text',
+                  WebkitUserSelect: 'text',
+                }}
+              >
+                {block.layout.lines.join('\n')}
+                {'\n'}
+              </div>
+            ))}
+          </div>
+        )}
+
       {/* Floating Annotation & Action Toolbar */}
       {toolbarPlacement && (
         <div
           data-screenshot-ui
-          className="fixed z-40 flex flex-col items-end gap-1.5"
+          className={`fixed z-40 flex items-end gap-1.5 ${
+            toolbarPlacement.side === 'top' ? 'flex-col-reverse' : 'flex-col'
+          }`}
           style={{ left: toolbarPlacement.x, top: toolbarPlacement.y }}
         >
           {/* Main Toolbar */}
@@ -1295,6 +1995,64 @@ export const ScreenshotOverlayWindow: React.FC = () => {
                 </button>
               );
             })}
+
+            <div className="w-px h-5 bg-white/15 mx-0.5" />
+
+            {/* OCR Text Extract */}
+            <button
+              type="button"
+              title={isEn ? 'Extract Text (O)' : '提取文字 (O)'}
+              disabled={ocrLoading}
+              onClick={() => {
+                if (tool === 'ocr') {
+                  window.getSelection()?.removeAllRanges();
+                  setTool('select');
+                } else {
+                  void handleActivateOcr();
+                }
+              }}
+              className="px-2 py-1 rounded-lg text-xs font-medium flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50"
+              style={{
+                background: tool === 'ocr' ? '#2563EB' : 'transparent',
+                color: tool === 'ocr' ? '#ffffff' : '#e2e8f0',
+              }}
+            >
+              {ocrLoading && tool === 'ocr' ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <ScanText className="w-3.5 h-3.5" />
+              )}
+              <span>{isEn ? 'Text' : '提字'}</span>
+            </button>
+
+            {/* Offline In-Place Translation */}
+            <button
+              type="button"
+              title={isEn ? 'Offline Translate (L)' : '本地离线翻译 (L)'}
+              disabled={ocrLoading || translateLoading}
+              onClick={() => {
+                if (tool === 'translate') {
+                  setTranslationActive(false);
+                  setMissingLangs([]);
+                  setTool('select');
+                } else {
+                  void handleActivateTranslate();
+                }
+              }}
+              className="px-2 py-1 rounded-lg text-xs font-medium flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50"
+              style={{
+                background:
+                  tool === 'translate' || translationActive ? '#2563EB' : 'transparent',
+                color: tool === 'translate' || translationActive ? '#ffffff' : '#e2e8f0',
+              }}
+            >
+              {(ocrLoading || translateLoading) && tool === 'translate' ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Languages className="w-3.5 h-3.5" />
+              )}
+              <span>{isEn ? 'Translate' : '翻译'}</span>
+            </button>
 
             <div className="w-px h-5 bg-white/15 mx-0.5" />
 
@@ -1409,6 +2167,231 @@ export const ScreenshotOverlayWindow: React.FC = () => {
               )}
             </div>
           )}
+
+          {/* Secondary OCR Bar */}
+          {tool === 'ocr' && (
+            <div className="flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-slate-900/92 text-slate-100 border border-white/15 shadow-xl backdrop-blur-xl text-xs">
+              {ocrLoading ? (
+                <span className="flex items-center gap-1.5 text-sky-300">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  {isEn ? 'Extracting text locally...' : '正在本地识别文字...'}
+                </span>
+              ) : (
+                <>
+                  <span className="text-slate-300">
+                    {isEn
+                      ? `${ocrResult?.lines.length ?? 0} lines · Drag on image to select`
+                      : `已识别 ${ocrResult?.lines.length ?? 0} 行 · 可在图上直接划选`}
+                  </span>
+                  <div className="w-px h-4 bg-white/15" />
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyActiveText(true)}
+                    className="px-2 py-0.5 rounded-md bg-blue-600 hover:bg-blue-500 text-white font-medium flex items-center gap-1 cursor-pointer"
+                  >
+                    <Copy className="w-3 h-3" />
+                    <span>{isEn ? 'Copy (⌘C)' : '复制 (⌘C)'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleActivateTranslate()}
+                    className="px-2 py-0.5 rounded-md hover:bg-white/12 text-sky-300 flex items-center gap-1 cursor-pointer"
+                  >
+                    <Languages className="w-3 h-3" />
+                    <span>{isEn ? 'Translate' : '翻译'}</span>
+                  </button>
+                  {ocrResult?.missingWindowsOcrLang && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void screenshotOcrApi.openOsLanguageSettings('windows_language', true)
+                      }
+                      className="px-2 py-0.5 rounded-md bg-amber-500/20 text-amber-300 hover:bg-amber-500/30 flex items-center gap-1 cursor-pointer"
+                    >
+                      <Settings className="w-3 h-3" />
+                      <span>{isEn ? 'Install OCR Pack' : '安装系统 OCR 语言包'}</span>
+                    </button>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+
+          {/* Secondary Translation Control Bar */}
+          {tool === 'translate' && (
+            <div className="flex flex-col items-end gap-1.5">
+              <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-900/92 text-slate-100 border border-white/15 shadow-xl backdrop-blur-xl text-xs">
+                {ocrLoading || translateLoading ? (
+                  <span className="flex items-center gap-1.5 text-sky-300 px-1">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    {ocrLoading
+                      ? isEn
+                        ? 'Recognizing text...'
+                        : '正在识别文字...'
+                      : isEn
+                        ? 'Translating locally...'
+                        : '正在本地离线翻译...'}
+                  </span>
+                ) : (
+                  <>
+                    <select
+                      aria-label={isEn ? 'Source language' : '源语言'}
+                      value={sourceLang}
+                      onChange={(e) =>
+                        void handleChangeTranslateLanguages(
+                          e.target.value as TranslationLangCode,
+                          targetLang,
+                        )
+                      }
+                      className="bg-slate-800/95 text-slate-100 border border-white/15 rounded-md px-1.5 py-0.5 text-xs outline-none cursor-pointer"
+                    >
+                      {TRANSLATION_LANGUAGES.map((item) => (
+                        <option key={item.code} value={item.code}>
+                          {isEn ? item.labelEn : item.labelZh}
+                        </option>
+                      ))}
+                    </select>
+                    <ArrowRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                    <select
+                      aria-label={isEn ? 'Target language' : '目标语言'}
+                      value={targetLang}
+                      onChange={(e) =>
+                        void handleChangeTranslateLanguages(
+                          sourceLang,
+                          e.target.value as TranslationLangCode,
+                        )
+                      }
+                      className="bg-slate-800/95 text-slate-100 border border-white/15 rounded-md px-1.5 py-0.5 text-xs outline-none cursor-pointer"
+                    >
+                      {TRANSLATION_LANGUAGES.filter((l) => l.code !== sourceLang).map((item) => (
+                        <option key={item.code} value={item.code}>
+                          {isEn ? item.labelEn : item.labelZh}
+                        </option>
+                      ))}
+                    </select>
+
+                    {renderedTranslations.length > 0 && (
+                      <>
+                        <div className="w-px h-4 bg-white/15 mx-0.5" />
+                        <button
+                          type="button"
+                          onClick={() => setShowOriginalCompare((v) => !v)}
+                          className="px-2 py-0.5 rounded-md flex items-center gap-1 cursor-pointer transition-colors"
+                          style={{
+                            background: showOriginalCompare ? '#2563EB' : 'rgba(255,255,255,0.08)',
+                            color: '#ffffff',
+                          }}
+                        >
+                          <Eye className="w-3 h-3" />
+                          <span>
+                            {showOriginalCompare
+                              ? isEn
+                                ? 'Show Translated'
+                                : '显示译文'
+                              : isEn
+                                ? 'Compare'
+                                : '对比原文'}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyActiveText(true)}
+                          className="px-2 py-0.5 rounded-md hover:bg-white/12 text-slate-200 flex items-center gap-1 cursor-pointer"
+                        >
+                          <Copy className="w-3 h-3" />
+                          <span>{isEn ? 'Copy' : '复制译文'}</span>
+                        </button>
+                      </>
+                    )}
+                  </>
+                )}
+              </div>
+
+              {/* Missing Local Language Pack Prompt Card */}
+              {missingLangs.length > 0 && (
+                <div className="max-w-[440px] px-3 py-2.5 rounded-xl bg-slate-900/95 text-slate-100 border border-amber-400/35 shadow-2xl backdrop-blur-xl text-xs space-y-2">
+                  <div className="font-medium text-amber-200 leading-snug">
+                    {isEn
+                      ? `Missing local offline language pack: ${missingLangs
+                          .map((c) => getTranslationLanguageLabel(c, true))
+                          .join(', ')}`
+                      : `本地缺少离线语言包：${missingLangs
+                          .map((c) => `「${getTranslationLanguageLabel(c, false)}」`)
+                          .join('、')}`}
+                  </div>
+                  <div className="text-[11px] text-slate-300 leading-relaxed">
+                    {engineInfo?.engine === 'macos_native'
+                      ? isEn
+                        ? 'Download once via macOS System Translation to unlock bidirectional offline translation with your installed languages.'
+                        : '通过 macOS 系统语言包下载一次，此后即可与本地已有语言包永久离线双向互转。'
+                      : isEn
+                        ? 'Download once to your local cache (~50–72 MB per language) for 100% offline bidirectional translation.'
+                        : '下载一次到本地缓存（单语种约 48–72 MB），完成后即可与本地已有语言包 100% 离线双向互转。'}
+                  </div>
+
+                  {downloadingLang && downloadProgress ? (
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between text-[11px] text-sky-300">
+                        <span>
+                          {isEn
+                            ? `Downloading ${getTranslationLanguageLabel(downloadingLang, true)}...`
+                            : `正在下载「${getTranslationLanguageLabel(downloadingLang, false)}」语言包...`}
+                        </span>
+                        <span className="font-mono tabular-nums">{downloadProgress.percent}%</span>
+                      </div>
+                      <div className="h-1.5 rounded-full bg-white/15 overflow-hidden">
+                        <div
+                          className="h-full bg-blue-500 transition-all duration-150"
+                          style={{ width: `${Math.max(4, downloadProgress.percent)}%` }}
+                        />
+                      </div>
+                      <div className="flex items-center justify-end gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => void screenshotOcrApi.cancelDownload(downloadingLang)}
+                          className="px-2 py-0.5 rounded-md bg-white/10 hover:bg-white/18 text-slate-200 cursor-pointer"
+                        >
+                          {isEn ? 'Cancel' : '取消下载'}
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="flex items-center justify-end gap-2">
+                      {engineInfo?.engine === 'macos_native' && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void screenshotOcrApi.openOsLanguageSettings('macos_translation', true)
+                          }
+                          className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/18 text-slate-200 cursor-pointer"
+                        >
+                          {isEn ? 'System Settings' : '打开系统设置'}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => void handleDownloadMissingPacks()}
+                        className="px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-medium flex items-center gap-1 cursor-pointer"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>{isEn ? 'Download Pack' : '下载语言包'}</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Info Toast */}
+      {infoToast && (
+        <div
+          data-screenshot-ui
+          className="fixed top-5 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-full bg-slate-900/92 text-emerald-300 border border-emerald-400/30 text-xs font-medium shadow-2xl backdrop-blur-md"
+        >
+          {infoToast}
         </div>
       )}
 

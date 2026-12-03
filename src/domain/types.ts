@@ -15,6 +15,17 @@ export type AccentColor = 'blue' | 'indigo' | 'teal' | 'graphite';
 export type Lang = 'zh' | 'en';
 export type QuickCaptureDefaultMode = 'last' | 'note' | 'task';
 export type ClipboardRetention = '24h' | '3d' | '7d' | '14d' | '30d' | 'session';
+export type TranslationLangCode =
+  | 'en'
+  | 'zh-Hans'
+  | 'zh-Hant'
+  | 'ja'
+  | 'ko'
+  | 'de'
+  | 'fr'
+  | 'es'
+  | 'ru';
+export type TranslationTargetPref = 'auto' | TranslationLangCode;
 export type ViewKey =
   | 'tasks'
   | 'kanban'
@@ -159,6 +170,7 @@ export interface AppConfig {
   clipboardIgnoredApps?: string[];
   screenshotEnabled?: boolean;
   screenshotShortcut?: string;
+  screenshotTranslateTargetLang?: TranslationTargetPref;
   gitRemoteUrl: string;
   gitBranch: string;
   gitAuthMode: GitAuthMode;

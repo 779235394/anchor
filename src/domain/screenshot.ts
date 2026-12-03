@@ -17,7 +17,14 @@ export interface LogicalRect {
 
 export type ResizeHandle = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w';
 
-export type ScreenshotTool = 'select' | 'rect' | 'arrow' | 'mosaic' | 'text';
+export type ScreenshotTool =
+  | 'select'
+  | 'rect'
+  | 'arrow'
+  | 'mosaic'
+  | 'text'
+  | 'ocr'
+  | 'translate';
 export type StrokeSize = 'sm' | 'md' | 'lg';
 
 export interface RectAnnotation {

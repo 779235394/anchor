@@ -33,7 +33,13 @@ import {
   Unlink,
 } from 'lucide-react';
 import type { Attachment } from '@/domain/types';
-import { markdownToHtml, sanitizeHref, tiptapJsonToMarkdown } from '@/domain/markdown';
+import {
+  markdownToHtml,
+  sanitizeHref,
+  tiptapJsonToMarkdown,
+  tiptapSliceToPlainText,
+  type RichTextNode,
+} from '@/domain/markdown';
 import { getDict } from '@/i18n';
 import { registerNativeDropZone, storageApi } from '@/services/storage';
 import { useWorkbenchStore } from '@/store/workbenchStore';
@@ -63,6 +69,8 @@ interface RichTextEditorProps {
   autoFocus?: boolean;
   variant?: 'plain' | 'input';
   showToolbar?: boolean;
+  /** Copy/cut strictly as verbatim `text/plain` without `text/html` or double-newline inflation. */
+  plainTextCopy?: boolean;
   className?: string;
   editorRef?: MutableRefObject<RichTextEditorHandle | null>;
 }
@@ -87,6 +95,7 @@ export function RichTextEditor({
   autoFocus = false,
   variant = 'plain',
   showToolbar = false,
+  plainTextCopy = false,
   className = '',
   editorRef,
 }: RichTextEditorProps) {
@@ -100,12 +109,14 @@ export function RichTextEditor({
   const onSubmitRef = useRef(onSubmit);
   const onAddAttRef = useRef(onAddAttachment);
   const submitOnEnterRef = useRef(submitOnEnter);
+  const plainTextCopyRef = useRef(plainTextCopy);
   const dictRef = useRef(t);
 
   onChangeRef.current = onChange;
   onSubmitRef.current = onSubmit;
   onAddAttRef.current = onAddAttachment;
   submitOnEnterRef.current = submitOnEnter;
+  plainTextCopyRef.current = plainTextCopy;
   dictRef.current = t;
 
   const [dragOver, setDragOver] = useState(false);
@@ -197,6 +208,41 @@ export function RichTextEditor({
         ...(id ? { id } : {}),
         class: 'outline-none',
         spellcheck: 'false',
+      },
+      clipboardTextSerializer: (slice) => {
+        const jsonNodes = slice.content.toJSON() as RichTextNode[] | null;
+        return tiptapSliceToPlainText(jsonNodes, slice.openStart);
+      },
+      handleDOMEvents: {
+        copy: (view, event) => {
+          if (!plainTextCopyRef.current) return false;
+          const sel = view.state.selection;
+          if (sel.empty || !event.clipboardData) return false;
+          const slice = sel.content();
+          const text = tiptapSliceToPlainText(
+            slice.content.toJSON() as RichTextNode[] | null,
+            slice.openStart,
+          );
+          event.preventDefault();
+          event.clipboardData.clearData();
+          event.clipboardData.setData('text/plain', text);
+          return true;
+        },
+        cut: (view, event) => {
+          if (!plainTextCopyRef.current) return false;
+          const sel = view.state.selection;
+          if (sel.empty || !event.clipboardData) return false;
+          const slice = sel.content();
+          const text = tiptapSliceToPlainText(
+            slice.content.toJSON() as RichTextNode[] | null,
+            slice.openStart,
+          );
+          event.preventDefault();
+          event.clipboardData.clearData();
+          event.clipboardData.setData('text/plain', text);
+          view.dispatch(view.state.tr.deleteSelection().scrollIntoView().setMeta('uiEvent', 'cut'));
+          return true;
+        },
       },
       handlePaste: (_view, event) => {
         const addAtt = onAddAttRef.current;

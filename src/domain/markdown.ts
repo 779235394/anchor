@@ -614,6 +614,159 @@ export function tiptapJsonToMarkdown(doc: RichTextNode | null | undefined): stri
   return joined.trim() ? joined.trimEnd() : '';
 }
 
+function normalizeCopiedWhitespace(text: string): string {
+  // WebKit / ProseMirror frequently inserts U+00A0 (NBSP) during editing; normalize to plain ASCII space.
+  return text.replace(/\u00a0/g, ' ');
+}
+
+function extractInlinePlainText(nodes: RichTextNode[] | undefined): string {
+  if (!nodes || nodes.length === 0) return '';
+  return nodes
+    .map((node) => {
+      if (node.type === 'hardBreak') return '\n';
+      if (node.type === 'text') return normalizeCopiedWhitespace(node.text ?? '');
+      if (node.content) return extractInlinePlainText(node.content);
+      return '';
+    })
+    .join('');
+}
+
+function serializePlainListItem(item: RichTextNode, prefix: string, indent: string): string[] {
+  const children = item.content ?? [];
+  if (children.length === 0) return [`${indent}${prefix}`.trimEnd()];
+
+  const lines: string[] = [];
+  children.forEach((child, idx) => {
+    if (child.type === 'paragraph') {
+      const text = extractInlinePlainText(child.content);
+      if (idx === 0) {
+        lines.push(`${indent}${prefix}${text}`);
+      } else {
+        lines.push(`${indent}  ${text}`);
+      }
+    } else if (
+      child.type === 'bulletList' ||
+      child.type === 'orderedList' ||
+      child.type === 'taskList'
+    ) {
+      lines.push(...serializePlainBlocks([child], `${indent}  `));
+    } else {
+      const nested = serializePlainBlocks([child], idx === 0 ? '' : `${indent}  `);
+      if (idx === 0 && nested.length > 0) {
+        lines.push(`${indent}${prefix}${nested[0]}`);
+        lines.push(...nested.slice(1));
+      } else {
+        lines.push(...nested);
+      }
+    }
+  });
+  return lines;
+}
+
+function serializePlainBlocks(nodes: RichTextNode[] | undefined, indent = ''): string[] {
+  if (!nodes || nodes.length === 0) return [];
+  const lines: string[] = [];
+
+  for (const node of nodes) {
+    switch (node.type) {
+      case 'paragraph':
+      case 'heading': {
+        lines.push(`${indent}${extractInlinePlainText(node.content)}`);
+        break;
+      }
+      case 'codeBlock': {
+        const code = normalizeCopiedWhitespace(
+          (node.content ?? []).map((c) => c.text ?? '').join(''),
+        );
+        lines.push(
+          code
+            .split('\n')
+            .map((l) => `${indent}${l}`)
+            .join('\n'),
+        );
+        break;
+      }
+      case 'blockquote': {
+        lines.push(...serializePlainBlocks(node.content, indent));
+        break;
+      }
+      case 'bulletList': {
+        for (const item of node.content ?? []) {
+          lines.push(...serializePlainListItem(item, '- ', indent));
+        }
+        break;
+      }
+      case 'orderedList': {
+        const start = Number(node.attrs?.start) || 1;
+        (node.content ?? []).forEach((item, idx) => {
+          lines.push(...serializePlainListItem(item, `${start + idx}. `, indent));
+        });
+        break;
+      }
+      case 'taskList': {
+        for (const item of node.content ?? []) {
+          const prefix = item.attrs?.checked ? '- [x] ' : '- [ ] ';
+          lines.push(...serializePlainListItem(item, prefix, indent));
+        }
+        break;
+      }
+      case 'horizontalRule': {
+        lines.push(`${indent}---`);
+        break;
+      }
+      case 'text': {
+        lines.push(normalizeCopiedWhitespace(node.text ?? ''));
+        break;
+      }
+      default: {
+        if (node.content) {
+          lines.push(...serializePlainBlocks(node.content, indent));
+        }
+      }
+    }
+  }
+  return lines;
+}
+
+const UNWRAPPABLE_SLICE_CONTAINERS = new Set([
+  'bulletList',
+  'orderedList',
+  'taskList',
+  'listItem',
+  'taskItem',
+  'blockquote',
+]);
+
+/**
+ * Serializes a ProseMirror/TipTap selection slice into exact, verbatim single-newline plain text:
+ * - Joins adjacent paragraphs/lines with a single `\n` (eliminating ProseMirror's default `\n\n` inflation);
+ * - Preserves intentional blank lines (`<p></p>` -> empty line) and code indentation;
+ * - Unwraps partial single-item list selections so copying a phrase inside a bullet never prepends `- `;
+ * - Normalizes WebKit U+00A0 (NBSP) into standard ASCII spaces.
+ */
+export function tiptapSliceToPlainText(
+  nodes: RichTextNode[] | null | undefined,
+  openStart = 0,
+): string {
+  if (!nodes || nodes.length === 0) return '';
+
+  let current = nodes;
+  let remainingOpen = Math.max(0, openStart);
+  while (
+    remainingOpen > 0 &&
+    current.length === 1 &&
+    current[0].type &&
+    UNWRAPPABLE_SLICE_CONTAINERS.has(current[0].type) &&
+    current[0].content &&
+    current[0].content.length === 1
+  ) {
+    current = current[0].content;
+    remainingOpen -= 1;
+  }
+
+  return serializePlainBlocks(current).join('\n');
+}
+
 /**
  * Strips Markdown formatting to produce clean plain text for search summaries & task titles.
  */

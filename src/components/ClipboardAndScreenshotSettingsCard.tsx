@@ -1,8 +1,13 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   Camera,
+  CheckCircle2,
   ClipboardList,
+  Download,
+  ExternalLink,
   FolderOpen,
+  Languages,
+  Loader2,
   PinOff,
   Plus,
   RefreshCw,
@@ -17,10 +22,20 @@ import {
   type ClipboardStats,
 } from '@/domain/clipboard';
 import type { MacosPermissionsStatus } from '@/domain/screenshot';
+import {
+  TRANSLATION_LANGUAGES,
+  getTranslationLanguageLabel,
+  type TranslationDownloadProgress,
+  type TranslationEngineInfo,
+  type TranslationLangCode,
+  type TranslationLangPackStatus,
+  type TranslationTargetPref,
+} from '@/domain/screenshotOcr';
 import type { ClipboardRetention } from '@/domain/types';
 import { ShortcutRecorder } from '@/components/ShortcutRecorder';
 import { clipboardApi } from '@/services/clipboard';
 import { screenshotApi } from '@/services/screenshot';
+import { screenshotOcrApi } from '@/services/screenshotOcr';
 import {
   defaultClipboardShortcut,
   defaultScreenshotShortcut,
@@ -76,6 +91,13 @@ export const ClipboardAndScreenshotSettingsCard: React.FC = () => {
   const [clearModalOpen, setClearModalOpen] = useState(false);
   const [clearIncludeFavorites, setClearIncludeFavorites] = useState(false);
   const [manualAppInput, setManualAppInput] = useState('');
+  const [translateInfo, setTranslateInfo] = useState<TranslationEngineInfo | null>(null);
+  const [langPacks, setLangPacks] = useState<TranslationLangPackStatus[]>([]);
+  const [loadingPacks, setLoadingPacks] = useState(false);
+  const [busyPackLang, setBusyPackLang] = useState<TranslationLangCode | null>(null);
+  const [downloadProgressMap, setDownloadProgressMap] = useState<
+    Record<string, TranslationDownloadProgress>
+  >({});
 
   const clipboardEnabled = config.clipboardEnabled ?? true;
   const clipboardShortcut = config.clipboardShortcut || defaultClipboardShortcut();
@@ -84,6 +106,23 @@ export const ClipboardAndScreenshotSettingsCard: React.FC = () => {
   const ignoredApps = config.clipboardIgnoredApps ?? [];
   const screenshotEnabled = config.screenshotEnabled ?? true;
   const screenshotShortcut = config.screenshotShortcut || defaultScreenshotShortcut();
+  const translateTargetPref: TranslationTargetPref =
+    config.screenshotTranslateTargetLang || 'auto';
+
+  const refreshTranslatePacks = useCallback(async () => {
+    if (!desktop) return;
+    setLoadingPacks(true);
+    try {
+      const [info, packs] = await Promise.all([
+        screenshotOcrApi.getEngineInfo(true).catch(() => null),
+        screenshotOcrApi.listLangPacks().catch(() => []),
+      ]);
+      if (info) setTranslateInfo(info);
+      setLangPacks(packs);
+    } finally {
+      setLoadingPacks(false);
+    }
+  }, [desktop]);
 
   const refreshStatsAndPerms = useCallback(async () => {
     if (!desktop) return;
@@ -97,14 +136,86 @@ export const ClipboardAndScreenshotSettingsCard: React.FC = () => {
 
   useEffect(() => {
     void refreshStatsAndPerms();
+    void refreshTranslatePacks();
     let unlisten: (() => void) | null = null;
+    let unlistenProgress: (() => void) | null = null;
     clipboardApi.onUpdated((next) => setStats(next)).then((fn) => {
       unlisten = fn;
     });
+    screenshotOcrApi
+      .onDownloadProgress((prog) => {
+        setDownloadProgressMap((prev) => {
+          if (prog.phase === 'done' || prog.phase === 'cancelled' || prog.phase === 'error') {
+            const next = { ...prev };
+            delete next[prog.lang];
+            return next;
+          }
+          return { ...prev, [prog.lang]: prog };
+        });
+        if (prog.phase === 'done') {
+          void refreshTranslatePacks();
+        }
+      })
+      .then((fn) => {
+        unlistenProgress = fn;
+      });
     return () => {
       unlisten?.();
+      unlistenProgress?.();
     };
-  }, [refreshStatsAndPerms]);
+  }, [refreshStatsAndPerms, refreshTranslatePacks]);
+
+  const handleDownloadPack = async (langCode: TranslationLangCode) => {
+    if (!desktop) return;
+    setBusyPackLang(langCode);
+    try {
+      if (translateInfo?.engine === 'macos_native') {
+        const partner: TranslationLangCode = langCode === 'zh-Hans' ? 'en' : 'zh-Hans';
+        const res = await screenshotOcrApi.requestMacosDownload(langCode, partner, false);
+        if (res.ok) {
+          pushToast(
+            zh
+              ? `「${getTranslationLanguageLabel(langCode, false)}」系统翻译语言包已就绪`
+              : `${getTranslationLanguageLabel(langCode, true)} language pack is ready`,
+          );
+        } else if (!res.cancelled && res.error) {
+          pushToast(res.error);
+        }
+        await refreshTranslatePacks();
+        return;
+      }
+
+      await screenshotOcrApi.downloadLangPack(langCode);
+      pushToast(
+        zh
+          ? `「${getTranslationLanguageLabel(langCode, false)}」离线语言包下载完成`
+          : `Downloaded ${getTranslationLanguageLabel(langCode, true)} offline pack`,
+      );
+      await refreshTranslatePacks();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyPackLang(null);
+    }
+  };
+
+  const handleDeletePack = async (langCode: TranslationLangCode) => {
+    if (!desktop) return;
+    setBusyPackLang(langCode);
+    try {
+      await screenshotOcrApi.deleteLangPack(langCode);
+      pushToast(
+        zh
+          ? `已删除「${getTranslationLanguageLabel(langCode, false)}」离线语言包`
+          : `Deleted ${getTranslationLanguageLabel(langCode, true)} offline pack`,
+      );
+      await refreshTranslatePacks();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyPackLang(null);
+    }
+  };
 
   const retentionLabel = (key: ClipboardRetention): string => {
     if (zh) {
@@ -454,8 +565,8 @@ export const ClipboardAndScreenshotSettingsCard: React.FC = () => {
             </div>
             <div className="text-[12px]" style={{ color: 'var(--text-3)' }}>
               {zh
-                ? '支持自由框选、8× 放大镜按 C 取色、矩形/箭头/马赛克/文字/撤销，以及跨全屏置顶贴图'
-                : 'Freeform selection, 8× color magnifier (C), rect/arrow/mosaic/text/undo, and floating screen pins.'}
+                ? '支持自由框选、8× 放大镜按 C 取色、矩形/箭头/马赛克/文字、原位提字划选、本地离线翻译及跨全屏置顶贴图'
+                : 'Freeform selection, 8× color magnifier (C), annotations, in-place OCR text selection, offline translation, and floating screen pins.'}
             </div>
           </div>
           <TogglePill
@@ -475,6 +586,232 @@ export const ClipboardAndScreenshotSettingsCard: React.FC = () => {
             lang={config.lang}
             onChange={(next) => updateScreenshotShortcut(next, screenshotEnabled)}
           />
+        </div>
+
+        {/* Sub-section: Screenshot Local OCR & Offline Language Packs */}
+        <div
+          className="rounded-xl p-3.5 space-y-3"
+          style={{
+            background: 'var(--bg-subtle)',
+            border: '1px solid var(--hairline-soft)',
+          }}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Languages className="w-4 h-4" style={{ color: 'var(--accent)' }} />
+              <div>
+                <div className="text-[13px] font-semibold">
+                  {zh ? '截图文字提取与本地离线翻译' : 'Screenshot OCR & Offline Translation'}
+                </div>
+                <div className="text-[11.5px]" style={{ color: 'var(--text-3)' }}>
+                  {translateInfo?.engine === 'macos_native'
+                    ? zh
+                      ? '当前使用 macOS 系统本地语言包（100% 离线，缺什么语言下什么包即可任意双向互转）'
+                      : 'Using macOS on-device Translation language packs (100% offline bidirectional)'
+                    : zh
+                      ? '当前使用本地离线语言包（英语为内置枢纽，下载任意单语言包即可与已装语种 100% 离线互转）'
+                      : 'Using local offline language packs (English built-in hub; download any pack for bidirectional offline translation)'}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={!desktop || loadingPacks}
+                onClick={() => void refreshTranslatePacks()}
+                className="ap-btn ap-btn-sm"
+              >
+                <RefreshCw className={`w-3 h-3 ${loadingPacks ? 'animate-spin' : ''}`} />
+                {zh ? '刷新' : 'Refresh'}
+              </button>
+              {translateInfo?.engine === 'macos_native' ? (
+                <button
+                  type="button"
+                  disabled={!desktop}
+                  onClick={() =>
+                    void screenshotOcrApi.openOsLanguageSettings('macos_translation', false)
+                  }
+                  className="ap-btn ap-btn-sm"
+                >
+                  <ExternalLink className="w-3 h-3" />
+                  {zh ? '系统翻译语言' : 'System Settings'}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={!desktop}
+                  onClick={() => void screenshotOcrApi.openTranslateCacheDir()}
+                  className="ap-btn ap-btn-sm"
+                >
+                  <FolderOpen className="w-3 h-3" />
+                  {zh ? '语言包目录' : 'Cache Folder'}
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Default Target Language Preference */}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <span className="text-[12.5px] font-medium" style={{ color: 'var(--text-2)' }}>
+              {zh ? '默认翻译目标语言' : 'Default Translation Target'}
+            </span>
+            <select
+              value={translateTargetPref}
+              onChange={(e) =>
+                void updateConfig({
+                  screenshotTranslateTargetLang: e.target.value as TranslationTargetPref,
+                })
+              }
+              className="ap-input text-[12.5px] py-1 px-2.5 w-auto min-w-[200px]"
+            >
+              <option value="auto">
+                {zh
+                  ? '智能互译（中文→英文，其他→简体中文）'
+                  : 'Smart Auto (Chinese → English, Others → Chinese)'}
+              </option>
+              {TRANSLATION_LANGUAGES.map((item) => (
+                <option key={item.code} value={item.code}>
+                  {zh ? item.labelZh : item.labelEn}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {/* Single-Language Pack Grid */}
+          {desktop && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+              {TRANSLATION_LANGUAGES.map((meta) => {
+                const st = langPacks.find((p) => p.lang === meta.code);
+                const installed = st?.installed ?? false;
+                const isHub = st?.isPivotHub ?? false;
+                const liveProg = downloadProgressMap[meta.code];
+                const isDownloading = Boolean(liveProg) || Boolean(st?.downloading);
+                const pct = liveProg?.percent ?? st?.progress ?? 0;
+                const isBusy = busyPackLang === meta.code;
+                const sizeLabel =
+                  st?.diskBytes && installed
+                    ? formatByteSize(st.diskBytes)
+                    : meta.approxDownloadMb > 0 && translateInfo?.engine !== 'macos_native'
+                      ? `~${meta.approxDownloadMb} MB`
+                      : null;
+
+                return (
+                  <div
+                    key={meta.code}
+                    className="rounded-lg px-2.5 py-2 flex items-center justify-between gap-2"
+                    style={{
+                      background: 'var(--bg-card)',
+                      border: '1px solid var(--hairline-soft)',
+                    }}
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 text-[12.5px] font-medium truncate">
+                        <span>{zh ? meta.labelZh : meta.labelEn}</span>
+                        {installed && (
+                          <CheckCircle2
+                            className="w-3.5 h-3.5 shrink-0"
+                            style={{ color: 'var(--status-green)' }}
+                          />
+                        )}
+                      </div>
+                      <div className="text-[11px] truncate" style={{ color: 'var(--text-3)' }}>
+                        {isDownloading
+                          ? zh
+                            ? `下载中 ${pct}%`
+                            : `Downloading ${pct}%`
+                          : isHub
+                            ? zh
+                              ? '内置中转枢纽'
+                              : 'Built-in Hub'
+                            : installed
+                              ? sizeLabel
+                                ? `${zh ? '已安装' : 'Installed'} · ${sizeLabel}`
+                                : zh
+                                  ? '已安装'
+                                  : 'Installed'
+                              : sizeLabel
+                                ? `${zh ? '未下载' : 'Not installed'} · ${sizeLabel}`
+                                : zh
+                                  ? '未下载'
+                                  : 'Not installed'}
+                      </div>
+                    </div>
+
+                    <div className="shrink-0 flex items-center gap-1">
+                      {isHub ? null : isDownloading ? (
+                        <button
+                          type="button"
+                          onClick={() => void screenshotOcrApi.cancelDownload(meta.code)}
+                          className="ap-btn ap-btn-sm text-[11px] px-2 py-0.5"
+                        >
+                          {zh ? '取消' : 'Cancel'}
+                        </button>
+                      ) : installed ? (
+                        translateInfo?.engine === 'local_bergamot' ? (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            title={zh ? '删除语言包释放空间' : 'Delete language pack'}
+                            onClick={() => void handleDeletePack(meta.code)}
+                            className="p-1 rounded-md hover:bg-rose-500/12 text-rose-500 cursor-pointer disabled:opacity-40"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        ) : null
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => void handleDownloadPack(meta.code)}
+                          className="ap-btn ap-btn-sm text-[11px] px-2 py-0.5"
+                        >
+                          {isBusy ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <Download className="w-3 h-3" />
+                          )}
+                          {zh ? '下载' : 'Get'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Windows System OCR Language Helper */}
+          {desktop && !isMac && (
+            <div
+              className="pt-2 flex flex-wrap items-center justify-between gap-2 text-[11.5px]"
+              style={{ borderTop: '1px solid var(--hairline-soft)', color: 'var(--text-3)' }}
+            >
+              <span>
+                {zh
+                  ? `Windows 系统 OCR 已装语种：${
+                      translateInfo?.windowsOcrLanguages.length
+                        ? translateInfo.windowsOcrLanguages.join(', ')
+                        : '检测中'
+                    }`
+                  : `Windows System OCR packs: ${
+                      translateInfo?.windowsOcrLanguages.length
+                        ? translateInfo.windowsOcrLanguages.join(', ')
+                        : 'detecting'
+                    }`}
+              </span>
+              <button
+                type="button"
+                onClick={() =>
+                  void screenshotOcrApi.openOsLanguageSettings('windows_language', false)
+                }
+                className="ap-btn ap-btn-sm text-[11px]"
+              >
+                <ExternalLink className="w-3 h-3" />
+                {zh ? '管理 Windows 语言包' : 'Windows Languages'}
+              </button>
+            </div>
+          )}
         </div>
       </div>
 

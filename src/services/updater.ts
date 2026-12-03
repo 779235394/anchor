@@ -3,7 +3,7 @@ import { relaunch } from '@tauri-apps/plugin-process';
 import { isNewerVersion } from '@/domain/semver';
 import { isTauriRuntime, storageApi } from '@/services/storage';
 
-export const APP_VERSION = '1.1.0';
+export const APP_VERSION = '1.2.0';
 export const REPO_SLUG = '779235394/anchor';
 export const REPO_URL = `https://github.com/${REPO_SLUG}`;
 export const WEBSITE_URL = 'https://779235394.github.io/anchor/';

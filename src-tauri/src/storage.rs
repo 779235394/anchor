@@ -114,6 +114,8 @@ pub struct AppConfig {
     #[serde(default = "default_screenshot_shortcut")]
     pub screenshot_shortcut: String,
     #[serde(default)]
+    pub screenshot_translate_target_lang: Option<String>,
+    #[serde(default)]
     pub git_remote_url: String,
     #[serde(default = "default_branch")]
     pub git_branch: String,
@@ -175,6 +177,7 @@ impl AppConfig {
             clipboard_ignored_apps: Vec::new(),
             screenshot_enabled: true,
             screenshot_shortcut: default_screenshot_shortcut(),
+            screenshot_translate_target_lang: None,
             git_remote_url: String::new(),
             git_branch: "main".to_string(),
             git_auth_mode: "system".to_string(),

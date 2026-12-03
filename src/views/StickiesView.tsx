@@ -730,6 +730,7 @@ function StickyInlineEditModal({
             maxHeight={420}
             variant="plain"
             showToolbar={false}
+            plainTextCopy
             autoFocus
           />
         </div>

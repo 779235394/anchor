@@ -684,6 +684,17 @@
   animation: toastUp 200ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
+@layer components {
+  .ap-ocr-line-span::selection {
+    background: rgba(37, 99, 235, 0.42);
+    color: transparent;
+  }
+  .ap-translated-select-span::selection {
+    background: rgba(37, 99, 235, 0.32);
+    color: transparent;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .ap-ease,
   .ap-card-interactive,

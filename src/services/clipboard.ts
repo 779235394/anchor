@@ -6,7 +6,13 @@ import type {
   PasteClipboardResult,
 } from '@/domain/clipboard';
 import type { MacosPermissionsStatus } from '@/domain/screenshot';
-import type { AccentColor, AppConfig, Lang, ThemeMode } from '@/domain/types';
+import type {
+  AccentColor,
+  AppConfig,
+  Lang,
+  ThemeMode,
+  TranslationTargetPref,
+} from '@/domain/types';
 import { isTauriRuntime } from './storage';
 
 const ASSET_CACHE_MAX = 96;
@@ -39,6 +45,7 @@ export interface ClipboardPrefsEvent {
   theme: ThemeMode;
   accent: AccentColor;
   lang: Lang;
+  screenshotTranslateTargetLang?: TranslationTargetPref | null;
 }
 
 export const clipboardApi = {

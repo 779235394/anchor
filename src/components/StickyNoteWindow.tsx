@@ -642,6 +642,7 @@ export function StickyNoteWindow({
             maxHeight={4000}
             variant="plain"
             showToolbar={false}
+            plainTextCopy
             editorRef={bodyEditorRef}
           />
         </div>

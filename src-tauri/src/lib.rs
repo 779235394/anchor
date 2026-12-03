@@ -8,12 +8,18 @@ mod docs;
 mod git_sync;
 mod mobile_server;
 mod mobile_tunnel;
+mod ocr;
+#[cfg(target_os = "macos")]
+mod ocr_macos;
+#[cfg(target_os = "windows")]
+mod ocr_win;
 mod pdf_export;
 mod permissions;
 mod quick_capture;
 mod screenshot;
 mod sticky;
 mod storage;
+mod translate;
 mod tray;
 mod watcher;
 
@@ -22,14 +28,19 @@ use clipboard_monitor::{
     ClipboardPolicy, ClipboardRuntime, PasteClipboardResult, CLIPBOARD_WINDOW_LABEL,
 };
 use clipboard_store::{ClipboardItem, ClipboardStats};
+use ocr::{ocr_screenshot_region_blocking, OcrResult};
 use permissions::MacosPermissionsStatus;
 use screenshot::{
     close_all_pin_windows, close_pin_window, complete_screenshot_copy, copy_pin_image,
-    copy_screenshot_color, decode_base64, ensure_screenshot_overlay_window,
+    copy_screenshot_color, copy_screenshot_text, decode_base64, ensure_screenshot_overlay_window,
     hide_screenshot_overlay, pin_clipboard_image_blocking, pin_id_from_label,
     pin_screenshot_blocking, reveal_screenshot_overlay, save_pin_image_blocking,
     save_screenshot_file_blocking, set_pin_opacity, start_screenshot_blocking, LogicalRect,
     ScreenPinMeta, ScreenshotMonitorSession, ScreenshotRuntime, SCREENSHOT_OVERLAY_LABEL,
+};
+use translate::{
+    open_os_language_settings, LocalRouteCheckResult, MacosDownloadResult, NativeTranslateResult,
+    TranslateRuntime, TranslationEngineInfo, TranslationLangPackStatus,
 };
 
 use docs::{
@@ -145,6 +156,7 @@ fn save_app_config_cmd(
             "theme": config.theme,
             "accent": config.accent,
             "lang": config.lang,
+            "screenshotTranslateTargetLang": config.screenshot_translate_target_lang,
         }),
     );
     Ok(config)
@@ -780,6 +792,159 @@ fn notify_quick_capture_saved_cmd(app: AppHandle, kind: String) -> Result<(), St
         mobile.broadcast_external_change(evt);
     }
     Ok(())
+}
+
+// ================= SCREENSHOT OCR & LOCAL TRANSLATION COMMANDS =================
+
+#[tauri::command]
+async fn ocr_screenshot_region_cmd(
+    app: AppHandle,
+    session_id: String,
+    rect: LogicalRect,
+    preferred_lang: Option<String>,
+) -> Result<OcrResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let ss = app
+            .try_state::<Arc<ScreenshotRuntime>>()
+            .ok_or_else(|| "ScreenshotRuntime not initialized".to_string())?;
+        ocr_screenshot_region_blocking(&ss, &session_id, &rect, preferred_lang.as_deref())
+    })
+    .await
+    .map_err(|e| format!("OCR 识别任务中断：{e}"))?
+}
+
+#[tauri::command]
+fn copy_screenshot_text_cmd(app: AppHandle, text: String) -> Result<(), String> {
+    copy_screenshot_text(&app, &text)
+}
+
+#[tauri::command]
+fn get_translation_engine_info_cmd(
+    tr: State<'_, Arc<TranslateRuntime>>,
+) -> TranslationEngineInfo {
+    tr.engine_info()
+}
+
+#[tauri::command]
+async fn list_translation_lang_packs_cmd(
+    app: AppHandle,
+) -> Result<Vec<TranslationLangPackStatus>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let tr = app
+            .try_state::<Arc<TranslateRuntime>>()
+            .ok_or_else(|| "TranslateRuntime not initialized".to_string())?;
+        Ok(tr.list_lang_packs())
+    })
+    .await
+    .map_err(|e| format!("读取本地翻译语言包失败：{e}"))?
+}
+
+#[tauri::command]
+async fn translate_texts_native_cmd(
+    app: AppHandle,
+    source_lang: String,
+    target_lang: String,
+    texts: Vec<String>,
+) -> Result<NativeTranslateResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let tr = app
+            .try_state::<Arc<TranslateRuntime>>()
+            .ok_or_else(|| "TranslateRuntime not initialized".to_string())?;
+        tr.translate_texts_native(&source_lang, &target_lang, &texts)
+    })
+    .await
+    .map_err(|e| format!("原生离线翻译任务异常：{e}"))?
+}
+
+#[tauri::command]
+async fn request_macos_translation_download_cmd(
+    app: AppHandle,
+    source_lang: String,
+    target_lang: String,
+    dismiss_overlay: Option<bool>,
+) -> Result<MacosDownloadResult, String> {
+    if dismiss_overlay.unwrap_or(false) {
+        hide_screenshot_overlay(&app, true);
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let tr = app
+            .try_state::<Arc<TranslateRuntime>>()
+            .ok_or_else(|| "TranslateRuntime not initialized".to_string())?;
+        tr.request_macos_download(&source_lang, &target_lang)
+    })
+    .await
+    .map_err(|e| format!("唤起 macOS 翻译语言包下载失败：{e}"))?
+}
+
+#[tauri::command]
+fn resolve_local_translation_route_cmd(
+    source_lang: String,
+    target_lang: String,
+    tr: State<'_, Arc<TranslateRuntime>>,
+) -> LocalRouteCheckResult {
+    tr.resolve_local_route(&source_lang, &target_lang)
+}
+
+#[tauri::command]
+async fn download_translation_lang_pack_cmd(
+    app: AppHandle,
+    lang: String,
+) -> Result<TranslationLangPackStatus, String> {
+    let tr = app
+        .try_state::<Arc<TranslateRuntime>>()
+        .ok_or_else(|| "TranslateRuntime not initialized".to_string())?
+        .inner()
+        .clone();
+    tr.download_lang_pack(&app, lang).await
+}
+
+#[tauri::command]
+fn cancel_translation_download_cmd(
+    lang: String,
+    tr: State<'_, Arc<TranslateRuntime>>,
+) {
+    tr.cancel_download(&lang);
+}
+
+#[tauri::command]
+fn delete_translation_lang_pack_cmd(
+    lang: String,
+    tr: State<'_, Arc<TranslateRuntime>>,
+) -> Result<(), String> {
+    tr.delete_lang_pack(&lang)
+}
+
+#[tauri::command]
+fn read_translation_asset_cmd(
+    rel_path: String,
+    tr: State<'_, Arc<TranslateRuntime>>,
+) -> Result<tauri::ipc::Response, String> {
+    let bytes = tr.read_asset_bytes(&rel_path)?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command]
+fn open_os_language_settings_cmd(
+    app: AppHandle,
+    kind: String,
+    dismiss_overlay: Option<bool>,
+) -> Result<(), String> {
+    if dismiss_overlay.unwrap_or(false) {
+        hide_screenshot_overlay(&app, true);
+    }
+    open_os_language_settings(&kind)
+}
+
+#[tauri::command]
+fn open_translate_cache_dir_cmd(
+    app: AppHandle,
+    tr: State<'_, Arc<TranslateRuntime>>,
+) -> Result<(), String> {
+    let dir = tr.engine_info().cache_dir;
+    let _ = std::fs::create_dir_all(&dir);
+    app.opener()
+        .open_path(dir, None::<&str>)
+        .map_err(|e| format!("无法打开本地翻译语言包缓存目录：{e}"))
 }
 
 // ================= KNOWLEDGE BASE / DOCS COMMANDS =================
@@ -1500,6 +1665,9 @@ pub fn run() {
             let clipboard_runtime = ClipboardRuntime::new(clipboard_cache_dir, initial_clipboard_policy);
             app.manage(clipboard_runtime.clone());
             app.manage(ScreenshotRuntime::new(base_cache_dir.join("pins")));
+            app.manage(TranslateRuntime::new(
+                base_cache_dir.join("translate-models"),
+            ));
 
             let tracker = SelfWriteTracker::default();
             let shard_lock = Arc::new(Mutex::new(()));
@@ -1708,6 +1876,19 @@ pub fn run() {
             close_all_pin_windows_cmd,
             copy_pin_image_cmd,
             save_pin_image_cmd,
+            ocr_screenshot_region_cmd,
+            copy_screenshot_text_cmd,
+            get_translation_engine_info_cmd,
+            list_translation_lang_packs_cmd,
+            translate_texts_native_cmd,
+            request_macos_translation_download_cmd,
+            resolve_local_translation_route_cmd,
+            download_translation_lang_pack_cmd,
+            cancel_translation_download_cmd,
+            delete_translation_lang_pack_cmd,
+            read_translation_asset_cmd,
+            open_os_language_settings_cmd,
+            open_translate_cache_dir_cmd,
             open_new_draft_sticky_cmd,
             upsert_sticky_cmd,
             open_sticky_window_cmd,

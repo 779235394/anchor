@@ -125,6 +125,29 @@ impl ScreenshotRuntime {
         Ok(cap.frame_rgba.clone())
     }
 
+    /// Zero-encoding in-memory RGBA crop directly from the frozen capture frame.
+    pub fn crop_capture_region(
+        &self,
+        session_id: &str,
+        rect: &LogicalRect,
+    ) -> Result<(Vec<u8>, u32, u32), String> {
+        let guard = self.active_capture.lock().unwrap();
+        let cap = guard
+            .as_ref()
+            .ok_or_else(|| "当前没有活动的截图会话".to_string())?;
+        if cap.session.session_id != session_id {
+            return Err("截图会话已过期".to_string());
+        }
+        crop_rgba_buffer(
+            &cap.frame_rgba,
+            cap.session.physical_width,
+            cap.session.physical_height,
+            cap.session.logical_width,
+            cap.session.logical_height,
+            rect,
+        )
+    }
+
     pub fn clear_capture(&self) {
         *self.active_capture.lock().unwrap() = None;
     }
@@ -158,6 +181,45 @@ impl ScreenshotRuntime {
         self.active_pins.lock().unwrap().clear();
         let _ = fs::remove_dir_all(&self.pins_dir);
     }
+}
+
+pub fn crop_rgba_buffer(
+    frame_rgba: &[u8],
+    phys_w: u32,
+    phys_h: u32,
+    logical_w: f64,
+    logical_h: f64,
+    rect: &LogicalRect,
+) -> Result<(Vec<u8>, u32, u32), String> {
+    if phys_w == 0 || phys_h == 0 || frame_rgba.len() < (phys_w as usize) * (phys_h as usize) * 4 {
+        return Err("截图原始帧数据无效".to_string());
+    }
+    let sf_x = phys_w as f64 / logical_w.max(1.0);
+    let sf_y = phys_h as f64 / logical_h.max(1.0);
+
+    let sx = (rect.x * sf_x).round().clamp(0.0, (phys_w - 1) as f64) as u32;
+    let sy = (rect.y * sf_y).round().clamp(0.0, (phys_h - 1) as f64) as u32;
+    let sw = (rect.width * sf_x)
+        .round()
+        .clamp(1.0, (phys_w - sx) as f64) as u32;
+    let sh = (rect.height * sf_y)
+        .round()
+        .clamp(1.0, (phys_h - sy) as f64) as u32;
+
+    if sw < 2 || sh < 2 {
+        return Err("选区过小，无法提取文字".to_string());
+    }
+
+    let stride = (phys_w as usize) * 4;
+    let row_bytes = (sw as usize) * 4;
+    let mut out = vec![0u8; (sw as usize) * (sh as usize) * 4];
+    for row in 0..(sh as usize) {
+        let src_start = ((sy as usize) + row) * stride + (sx as usize) * 4;
+        let dst_start = row * row_bytes;
+        out[dst_start..dst_start + row_bytes]
+            .copy_from_slice(&frame_rgba[src_start..src_start + row_bytes]);
+    }
+    Ok((out, sw, sh))
 }
 
 pub fn pin_id_from_label(label: &str) -> Option<&str> {
@@ -1151,6 +1213,15 @@ pub fn copy_screenshot_color(app: &AppHandle, hex_color: &str) -> Result<(), Str
         .ok_or_else(|| "ClipboardRuntime not initialized".to_string())?;
     cb.record_anchor_screenshot_color(app, hex_color)?;
     hide_screenshot_overlay(app, true);
+    Ok(())
+}
+
+/// Copies OCR / translated text directly via native OS clipboard without dismissing the overlay.
+pub fn copy_screenshot_text(app: &AppHandle, text: &str) -> Result<(), String> {
+    let cb = app
+        .try_state::<Arc<ClipboardRuntime>>()
+        .ok_or_else(|| "ClipboardRuntime not initialized".to_string())?;
+    cb.record_anchor_screenshot_color(app, text)?;
     Ok(())
 }
 

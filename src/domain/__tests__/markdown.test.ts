@@ -7,6 +7,7 @@ import {
   markdownToHtml,
   markdownToPlainText,
   tiptapJsonToMarkdown,
+  tiptapSliceToPlainText,
   toggleMarkdownTaskItem,
 } from '../markdown';
 
@@ -281,5 +282,64 @@ describe('domain/markdown', () => {
     );
     expect(viewer).toContain('ap-code-trailing-break');
     expect(viewer).toContain("rawCode.endsWith('\\n')");
+  });
+
+  it('serializes TipTap selection slices to verbatim single-newline plain text without extra blank lines or NBSP', () => {
+    // 1. Consecutive paragraphs join with a single '\n' (no ProseMirror '\n\n' inflation)
+    expect(
+      tiptapSliceToPlainText([
+        { type: 'paragraph', content: [{ type: 'text', text: '账号：\u00a0admin' }] },
+        { type: 'paragraph', content: [{ type: 'text', text: '密码：123456' }] },
+        { type: 'paragraph', content: [{ type: 'text', text: '地址：https://example.com' }] },
+      ]),
+    ).toBe('账号： admin\n密码：123456\n地址：https://example.com');
+
+    // 2. Explicit empty paragraph preserves exactly one blank line
+    expect(
+      tiptapSliceToPlainText([
+        { type: 'paragraph', content: [{ type: 'text', text: '第一段' }] },
+        { type: 'paragraph' },
+        { type: 'paragraph', content: [{ type: 'text', text: '第二段' }] },
+      ]),
+    ).toBe('第一段\n\n第二段');
+
+    // 3. Partial selection inside a single bullet item unwraps cleanly without prepending "- "
+    expect(
+      tiptapSliceToPlainText(
+        [
+          {
+            type: 'bulletList',
+            content: [
+              {
+                type: 'listItem',
+                content: [{ type: 'paragraph', content: [{ type: 'text', text: '核心接口' }] }],
+              },
+            ],
+          },
+        ],
+        3,
+      ),
+    ).toBe('核心接口');
+
+    // 4. Multi-item task list preserves markers with single newlines
+    expect(
+      tiptapSliceToPlainText([
+        {
+          type: 'taskList',
+          content: [
+            {
+              type: 'taskItem',
+              attrs: { checked: false },
+              content: [{ type: 'paragraph', content: [{ type: 'text', text: '待办 A' }] }],
+            },
+            {
+              type: 'taskItem',
+              attrs: { checked: true },
+              content: [{ type: 'paragraph', content: [{ type: 'text', text: '待办 B' }] }],
+            },
+          ],
+        },
+      ]),
+    ).toBe('- [ ] 待办 A\n- [x] 待办 B');
   });
 });
