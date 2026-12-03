@@ -170,6 +170,11 @@ export const clipboardApi = {
     await invoke('open_macos_privacy_settings_cmd', { kind });
   },
 
+  async resetMacosPermission(kind: 'screen' | 'accessibility' | 'all'): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke('reset_macos_permission_cmd', { kind });
+  },
+
   async onShown(cb: (payload: { paused: boolean }) => void): Promise<UnlistenFn> {
     if (!isTauriRuntime()) return () => {};
     return listen<{ paused: boolean }>('clipboard://shown', (e) => cb(e.payload));

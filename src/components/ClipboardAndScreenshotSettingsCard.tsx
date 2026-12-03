@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
+import { relaunch } from '@tauri-apps/plugin-process';
 import {
   Camera,
   CheckCircle2,
@@ -11,6 +12,7 @@ import {
   PinOff,
   Plus,
   RefreshCw,
+  RotateCw,
   ShieldCheck,
   Trash2,
   X,
@@ -80,6 +82,7 @@ export const ClipboardAndScreenshotSettingsCard: React.FC = () => {
   const updateConfig = useWorkbenchStore((s) => s.updateConfig);
   const updateClipboardShortcut = useWorkbenchStore((s) => s.updateClipboardShortcut);
   const updateScreenshotShortcut = useWorkbenchStore((s) => s.updateScreenshotShortcut);
+  const flushPendingWrites = useWorkbenchStore((s) => s.flushPendingWrites);
   const pushToast = useWorkbenchStore((s) => s.pushToast);
 
   const desktop = isTauriRuntime();
@@ -88,6 +91,8 @@ export const ClipboardAndScreenshotSettingsCard: React.FC = () => {
 
   const [stats, setStats] = useState<ClipboardStats | null>(null);
   const [perms, setPerms] = useState<MacosPermissionsStatus | null>(null);
+  const [resettingKind, setResettingKind] = useState<'screen' | 'accessibility' | null>(null);
+  const [relaunching, setRelaunching] = useState(false);
   const [clearModalOpen, setClearModalOpen] = useState(false);
   const [clearIncludeFavorites, setClearIncludeFavorites] = useState(false);
   const [manualAppInput, setManualAppInput] = useState('');
@@ -270,6 +275,40 @@ export const ClipboardAndScreenshotSettingsCard: React.FC = () => {
   const handleRequestPermission = async (kind: 'screen' | 'accessibility') => {
     await clipboardApi.requestMacosPermission(kind);
     window.setTimeout(() => void refreshStatsAndPerms(), 600);
+  };
+
+  const handleResetPermission = async (kind: 'screen' | 'accessibility') => {
+    if (!desktop || resettingKind) return;
+    setResettingKind(kind);
+    try {
+      await flushPendingWrites();
+      await clipboardApi.resetMacosPermission(kind);
+      await refreshStatsAndPerms();
+      pushToast(
+        kind === 'screen'
+          ? zh
+            ? '已清除旧版屏幕录制权限记录，请重新点击「弹出授权」或在系统设置中开启后重启 Anchor'
+            : 'Cleared stale Screen Recording record. Click Request or re-enable in System Settings, then relaunch Anchor.'
+          : zh
+            ? '已清除旧版辅助功能权限记录，请重新点击「弹出授权」或在系统设置中开启'
+            : 'Cleared stale Accessibility record. Click Request or re-enable in System Settings.',
+      );
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err));
+    } finally {
+      setResettingKind(null);
+    }
+  };
+
+  const handleRelaunchForPermissions = async () => {
+    if (!desktop || relaunching) return;
+    setRelaunching(true);
+    try {
+      await flushPendingWrites();
+      await relaunch();
+    } catch {
+      setRelaunching(false);
+    }
   };
 
   return (
@@ -861,7 +900,7 @@ export const ClipboardAndScreenshotSettingsCard: React.FC = () => {
                       : '● Needed'}
                 </span>
               </div>
-              <div className="flex items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
                 {!perms?.screenRecording && (
                   <button
                     type="button"
@@ -878,6 +917,28 @@ export const ClipboardAndScreenshotSettingsCard: React.FC = () => {
                 >
                   {zh ? '打开系统设置' : 'Open Settings'}
                 </button>
+                {!perms?.screenRecording && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={resettingKind !== null}
+                      onClick={() => void handleResetPermission('screen')}
+                      className="ap-btn ap-btn-sm"
+                    >
+                      {resettingKind === 'screen' && <Loader2 className="w-3 h-3 animate-spin" />}
+                      {zh ? '重置旧记录' : 'Reset Stale'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={relaunching}
+                      onClick={() => void handleRelaunchForPermissions()}
+                      className="ap-btn ap-btn-sm"
+                    >
+                      <RotateCw className={`w-3 h-3 ${relaunching ? 'animate-spin' : ''}`} />
+                      {zh ? '重启生效' : 'Relaunch'}
+                    </button>
+                  </>
+                )}
               </div>
             </div>
 
@@ -908,7 +969,7 @@ export const ClipboardAndScreenshotSettingsCard: React.FC = () => {
                       : '● Needed'}
                 </span>
               </div>
-              <div className="flex items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
                 {!perms?.accessibility && (
                   <button
                     type="button"
@@ -925,9 +986,30 @@ export const ClipboardAndScreenshotSettingsCard: React.FC = () => {
                 >
                   {zh ? '打开系统设置' : 'Open Settings'}
                 </button>
+                {!perms?.accessibility && (
+                  <button
+                    type="button"
+                    disabled={resettingKind !== null}
+                    onClick={() => void handleResetPermission('accessibility')}
+                    className="ap-btn ap-btn-sm"
+                  >
+                    {resettingKind === 'accessibility' && (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    )}
+                    {zh ? '重置旧记录' : 'Reset Stale'}
+                  </button>
+                )}
               </div>
             </div>
           </div>
+
+          {(!perms?.screenRecording || !perms?.accessibility) && (
+            <p className="text-[11.5px] leading-relaxed" style={{ color: 'var(--text-3)' }}>
+              {zh
+                ? '提示：若系统设置里 Anchor 开关已开启但此处仍显示未授权，单纯关开开关不会刷新旧版签名记录；请先点击「重置旧记录」（或在系统设置中选中 Anchor 后点列表左下角「−」移除）再重新开启。'
+                : 'Tip: If Anchor is already toggled ON in System Settings yet still shows Needed, toggling the switch will not refresh a stale signature record. Click "Reset Stale" (or select Anchor and click "−" in System Settings) before re-enabling.'}
+            </p>
+          )}
         </div>
       )}
 

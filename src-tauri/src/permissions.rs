@@ -3,6 +3,8 @@ use tauri::AppHandle;
 #[cfg(target_os = "macos")]
 use tauri_plugin_opener::OpenerExt;
 
+pub const ANCHOR_BUNDLE_ID: &str = "com.anchor.workbench";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MacosPermissionsStatus {
@@ -150,6 +152,48 @@ pub fn get_permissions_status() -> MacosPermissionsStatus {
     }
 }
 
+pub fn tcc_services_for_reset_kind(kind: &str) -> Result<&'static [&'static str], String> {
+    match kind {
+        "screen" | "screenRecording" => Ok(&["ScreenCapture"]),
+        "accessibility" => Ok(&["Accessibility"]),
+        "all" => Ok(&["ScreenCapture", "Accessibility"]),
+        other => Err(format!("Unknown permission kind: {other}")),
+    }
+}
+
+/// Clears stale macOS TCC records (such as outdated ad-hoc `cdhash` requirements left behind
+/// by previous app versions) via `/usr/bin/tccutil reset <Service> com.anchor.workbench`.
+/// Toggling an existing switch OFF/ON in System Settings only flips `auth_value` without
+/// refreshing `csreq`, whereas resetting removes the stale row so macOS writes a fresh entry.
+pub fn reset_macos_permission(kind: &str) -> Result<(), String> {
+    let services = tcc_services_for_reset_kind(kind)?;
+
+    #[cfg(target_os = "macos")]
+    {
+        for service in services {
+            let output = std::process::Command::new("/usr/bin/tccutil")
+                .args(["reset", service, ANCHOR_BUNDLE_ID])
+                .output()
+                .map_err(|e| format!("无法执行 tccutil 重置 {service} 权限：{e}"))?;
+
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                let detail = if !stderr.is_empty() { stderr } else { stdout };
+                return Err(format!(
+                    "无法重置 macOS {service} 权限记录（可在系统设置中选中 Anchor 点「−」手动移除）：{detail}"
+                ));
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = services;
+        Ok(())
+    }
+}
+
 pub fn open_privacy_settings(app: &AppHandle, kind: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
@@ -171,5 +215,28 @@ pub fn open_privacy_settings(app: &AppHandle, kind: &str) -> Result<(), String> 
     {
         let _ = (app, kind);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tcc_reset_service_mapping_covers_supported_kinds() {
+        assert_eq!(tcc_services_for_reset_kind("screen").unwrap(), &["ScreenCapture"]);
+        assert_eq!(
+            tcc_services_for_reset_kind("screenRecording").unwrap(),
+            &["ScreenCapture"]
+        );
+        assert_eq!(
+            tcc_services_for_reset_kind("accessibility").unwrap(),
+            &["Accessibility"]
+        );
+        assert_eq!(
+            tcc_services_for_reset_kind("all").unwrap(),
+            &["ScreenCapture", "Accessibility"]
+        );
+        assert!(tcc_services_for_reset_kind("invalid").is_err());
     }
 }

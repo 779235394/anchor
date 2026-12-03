@@ -8,3 +8,8 @@ docs/
 *.log
 .vite/
 src-tauri/binaries/cloudflared-*
+*.key
+*.p12
+*.pem
+*.cer
+*.crt

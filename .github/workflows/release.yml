@@ -124,6 +124,63 @@ jobs:
             fs.appendFileSync(outPath, "body<<__ANCHOR_RELEASE_EOF__\n" + body + "\n__ANCHOR_RELEASE_EOF__\n");
           '
 
+      - name: Setup macOS Signing Keychain (Persistent Cert if configured)
+        if: matrix.platform == 'macos-latest'
+        env:
+          CERT_B64: ${{ secrets.APPLE_CERTIFICATE }}
+          CERT_PASS: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          CERT_ID: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$CERT_B64" ]; then
+            echo "No APPLE_CERTIFICATE secret configured; falling back to tauri.conf.json ad-hoc signingIdentity ('-')."
+            exit 0
+          fi
+
+          CERT_PATH="$RUNNER_TEMP/anchor-signing.p12"
+          KEYCHAIN_PATH="$RUNNER_TEMP/anchor-signing.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -hex 24)"
+
+          printf '%s' "$CERT_B64" | tr -d '\r\n' | base64 --decode > "$CERT_PATH"
+          chmod 600 "$CERT_PATH"
+
+          # Resolve signing identity: prefer explicit secret, else extract 40-char SHA-1 fingerprint from .p12
+          RESOLVED_ID="$CERT_ID"
+          if [ -z "$RESOLVED_ID" ]; then
+            CERT_PEM=$(
+              openssl pkcs12 -in "$CERT_PATH" -clcerts -nokeys -passin env:CERT_PASS -legacy 2>/dev/null \
+                || openssl pkcs12 -in "$CERT_PATH" -clcerts -nokeys -passin env:CERT_PASS
+            )
+            RESOLVED_ID=$(printf '%s\n' "$CERT_PEM" | openssl x509 -noout -fingerprint -sha1 | sed 's/.*=//; s/://g')
+          fi
+
+          if [ -z "$RESOLVED_ID" ]; then
+            echo "Failed to resolve macOS signing identity from APPLE_CERTIFICATE." >&2
+            exit 1
+          fi
+
+          # Create ephemeral keychain and import .p12 (works for both self-signed & Apple Developer ID certs;
+          # avoids tauri-macos-sign's Apple-prefix-only identity::list() restriction)
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -t 3600 -u "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -f pkcs12 -t agg -k "$KEYCHAIN_PATH" -P "$CERT_PASS" \
+            -T /usr/bin/codesign -T /usr/bin/pkgbuild -T /usr/bin/productbuild
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+
+          # Prepend ephemeral keychain to user search list without dropping existing keychains
+          EXISTING_KEYCHAINS=()
+          while IFS= read -r line; do
+            clean=$(printf '%s' "$line" | sed 's/^[[:space:]]*"//; s/"[[:space:]]*$//')
+            [ -n "$clean" ] && EXISTING_KEYCHAINS+=("$clean")
+          done < <(security list-keychains -d user)
+          security list-keychains -d user -s "$KEYCHAIN_PATH" "${EXISTING_KEYCHAINS[@]}"
+
+          echo "APPLE_SIGNING_IDENTITY=$RESOLVED_ID" >> "$GITHUB_ENV"
+          echo "ANCHOR_SIGNING_KEYCHAIN=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
+          echo "ANCHOR_CERT_SIGNING_ACTIVE=1" >> "$GITHUB_ENV"
+          echo "Configured persistent macOS signing keychain successfully."
+
       - name: Build & Publish Release via Tauri Action
         uses: tauri-apps/tauri-action@v0
         env:
@@ -143,13 +200,41 @@ jobs:
       - name: Verify macOS Bundle Signature & Info.plist
         if: matrix.platform == 'macos-latest'
         run: |
+          set -euo pipefail
+          verify_bundle() {
+            local target_app="$1"
+            local report="/tmp/codesign-check.txt"
+            codesign -dvvv --requirements - "$target_app" 2>&1 | tee "$report"
+            grep -q "Identifier=com.anchor.workbench" "$report"
+            grep -q "Info.plist entries=" "$report"
+            ! grep -q "Info.plist=not bound" "$report"
+            codesign --verify --deep --strict --verbose=2 "$target_app"
+            plutil -p "$target_app/Contents/Info.plist" | grep -q "NSDocumentsFolderUsageDescription"
+            if [ "${ANCHOR_CERT_SIGNING_ACTIVE:-0}" = "1" ]; then
+              ! grep -q "Signature=adhoc" "$report"
+              ! grep -q "designated => cdhash" "$report"
+              grep -q 'designated => identifier "com.anchor.workbench"' "$report"
+            fi
+          }
+
           APP_PATH="src-tauri/target/universal-apple-darwin/release/bundle/macos/Anchor.app"
-          codesign -dvvv --requirements - "$APP_PATH" 2>&1 | tee /tmp/codesign-check.txt
-          grep -q "Identifier=com.anchor.workbench" /tmp/codesign-check.txt
-          grep -q "Info.plist entries=" /tmp/codesign-check.txt
-          ! grep -q "Info.plist=not bound" /tmp/codesign-check.txt
-          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
-          plutil -p "$APP_PATH/Contents/Info.plist" | grep -q "NSDocumentsFolderUsageDescription"
+          verify_bundle "$APP_PATH"
+
+          UPDATER_TAR="src-tauri/target/universal-apple-darwin/release/bundle/macos/Anchor.app.tar.gz"
+          if [ -f "$UPDATER_TAR" ]; then
+            VERIFY_TMP="$(mktemp -d)"
+            tar -xzf "$UPDATER_TAR" -C "$VERIFY_TMP"
+            verify_bundle "$VERIFY_TMP/Anchor.app"
+            rm -rf "$VERIFY_TMP"
+          fi
+
+      - name: Cleanup macOS Signing Keychain
+        if: always() && matrix.platform == 'macos-latest'
+        run: |
+          if [ -n "${ANCHOR_SIGNING_KEYCHAIN:-}" ] && [ -f "$ANCHOR_SIGNING_KEYCHAIN" ]; then
+            security delete-keychain "$ANCHOR_SIGNING_KEYCHAIN" || true
+          fi
+          rm -f "$RUNNER_TEMP/anchor-signing.p12" || true
 
   publish:
     name: Publish Draft Release (All Platforms Ready)

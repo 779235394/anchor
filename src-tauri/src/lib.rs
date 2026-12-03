@@ -689,6 +689,11 @@ fn open_macos_privacy_settings_cmd(app: AppHandle, kind: String) -> Result<(), S
 }
 
 #[tauri::command]
+fn reset_macos_permission_cmd(kind: String) -> Result<(), String> {
+    permissions::reset_macos_permission(&kind)
+}
+
+#[tauri::command]
 fn update_quick_capture_shortcut_cmd(
     app: AppHandle,
     shortcut: String,
@@ -1859,6 +1864,7 @@ pub fn run() {
             check_macos_permissions_cmd,
             request_macos_permission_cmd,
             open_macos_privacy_settings_cmd,
+            reset_macos_permission_cmd,
             start_screenshot_cmd,
             get_screenshot_session_cmd,
             read_screenshot_frame_cmd,
@@ -2014,6 +2020,37 @@ mod tests {
         assert!(
             tauri_conf.contains("\"signingIdentity\""),
             "src-tauri/tauri.conf.json must configure bundle.macOS.signingIdentity so Info.plist is bound into the app signature"
+        );
+    }
+
+    #[test]
+    fn release_workflow_supports_persistent_macos_cert_signing_and_dr_verification() {
+        let workflow = include_str!("../../.github/workflows/release.yml");
+        assert!(
+            workflow.contains("Setup macOS Signing Keychain"),
+            "release.yml must set up an ephemeral keychain when APPLE_CERTIFICATE is configured"
+        );
+        assert!(
+            workflow.contains("Cleanup macOS Signing Keychain") && workflow.contains("if: always()"),
+            "release.yml must clean up the ephemeral macOS signing keychain on always()"
+        );
+        assert!(
+            workflow.contains("! grep -q \"designated => cdhash\""),
+            "release.yml must block accidental ad-hoc cdhash Designated Requirements when certificate signing is active"
+        );
+        assert!(
+            workflow.contains("Anchor.app.tar.gz"),
+            "release.yml must verify the updater Anchor.app.tar.gz bundle signature as well"
+        );
+
+        let tauri_action_block = workflow
+            .split("uses: tauri-apps/tauri-action@v0")
+            .nth(1)
+            .and_then(|rest| rest.split("- name: Verify macOS Bundle Signature").next())
+            .expect("tauri-action step must exist in release.yml");
+        assert!(
+            !tauri_action_block.contains("APPLE_CERTIFICATE"),
+            "Do not pass APPLE_CERTIFICATE directly to tauri-action; tauri-macos-sign's identity::list() rejects non-Apple self-signed certificate prefixes"
         );
     }
 }
