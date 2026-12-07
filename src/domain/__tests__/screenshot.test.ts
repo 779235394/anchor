@@ -20,10 +20,12 @@ import {
   moveRectWithinBounds,
   normalizeSelectionRect,
   pushAnnotation,
+  readRgbaPixel,
   resizeRectByHandle,
   rgbToHex,
   undoAnnotation,
   type AnnotationOp,
+  type RgbaFrameBuffer,
 } from '../screenshot';
 
 describe('screenshot domain helpers', () => {
@@ -210,5 +212,31 @@ describe('screenshot domain helpers', () => {
     // Small click locks window; >= 4px drag transitions to freeform selection
     expect(isWindowSelectClick({ x: 100, y: 100 }, { x: 102, y: 101 })).toBe(true);
     expect(isWindowSelectClick({ x: 100, y: 100 }, { x: 105, y: 100 })).toBe(false);
+  });
+
+  it('reads pixels directly from raw RGBA frame buffer with clamping and bounds safety', () => {
+    // 2x2 RGBA buffer:
+    // (0,0)=[10,20,30,255], (1,0)=[40,50,60,255]
+    // (0,1)=[70,80,90,255], (1,1)=[100,110,120,255]
+    const frame: RgbaFrameBuffer = {
+      width: 2,
+      height: 2,
+      data: new Uint8ClampedArray([
+        10, 20, 30, 255, 40, 50, 60, 255,
+        70, 80, 90, 255, 100, 110, 120, 255,
+      ]),
+    };
+    expect(readRgbaPixel(frame, 0, 0)).toEqual([10, 20, 30]);
+    expect(readRgbaPixel(frame, 1, 0)).toEqual([40, 50, 60]);
+    expect(readRgbaPixel(frame, 0, 1)).toEqual([70, 80, 90]);
+    expect(readRgbaPixel(frame, 1, 1)).toEqual([100, 110, 120]);
+    // Clamps negative / overflow coordinates and rounds fractional coords
+    expect(readRgbaPixel(frame, -5, -3)).toEqual([10, 20, 30]);
+    expect(readRgbaPixel(frame, 99, 99)).toEqual([100, 110, 120]);
+    expect(readRgbaPixel(frame, 0.6, 0.4)).toEqual([40, 50, 60]);
+    // Empty or malformed buffer falls back safely
+    expect(readRgbaPixel({ width: 0, height: 0, data: new Uint8ClampedArray() }, 0, 0)).toEqual([
+      0, 0, 0,
+    ]);
   });
 });

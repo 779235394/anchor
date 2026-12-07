@@ -40,6 +40,7 @@ import {
   moveRectWithinBounds,
   normalizeSelectionRect,
   pushAnnotation,
+  readRgbaPixel,
   resizeRectByHandle,
   rgbToHex,
   undoAnnotation,
@@ -48,6 +49,7 @@ import {
   type LogicalRect,
   type Point2D,
   type ResizeHandle,
+  type RgbaFrameBuffer,
   type ScreenshotMonitorSession,
   type ScreenshotTool,
   type StrokeSize,
@@ -159,9 +161,7 @@ function drawArrow(
 
 function drawMosaicOp(
   ctx: CanvasRenderingContext2D,
-  sourceCtx: CanvasRenderingContext2D,
-  sourceWidth: number,
-  sourceHeight: number,
+  sourceRgba: RgbaFrameBuffer,
   op: Extract<AnnotationOp, { kind: 'mosaic' }>,
   scaleFactor: number,
   offsetX = 0,
@@ -187,16 +187,8 @@ function drawMosaicOp(
         if (paintedCells.has(key)) continue;
         paintedCells.add(key);
 
-        const sx = Math.max(
-          0,
-          Math.min(sourceWidth - 1, Math.round(cellCx * scaleFactor)),
-        );
-        const sy = Math.max(
-          0,
-          Math.min(sourceHeight - 1, Math.round(cellCy * scaleFactor)),
-        );
-        const px = sourceCtx.getImageData(sx, sy, 1, 1).data;
-        ctx.fillStyle = `rgb(${px[0]}, ${px[1]}, ${px[2]})`;
+        const [r, g, b] = readRgbaPixel(sourceRgba, cellCx * scaleFactor, cellCy * scaleFactor);
+        ctx.fillStyle = `rgb(${r}, ${g}, ${b})`;
         ctx.fillRect(gx * cell - offsetX, gy * cell - offsetY, cell + 0.5, cell + 0.5);
       }
     }
@@ -217,9 +209,7 @@ function drawMosaicOp(
 
 function drawAnnotationOp(
   ctx: CanvasRenderingContext2D,
-  sourceCtx: CanvasRenderingContext2D | null,
-  sourceW: number,
-  sourceH: number,
+  sourceRgba: RgbaFrameBuffer | null,
   op: AnnotationOp,
   scaleFactor: number,
   offsetX = 0,
@@ -240,8 +230,8 @@ function drawAnnotationOp(
       op.color,
       op.strokeWidth,
     );
-  } else if (op.kind === 'mosaic' && sourceCtx) {
-    drawMosaicOp(ctx, sourceCtx, sourceW, sourceH, op, scaleFactor, offsetX, offsetY);
+  } else if (op.kind === 'mosaic' && sourceRgba) {
+    drawMosaicOp(ctx, sourceRgba, op, scaleFactor, offsetX, offsetY);
   } else if (op.kind === 'text') {
     ctx.save();
     ctx.fillStyle = op.color;
@@ -319,10 +309,35 @@ function drawTranslatedBlocks(
   }
 }
 
+function fillDimVeilWithCutout(
+  ctx: CanvasRenderingContext2D,
+  logW: number,
+  logH: number,
+  cutout: LogicalRect | null,
+) {
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.44)';
+  if (!cutout || cutout.width < 1 || cutout.height < 1) {
+    ctx.fillRect(0, 0, logW, logH);
+    return;
+  }
+  const cx = Math.max(0, Math.min(logW, cutout.x));
+  const cy = Math.max(0, Math.min(logH, cutout.y));
+  const cr = Math.max(cx, Math.min(logW, cutout.x + cutout.width));
+  const cb = Math.max(cy, Math.min(logH, cutout.y + cutout.height));
+  const cw = cr - cx;
+  const ch = cb - cy;
+  if (cw < 1 || ch < 1) {
+    ctx.fillRect(0, 0, logW, logH);
+    return;
+  }
+  ctx.beginPath();
+  ctx.rect(0, 0, logW, logH);
+  ctx.rect(cx, cy, cw, ch);
+  ctx.fill('evenodd');
+}
+
 function sampleEdgePixelsForBlock(
-  srcCtx: CanvasRenderingContext2D,
-  srcW: number,
-  srcH: number,
+  sourceRgba: RgbaFrameBuffer,
   selection: LogicalRect,
   block: ParagraphBlock,
   actualSf: number,
@@ -335,10 +350,7 @@ function sampleEdgePixelsForBlock(
   const margin = Math.max(2, Math.round(3 * actualSf));
 
   const pushAt = (px: number, py: number) => {
-    const cx = Math.max(0, Math.min(srcW - 1, px));
-    const cy = Math.max(0, Math.min(srcH - 1, py));
-    const d = srcCtx.getImageData(cx, cy, 1, 1).data;
-    samples.push([d[0], d[1], d[2]]);
+    samples.push(readRgbaPixel(sourceRgba, px, py));
   };
 
   const stepsX = 8;
@@ -398,9 +410,10 @@ export const ScreenshotOverlayWindow: React.FC = () => {
   const [downloadingLang, setDownloadingLang] = useState<TranslationLangCode | null>(null);
   const [downloadProgress, setDownloadProgress] = useState<TranslationDownloadProgress | null>(null);
 
+  const bgCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const magnifierRef = useRef<HTMLCanvasElement | null>(null);
-  const sourceCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const sourceRgbaRef = useRef<RgbaFrameBuffer | null>(null);
   const measureCtxRef = useRef<CanvasRenderingContext2D | null>(null);
   const textInputRef = useRef<HTMLTextAreaElement | null>(null);
   const isComposingRef = useRef(false);
@@ -410,6 +423,10 @@ export const ScreenshotOverlayWindow: React.FC = () => {
   const translationPairCacheRef = useRef<Map<string, string[]>>(new Map());
   const infoToastTimerRef = useRef<number | null>(null);
   const errorToastTimerRef = useRef<number | null>(null);
+  const pendingPointerRef = useRef<Point2D | null>(null);
+  const pointerRafRef = useRef<number | null>(null);
+  const applyPointerMoveRef = useRef<(pt: Point2D) => void>(() => {});
+  const draftOpRef = useRef<AnnotationOp | null>(null);
 
   const dragRef = useRef<
     | { kind: 'none' }
@@ -454,15 +471,30 @@ export const ScreenshotOverlayWindow: React.FC = () => {
   }, []);
 
   const clearDisplayCanvas = useCallback(() => {
+    const bg = bgCanvasRef.current;
+    if (bg) {
+      const bctx = bg.getContext('2d');
+      bctx?.clearRect(0, 0, bg.width, bg.height);
+    }
     const canvas = canvasRef.current;
     if (canvas) {
       const ctx = canvas.getContext('2d');
       ctx?.clearRect(0, 0, canvas.width, canvas.height);
     }
-    sourceCanvasRef.current = null;
+    sourceRgbaRef.current = null;
+  }, []);
+
+  const cancelPendingPointerRaf = useCallback(() => {
+    if (pointerRafRef.current !== null) {
+      window.cancelAnimationFrame(pointerRafRef.current);
+      pointerRafRef.current = null;
+    }
+    pendingPointerRef.current = null;
   }, []);
 
   const resetCaptureState = useCallback(() => {
+    cancelPendingPointerRaf();
+    draftOpRef.current = null;
     setSelection(null);
     setIsCreatingSelection(false);
     setTool('select');
@@ -475,7 +507,7 @@ export const ScreenshotOverlayWindow: React.FC = () => {
     setInfoToast(null);
     clearOcrAndTranslateState();
     dragRef.current = { kind: 'none' };
-  }, [clearOcrAndTranslateState]);
+  }, [clearOcrAndTranslateState, cancelPendingPointerRaf]);
 
   const loadSessionFrame = useCallback(
     async (nextSession: ScreenshotMonitorSession) => {
@@ -500,18 +532,33 @@ export const ScreenshotOverlayWindow: React.FC = () => {
           return;
         }
 
-        // Zero PNG decode: blit raw RGBA bytes directly via ImageData -> putImageData!
-        const srcCanvas = document.createElement('canvas');
-        srcCanvas.width = physW;
-        srcCanvas.height = physH;
-        const sctx = srcCanvas.getContext('2d', { willReadFrequently: true });
-        if (sctx) {
-          const imgData = new ImageData(new Uint8ClampedArray(rawBuf), physW, physH);
-          sctx.putImageData(imgData, 0, 0);
-        }
-        sourceCanvasRef.current = srcCanvas;
+        // Zero PNG decode & zero CPU readback: keep raw RGBA bytes for O(1) pixel reads and paint
+        // the GPU-resident static background canvas ONCE per capture (no CPU software buffer).
+        const rgbaBytes = new Uint8ClampedArray(rawBuf);
+        const rgbaFrame: RgbaFrameBuffer = { data: rgbaBytes, width: physW, height: physH };
+        sourceRgbaRef.current = rgbaFrame;
 
-        // Synchronously paint the initial frozen frame + dim veil (+ hovered App window cutout!)
+        const actualSf = physW / Math.max(1, nextSession.logicalWidth);
+        if (initCursor.x >= 0 && initCursor.y >= 0) {
+          const [r, g, b] = readRgbaPixel(
+            rgbaFrame,
+            initCursor.x * actualSf,
+            initCursor.y * actualSf,
+          );
+          setCursorHex(rgbToHex(r, g, b));
+        }
+
+        const bgCanvas = bgCanvasRef.current;
+        if (bgCanvas) {
+          bgCanvas.width = physW;
+          bgCanvas.height = physH;
+          const bctx = bgCanvas.getContext('2d');
+          if (bctx) {
+            bctx.putImageData(new ImageData(rgbaBytes, physW, physH), 0, 0);
+          }
+        }
+
+        // Synchronously paint the initial transparent overlay veil (+ hovered App window cutout!)
         // BEFORE revealing the native overlay window so frame 0 already highlights the window under cursor.
         const initHover = hitTestDetectedWindow(initCursor, nextSession.windowRects ?? []);
         const display = canvasRef.current;
@@ -520,24 +567,18 @@ export const ScreenshotOverlayWindow: React.FC = () => {
           display.height = physH;
           const dctx = display.getContext('2d');
           if (dctx) {
-            const actualSf = physW / Math.max(1, nextSession.logicalWidth);
             dctx.setTransform(1, 0, 0, 1, 0, 0);
-            dctx.drawImage(srcCanvas, 0, 0);
-            dctx.fillStyle = 'rgba(0, 0, 0, 0.44)';
-            dctx.fillRect(0, 0, physW, physH);
+            dctx.clearRect(0, 0, physW, physH);
+            dctx.setTransform(actualSf, 0, 0, actualSf, 0, 0);
+            fillDimVeilWithCutout(
+              dctx,
+              nextSession.logicalWidth,
+              nextSession.logicalHeight,
+              initHover,
+            );
 
             if (initHover) {
               dctx.save();
-              dctx.setTransform(actualSf, 0, 0, actualSf, 0, 0);
-              dctx.beginPath();
-              dctx.rect(initHover.x, initHover.y, initHover.width, initHover.height);
-              dctx.clip();
-              dctx.setTransform(1, 0, 0, 1, 0, 0);
-              dctx.drawImage(srcCanvas, 0, 0);
-              dctx.restore();
-
-              dctx.save();
-              dctx.setTransform(actualSf, 0, 0, actualSf, 0, 0);
               dctx.strokeStyle = '#007AFF';
               dctx.lineWidth = 2;
               dctx.strokeRect(
@@ -631,6 +672,7 @@ export const ScreenshotOverlayWindow: React.FC = () => {
 
     return () => {
       disposed = true;
+      cancelPendingPointerRaf();
       unlistenReady?.();
       unlistenCleared?.();
       unlistenPrefs?.();
@@ -638,7 +680,7 @@ export const ScreenshotOverlayWindow: React.FC = () => {
       if (infoToastTimerRef.current) window.clearTimeout(infoToastTimerRef.current);
       if (errorToastTimerRef.current) window.clearTimeout(errorToastTimerRef.current);
     };
-  }, [loadSessionFrame, resetCaptureState, clearDisplayCanvas]);
+  }, [loadSessionFrame, resetCaptureState, clearDisplayCanvas, cancelPendingPointerRaf]);
 
   const viewportBounds = useMemo(() => {
     if (session) {
@@ -697,16 +739,18 @@ export const ScreenshotOverlayWindow: React.FC = () => {
     return next;
   }, [textDraft, annotations, color, strokeSize]);
 
-  // Render frozen frame + veil + selection + all annotations onto full-screen canvas
+  // Render transparent overlay layer (dim veil cutout + selection + handles + annotations).
+  // The static frozen frame stays untouched on `bgCanvasRef` underneath (zero full-screen drawImage!).
   useEffect(() => {
     const canvas = canvasRef.current;
-    const srcCanvas = sourceCanvasRef.current;
-    if (!canvas || !srcCanvas || !frameReady) return;
+    const bgCanvas = bgCanvasRef.current;
+    const sourceRgba = sourceRgbaRef.current;
+    if (!canvas || !bgCanvas || !frameReady) return;
 
     const logW = viewportBounds.width;
     const logH = viewportBounds.height;
-    const physW = srcCanvas.width;
-    const physH = srcCanvas.height;
+    const physW = bgCanvas.width;
+    const physH = bgCanvas.height;
     const actualSf = physW / Math.max(1, logW);
 
     if (canvas.width !== physW || canvas.height !== physH) {
@@ -715,16 +759,11 @@ export const ScreenshotOverlayWindow: React.FC = () => {
     }
 
     const ctx = canvas.getContext('2d');
-    const srcCtx = srcCanvas.getContext('2d', { willReadFrequently: true });
     if (!ctx) return;
 
     ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.drawImage(srcCanvas, 0, 0);
-
-    // Dimmed overlay outside selection
+    ctx.clearRect(0, 0, physW, physH);
     ctx.setTransform(actualSf, 0, 0, actualSf, 0, 0);
-    ctx.fillStyle = 'rgba(0, 0, 0, 0.44)';
-    ctx.fillRect(0, 0, logW, logH);
 
     if (selection && selection.width >= 2 && selection.height >= 2) {
       const showTranslated =
@@ -733,23 +772,21 @@ export const ScreenshotOverlayWindow: React.FC = () => {
         ? computeTranslatedOverlayBounds(selection, renderedTranslations, viewportBounds)
         : selection;
 
-      // Clip to selection (or union with expanded translated blocks) so long translations never clip
+      fillDimVeilWithCutout(ctx, logW, logH, revealRect);
+
+      // Clip annotations & translations to revealRect so long translations never clip
       ctx.save();
       ctx.beginPath();
       ctx.rect(revealRect.x, revealRect.y, revealRect.width, revealRect.height);
       ctx.clip();
 
-      ctx.setTransform(1, 0, 0, 1, 0, 0);
-      ctx.drawImage(srcCanvas, 0, 0);
-
-      ctx.setTransform(actualSf, 0, 0, actualSf, 0, 0);
       if (showTranslated) {
         drawTranslatedBlocks(ctx, renderedTranslations, selection.x, selection.y);
       }
       for (let i = 0; i < annotations.length; i++) {
         // Hide the currently re-edited text op on canvas so there is no ghost duplicate behind the textarea
         if (textDraft && textDraft.editingIndex === i) continue;
-        drawAnnotationOp(ctx, srcCtx, physW, physH, annotations[i], actualSf);
+        drawAnnotationOp(ctx, sourceRgba, annotations[i], actualSf);
       }
 
       // Subtle dashed edit-target highlight when hovering over a committed text annotation
@@ -771,7 +808,7 @@ export const ScreenshotOverlayWindow: React.FC = () => {
       }
 
       if (draftOp) {
-        drawAnnotationOp(ctx, srcCtx, physW, physH, draftOp, actualSf);
+        drawAnnotationOp(ctx, sourceRgba, draftOp, actualSf);
       }
       ctx.restore();
 
@@ -796,17 +833,10 @@ export const ScreenshotOverlayWindow: React.FC = () => {
       }
       ctx.restore();
     } else if (hoveredWindow) {
-      // Smart App Window hover pre-selection highlight: crisp bright cutout + vibrant blue frame
-      ctx.save();
-      ctx.beginPath();
-      ctx.rect(hoveredWindow.x, hoveredWindow.y, hoveredWindow.width, hoveredWindow.height);
-      ctx.clip();
-      ctx.setTransform(1, 0, 0, 1, 0, 0);
-      ctx.drawImage(srcCanvas, 0, 0);
-      ctx.restore();
+      // Smart App Window hover pre-selection highlight: transparent cutout + vibrant blue frame
+      fillDimVeilWithCutout(ctx, logW, logH, hoveredWindow);
 
       ctx.save();
-      ctx.setTransform(actualSf, 0, 0, actualSf, 0, 0);
       ctx.strokeStyle = '#007AFF';
       ctx.lineWidth = 2;
       ctx.strokeRect(
@@ -824,6 +854,8 @@ export const ScreenshotOverlayWindow: React.FC = () => {
         Math.max(1, hoveredWindow.height - 5),
       );
       ctx.restore();
+    } else {
+      fillDimVeilWithCutout(ctx, logW, logH, null);
     }
   }, [
     frameReady,
@@ -840,27 +872,27 @@ export const ScreenshotOverlayWindow: React.FC = () => {
     renderedTranslations,
   ]);
 
-  // Render live 8x pixel magnifier when selecting (reactive state `isCreatingSelection`!)
+  // Render live 8x pixel magnifier from the GPU-resident static background canvas
+  // (color hex is already computed synchronously from `sourceRgbaRef` inside pointer move).
   const showMagnifier = frameReady && (!selection || isCreatingSelection);
   useEffect(() => {
     if (!showMagnifier) return;
     const mag = magnifierRef.current;
-    const srcCanvas = sourceCanvasRef.current;
-    if (!mag || !srcCanvas) return;
-    const srcCtx = srcCanvas.getContext('2d', { willReadFrequently: true });
+    const bgCanvas = bgCanvasRef.current;
+    if (!mag || !bgCanvas || bgCanvas.width < 1 || bgCanvas.height < 1) return;
     const mctx = mag.getContext('2d');
-    if (!srcCtx || !mctx) return;
+    if (!mctx) return;
 
-    const actualSf = srcCanvas.width / Math.max(1, viewportBounds.width);
-    const px = Math.max(0, Math.min(srcCanvas.width - 1, Math.round(cursorPos.x * actualSf)));
-    const py = Math.max(0, Math.min(srcCanvas.height - 1, Math.round(cursorPos.y * actualSf)));
+    const actualSf = bgCanvas.width / Math.max(1, viewportBounds.width);
+    const px = Math.max(0, Math.min(bgCanvas.width - 1, Math.round(cursorPos.x * actualSf)));
+    const py = Math.max(0, Math.min(bgCanvas.height - 1, Math.round(cursorPos.y * actualSf)));
 
     const sampleRadius = 7;
     const sampleSize = sampleRadius * 2 + 1;
     mctx.imageSmoothingEnabled = false;
     mctx.clearRect(0, 0, 120, 120);
     mctx.drawImage(
-      srcCanvas,
+      bgCanvas,
       px - sampleRadius,
       py - sampleRadius,
       sampleSize,
@@ -887,9 +919,6 @@ export const ScreenshotOverlayWindow: React.FC = () => {
     mctx.strokeStyle = '#007AFF';
     mctx.lineWidth = 1.6;
     mctx.strokeRect(centerBox, centerBox, cell, cell);
-
-    const data = srcCtx.getImageData(px, py, 1, 1).data;
-    setCursorHex(rgbToHex(data[0], data[1], data[2]));
   }, [showMagnifier, cursorPos, viewportBounds.width]);
 
   // High-DPI lossless PNG export compositor
@@ -898,8 +927,9 @@ export const ScreenshotOverlayWindow: React.FC = () => {
     width: number;
     height: number;
   } | null> => {
-    const srcCanvas = sourceCanvasRef.current;
-    if (!srcCanvas || !selection || selection.width < 2 || selection.height < 2) {
+    const bgCanvas = bgCanvasRef.current;
+    const sourceRgba = sourceRgbaRef.current;
+    if (!bgCanvas || bgCanvas.width < 1 || !selection || selection.width < 2 || selection.height < 2) {
       return null;
     }
 
@@ -920,20 +950,19 @@ export const ScreenshotOverlayWindow: React.FC = () => {
       ? computeTranslatedOverlayBounds(selection, renderedTranslations, viewportBounds)
       : selection;
 
-    const actualSf = srcCanvas.width / Math.max(1, viewportBounds.width);
+    const actualSf = bgCanvas.width / Math.max(1, viewportBounds.width);
     const sx = Math.max(0, Math.round(exportRect.x * actualSf));
     const sy = Math.max(0, Math.round(exportRect.y * actualSf));
-    const sw = Math.max(1, Math.min(srcCanvas.width - sx, Math.round(exportRect.width * actualSf)));
-    const sh = Math.max(1, Math.min(srcCanvas.height - sy, Math.round(exportRect.height * actualSf)));
+    const sw = Math.max(1, Math.min(bgCanvas.width - sx, Math.round(exportRect.width * actualSf)));
+    const sh = Math.max(1, Math.min(bgCanvas.height - sy, Math.round(exportRect.height * actualSf)));
 
     const outCanvas = document.createElement('canvas');
     outCanvas.width = sw;
     outCanvas.height = sh;
     const octx = outCanvas.getContext('2d');
-    const srcCtx = srcCanvas.getContext('2d', { willReadFrequently: true });
     if (!octx) return null;
 
-    octx.drawImage(srcCanvas, sx, sy, sw, sh, 0, 0, sw, sh);
+    octx.drawImage(bgCanvas, sx, sy, sw, sh, 0, 0, sw, sh);
     octx.setTransform(actualSf, 0, 0, actualSf, 0, 0);
     if (showTranslated) {
       drawTranslatedBlocks(
@@ -948,9 +977,7 @@ export const ScreenshotOverlayWindow: React.FC = () => {
     for (const op of allOps) {
       drawAnnotationOp(
         octx,
-        srcCtx,
-        srcCanvas.width,
-        srcCanvas.height,
+        sourceRgba,
         op,
         actualSf,
         exportRect.x,
@@ -1040,22 +1067,13 @@ export const ScreenshotOverlayWindow: React.FC = () => {
       translations: readonly string[],
       sel: LogicalRect,
     ): RenderedTranslatedBlock[] => {
-      const srcCanvas = sourceCanvasRef.current;
-      const srcCtx = srcCanvas?.getContext('2d', { willReadFrequently: true }) ?? null;
-      const actualSf = srcCanvas ? srcCanvas.width / Math.max(1, viewportBounds.width) : 1;
+      const sourceRgba = sourceRgbaRef.current;
+      const actualSf = sourceRgba ? sourceRgba.width / Math.max(1, viewportBounds.width) : 1;
 
       const backdrops = blocks.map((block) => {
-        const samples =
-          srcCanvas && srcCtx
-            ? sampleEdgePixelsForBlock(
-                srcCtx,
-                srcCanvas.width,
-                srcCanvas.height,
-                sel,
-                block,
-                actualSf,
-              )
-            : [];
+        const samples = sourceRgba
+          ? sampleEdgePixelsForBlock(sourceRgba, sel, block, actualSf)
+          : [];
         return sampleBlockBackdropStyle(samples);
       });
 
@@ -1435,6 +1453,16 @@ export const ScreenshotOverlayWindow: React.FC = () => {
     if (e.button !== 0) return;
 
     const pt = { x: e.clientX, y: e.clientY };
+    // Discard any pending hover rAF so an older cursor coordinate cannot fire after pointerdown
+    cancelPendingPointerRaf();
+    setCursorPos(pt);
+    const rgba = sourceRgbaRef.current;
+    if (rgba) {
+      const actualSf = rgba.width / Math.max(1, viewportBounds.width);
+      const [r, g, b] = readRgbaPixel(rgba, pt.x * actualSf, pt.y * actualSf);
+      const nextHex = rgbToHex(r, g, b);
+      setCursorHex((prev) => (prev === nextHex ? prev : nextHex));
+    }
 
     // If a text draft is currently open, commit it first; if user clicked another existing text
     // annotation, seamlessly switch into editing that one!
@@ -1493,7 +1521,7 @@ export const ScreenshotOverlayWindow: React.FC = () => {
 
     dragRef.current = { kind: 'draw', start: pt };
     if (tool === 'rect') {
-      setDraftOp({
+      const nextOp: AnnotationOp = {
         kind: 'rect',
         x: pt.x,
         y: pt.y,
@@ -1501,28 +1529,40 @@ export const ScreenshotOverlayWindow: React.FC = () => {
         height: 0,
         color,
         strokeWidth: STROKE_WIDTH_MAP[strokeSize],
-      });
+      };
+      draftOpRef.current = nextOp;
+      setDraftOp(nextOp);
     } else if (tool === 'arrow') {
-      setDraftOp({
+      const nextOp: AnnotationOp = {
         kind: 'arrow',
         from: pt,
         to: pt,
         color,
         strokeWidth: STROKE_WIDTH_MAP[strokeSize],
-      });
+      };
+      draftOpRef.current = nextOp;
+      setDraftOp(nextOp);
     } else if (tool === 'mosaic') {
-      setDraftOp({
+      const nextOp: AnnotationOp = {
         kind: 'mosaic',
         points: [pt],
         brushRadius: MOSAIC_BRUSH_RADIUS_MAP[strokeSize],
         blockSize: MOSAIC_BLOCK_SIZE_MAP[strokeSize],
-      });
+      };
+      draftOpRef.current = nextOp;
+      setDraftOp(nextOp);
     }
   };
 
-  const handlePointerMove = (e: React.PointerEvent) => {
-    const pt = { x: e.clientX, y: e.clientY };
+  const applyPointerMove = (pt: Point2D) => {
     setCursorPos(pt);
+    const rgba = sourceRgbaRef.current;
+    if (rgba) {
+      const actualSf = rgba.width / Math.max(1, viewportBounds.width);
+      const [r, g, b] = readRgbaPixel(rgba, pt.x * actualSf, pt.y * actualSf);
+      const nextHex = rgbToHex(r, g, b);
+      setCursorHex((prev) => (prev === nextHex ? prev : nextHex));
+    }
 
     const drag = dragRef.current;
     if (drag.kind === 'none') {
@@ -1560,7 +1600,7 @@ export const ScreenshotOverlayWindow: React.FC = () => {
     } else if (drag.kind === 'draw') {
       if (tool === 'rect') {
         const r = normalizeSelectionRect(drag.start, pt, viewportBounds);
-        setDraftOp({
+        const nextOp: AnnotationOp = {
           kind: 'rect',
           x: r.x,
           y: r.y,
@@ -1568,57 +1608,102 @@ export const ScreenshotOverlayWindow: React.FC = () => {
           height: r.height,
           color,
           strokeWidth: STROKE_WIDTH_MAP[strokeSize],
-        });
+        };
+        draftOpRef.current = nextOp;
+        setDraftOp(nextOp);
       } else if (tool === 'arrow') {
-        setDraftOp({
+        const nextOp: AnnotationOp = {
           kind: 'arrow',
           from: drag.start,
           to: pt,
           color,
           strokeWidth: STROKE_WIDTH_MAP[strokeSize],
-        });
+        };
+        draftOpRef.current = nextOp;
+        setDraftOp(nextOp);
       } else if (tool === 'mosaic') {
-        setDraftOp((prev) => {
-          if (!prev || prev.kind !== 'mosaic') return prev;
-          return { ...prev, points: [...prev.points, pt] };
-        });
+        const prev = draftOpRef.current;
+        if (prev && prev.kind === 'mosaic') {
+          const nextOp: AnnotationOp = { ...prev, points: [...prev.points, pt] };
+          draftOpRef.current = nextOp;
+          setDraftOp(nextOp);
+        }
       }
     }
   };
+  applyPointerMoveRef.current = applyPointerMove;
 
-  const finishPointerDrag = useCallback(() => {
-    const drag = dragRef.current;
-    if (drag.kind === 'none') return;
-    dragRef.current = { kind: 'none' };
-
-    if (drag.kind === 'pendingCreate') {
-      setIsCreatingSelection(false);
-      if (drag.hoveredWindow) {
-        const w = drag.hoveredWindow;
-        setSelection({ x: w.x, y: w.y, width: w.width, height: w.height });
-      }
-    } else if (drag.kind === 'create') {
-      // Bug #2 fix: flip reactive state so React immediately renders the toolbar on pointerup!
-      setIsCreatingSelection(false);
-      setSelection((cur) => {
-        if (!cur || cur.width < 6 || cur.height < 6) return null;
-        return cur;
-      });
-    } else if (drag.kind === 'draw' && draftOp) {
-      const meaningful =
-        draftOp.kind === 'mosaic'
-          ? draftOp.points.length > 0
-          : draftOp.kind === 'rect'
-            ? draftOp.width >= 4 && draftOp.height >= 4
-            : draftOp.kind === 'arrow'
-              ? Math.hypot(draftOp.to.x - draftOp.from.x, draftOp.to.y - draftOp.from.y) >= 6
-              : false;
-      if (meaningful) {
-        setAnnotations((prev) => pushAnnotation(prev, draftOp));
-      }
-      setDraftOp(null);
+  const flushPendingPointerMove = useCallback((finalPt?: Point2D) => {
+    if (pointerRafRef.current !== null) {
+      window.cancelAnimationFrame(pointerRafRef.current);
+      pointerRafRef.current = null;
     }
-  }, [draftOp]);
+    const pt = finalPt ?? pendingPointerRef.current;
+    pendingPointerRef.current = null;
+    if (pt) {
+      applyPointerMoveRef.current(pt);
+    }
+  }, []);
+
+  const handlePointerMove = (e: React.PointerEvent) => {
+    pendingPointerRef.current = { x: e.clientX, y: e.clientY };
+    if (pointerRafRef.current === null) {
+      pointerRafRef.current = window.requestAnimationFrame(() => {
+        pointerRafRef.current = null;
+        const pt = pendingPointerRef.current;
+        if (!pt) return;
+        pendingPointerRef.current = null;
+        applyPointerMoveRef.current(pt);
+      });
+    }
+  };
+
+  const finishPointerDrag = useCallback(
+    (e?: PointerEvent | React.PointerEvent) => {
+      if (dragRef.current.kind === 'none') return;
+      // Flush the latest pointer coordinate synchronously before ending the drag so
+      // high-speed flick releases never lose the final pixel delta between rAF ticks.
+      const releasePt =
+        e && typeof e.clientX === 'number' && typeof e.clientY === 'number'
+          ? { x: e.clientX, y: e.clientY }
+          : undefined;
+      flushPendingPointerMove(releasePt);
+
+      const drag = dragRef.current;
+      dragRef.current = { kind: 'none' };
+
+      if (drag.kind === 'pendingCreate') {
+        setIsCreatingSelection(false);
+        if (drag.hoveredWindow) {
+          const w = drag.hoveredWindow;
+          setSelection({ x: w.x, y: w.y, width: w.width, height: w.height });
+        }
+      } else if (drag.kind === 'create') {
+        // Bug #2 fix: flip reactive state so React immediately renders the toolbar on pointerup!
+        setIsCreatingSelection(false);
+        setSelection((cur) => {
+          if (!cur || cur.width < 6 || cur.height < 6) return null;
+          return cur;
+        });
+      } else if (drag.kind === 'draw' && draftOpRef.current) {
+        const finalOp = draftOpRef.current;
+        const meaningful =
+          finalOp.kind === 'mosaic'
+            ? finalOp.points.length > 0
+            : finalOp.kind === 'rect'
+              ? finalOp.width >= 4 && finalOp.height >= 4
+              : finalOp.kind === 'arrow'
+                ? Math.hypot(finalOp.to.x - finalOp.from.x, finalOp.to.y - finalOp.from.y) >= 6
+                : false;
+        if (meaningful) {
+          setAnnotations((prev) => pushAnnotation(prev, finalOp));
+        }
+        draftOpRef.current = null;
+        setDraftOp(null);
+      }
+    },
+    [flushPendingPointerMove],
+  );
 
   // Ensure releasing pointer even at screen edges always finalizes selection & reveals toolbar
   useEffect(() => {
@@ -1685,10 +1770,20 @@ export const ScreenshotOverlayWindow: React.FC = () => {
       className="relative w-screen h-screen overflow-hidden select-none"
       style={{ cursor: cursorStyle, background: 'transparent' }}
     >
-      {/* Full-Screen Frozen High-DPI Canvas (explicit logical px prevents intermediate viewport zoom/stretch) */}
+      {/* Static Full-Screen Frozen High-DPI Background Canvas (painted once per capture, GPU-resident) */}
+      <canvas
+        ref={bgCanvasRef}
+        className="block pointer-events-none"
+        style={{
+          width: session ? `${session.logicalWidth}px` : '100%',
+          height: session ? `${session.logicalHeight}px` : '100%',
+        }}
+      />
+
+      {/* Transparent Interactive Overlay Canvas (veil cutout + selection border + handles + annotations) */}
       <canvas
         ref={canvasRef}
-        className="block"
+        className="block absolute inset-0 pointer-events-none"
         style={{
           width: session ? `${session.logicalWidth}px` : '100%',
           height: session ? `${session.logicalHeight}px` : '100%',
@@ -1701,12 +1796,16 @@ export const ScreenshotOverlayWindow: React.FC = () => {
           selection && selection.width >= 6 && selection.height >= 6 ? selection : hoveredWindow;
         if (!activeRect) return null;
         const winTitle = !selection && hoveredWindow?.title ? hoveredWindow.title : null;
+        const pillX = Math.round(Math.max(8, activeRect.x));
+        const pillY = Math.round(activeRect.y >= 30 ? activeRect.y - 26 : activeRect.y + 8);
         return (
           <div
             className="pointer-events-none fixed z-30 px-2 py-0.5 rounded-md text-[11px] font-mono tabular-nums text-white shadow-md flex items-center gap-1.5"
             style={{
-              left: Math.max(8, activeRect.x),
-              top: activeRect.y >= 30 ? activeRect.y - 26 : activeRect.y + 8,
+              left: 0,
+              top: 0,
+              transform: `translate3d(${pillX}px, ${pillY}px, 0)`,
+              willChange: 'transform',
               background: 'rgba(15, 23, 42, 0.86)',
             }}
           >
@@ -1724,8 +1823,10 @@ export const ScreenshotOverlayWindow: React.FC = () => {
         <div
           className="pointer-events-none fixed z-40 rounded-xl overflow-hidden border border-white/25 shadow-2xl"
           style={{
-            left: Math.max(8, magLeft),
-            top: Math.max(8, magTop),
+            left: 0,
+            top: 0,
+            transform: `translate3d(${Math.round(Math.max(8, magLeft))}px, ${Math.round(Math.max(8, magTop))}px, 0)`,
+            willChange: 'transform',
             width: 126,
             background: 'rgba(15, 23, 42, 0.90)',
             color: '#f8fafc',

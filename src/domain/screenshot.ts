@@ -441,6 +441,31 @@ export function rgbToHex(r: number, g: number, b: number): string {
   return `#${hex(r)}${hex(g)}${hex(b)}`.toUpperCase();
 }
 
+export interface RgbaFrameBuffer {
+  data: Uint8ClampedArray;
+  width: number;
+  height: number;
+}
+
+/**
+ * Reads a single RGB pixel directly from an in-memory RGBA capture buffer in O(1) time,
+ * avoiding `CanvasRenderingContext2D.getImageData()` GPU readbacks and `{ willReadFrequently: true }`.
+ */
+export function readRgbaPixel(
+  frame: RgbaFrameBuffer,
+  x: number,
+  y: number,
+): [number, number, number] {
+  if (frame.width <= 0 || frame.height <= 0 || frame.data.length < 4) {
+    return [0, 0, 0];
+  }
+  const cx = clamp(Math.round(x), 0, frame.width - 1);
+  const cy = clamp(Math.round(y), 0, frame.height - 1);
+  const idx = (cy * frame.width + cx) * 4;
+  if (idx + 2 >= frame.data.length) return [0, 0, 0];
+  return [frame.data[idx], frame.data[idx + 1], frame.data[idx + 2]];
+}
+
 /**
  * Returns the topmost visible App window containing `pt` (windows are ordered front-to-back by Z-order).
  */

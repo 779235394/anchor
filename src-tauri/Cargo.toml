@@ -1,6 +1,6 @@
 [package]
 name = "anchor"
-version = "1.2.1"
+version = "1.2.2"
 description = "Anchor — Local-First Personal Desktop Workbench for Tasks, Kanban, Lunar Calendar, Clipboard Clothesline, Smart Screenshot & Pins, Knowledge Base, Floating Stickies, Reviews & QR Mobile Companion"
 homepage = "https://779235394.github.io/anchor/"
 repository = "https://github.com/779235394/anchor"

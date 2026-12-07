@@ -128,4 +128,23 @@ describe('v1.1.0 bug regression guards (Bugs #1–#4)', () => {
     expect(clothesline).toContain('data-rename-editor');
     expect(clothesline).not.toContain('skipRenameBlurCommitRef');
   });
+
+  it('Bug #10 (Perf): Screenshot overlay avoids CPU willReadFrequently/getImageData readbacks, uses dual-layer canvas, and rAF-coalesces drags', () => {
+    const overlayTsx = readRepoFile('src/components/ScreenshotOverlayWindow.tsx');
+
+    // Never demote full-screen source canvas to CPU software surface or stall GPU via getImageData
+    expect(overlayTsx).not.toContain('willReadFrequently');
+    expect(overlayTsx).not.toContain('getImageData');
+    expect(overlayTsx).toContain('readRgbaPixel');
+    expect(overlayTsx).toContain('sourceRgbaRef');
+
+    // Dual-layer architecture: static background canvas + transparent overlay canvas using evenodd cutout
+    expect(overlayTsx).toContain('bgCanvasRef');
+    expect(overlayTsx).toContain("fill('evenodd')");
+
+    // Coalesce high-frequency pointermove updates to 1 per rAF and flush synchronously on pointerup
+    expect(overlayTsx).toContain('pointerRafRef');
+    expect(overlayTsx).toContain('flushPendingPointerMove');
+    expect(overlayTsx).toContain('translate3d(');
+  });
 });
