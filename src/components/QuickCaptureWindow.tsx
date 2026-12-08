@@ -333,7 +333,6 @@ export function QuickCaptureWindow({ standalone = false, onClose }: QuickCapture
       setSaving(true);
       try {
         if (standalone && isTauriRuntime()) {
-          const loaded = await storageApi.loadWorkspace();
           const now = Date.now();
           const note: Note = {
             id: createId(),
@@ -343,9 +342,8 @@ export function QuickCaptureWindow({ standalone = false, onClose }: QuickCapture
             createdAt: now,
             updatedAt: now,
           };
-          const nextNotes = [note, ...loaded.data.notes];
-          await storageApi.saveShard('notes', nextNotes);
-          await storageApi.notifyQuickCaptureSaved('note');
+          // 改走后端原子追加命令，由 Rust 持统一写锁前插并广播，彻底避免多窗整片覆写
+          await storageApi.appendQuickCaptureItem('notes', note);
         } else {
           store.addNote(cleanText, noteTags, noteAttachments);
         }
@@ -371,7 +369,6 @@ export function QuickCaptureWindow({ standalone = false, onClose }: QuickCapture
     setSaving(true);
     try {
       if (standalone && isTauriRuntime()) {
-        const loaded = await storageApi.loadWorkspace();
         const now = Date.now();
         const rawTask: Task = {
           id: createId(),
@@ -391,11 +388,10 @@ export function QuickCaptureWindow({ standalone = false, onClose }: QuickCapture
           createdAt: now,
           updatedAt: now,
         };
-        const activeProjIds = new Set(loaded.data.projects.filter(isActive).map((p) => p.id));
+        const activeProjIds = new Set(activeProjects.map((p) => p.id));
         const normalized = normalizeTask(rawTask, activeProjIds);
-        const nextTasks = [normalized, ...loaded.data.tasks];
-        await storageApi.saveShard('tasks', nextTasks);
-        await storageApi.notifyQuickCaptureSaved('task');
+        // 改走后端原子追加命令，避免旧数组覆盖主窗口或移动端并发修改
+        await storageApi.appendQuickCaptureItem('tasks', normalized);
       } else {
         store.addTask({
           title: derivedTitle,

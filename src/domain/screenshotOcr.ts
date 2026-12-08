@@ -406,17 +406,34 @@ export function groupOcrLinesIntoParagraphs(lines: readonly OcrLine[]): Paragrap
 
   if (valid.length === 0) return [];
 
-  // Step 1: Sort top-to-bottom, then left-to-right, and merge fragments sitting on the exact same row
-  // when their horizontal gap is small (preserving distinct side-by-side columns).
-  const sorted = [...valid].sort((a, b) => {
+  // Step 1: 采用满足严格全序的两阶段阅读顺序排序（先按中心纵坐标全序排序，再聚视觉行桶并按横坐标升序）
+  const byY = [...valid].sort((a, b) => {
     const aMid = a.y + a.height / 2;
     const bMid = b.y + b.height / 2;
-    const tol = Math.min(a.height, b.height) * 0.45;
-    if (Math.abs(aMid - bMid) <= tol) {
-      return a.x - b.x;
-    }
+    if (aMid !== bMid) return aMid - bMid;
+    if (a.x !== b.x) return a.x - b.x;
     return a.y - b.y;
   });
+
+  const visualRows: Array<{ items: typeof valid; mid: number; avgH: number }> = [];
+  for (const item of byY) {
+    const mid = item.y + item.height / 2;
+    const last = visualRows[visualRows.length - 1];
+    if (last && Math.abs(mid - last.mid) <= Math.min(last.avgH, item.height) * 0.45) {
+      const count = last.items.length;
+      last.items.push(item);
+      last.mid = (last.mid * count + mid) / (count + 1);
+      last.avgH = (last.avgH * count + item.height) / (count + 1);
+    } else {
+      visualRows.push({ items: [item], mid, avgH: item.height });
+    }
+  }
+
+  const sorted: typeof valid = [];
+  for (const row of visualRows) {
+    row.items.sort((a, b) => (a.x !== b.x ? a.x - b.x : a.y - b.y));
+    sorted.push(...row.items);
+  }
 
   const mergedRows: typeof valid = [];
   for (const item of sorted) {

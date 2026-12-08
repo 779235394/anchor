@@ -160,13 +160,24 @@ export const screenshotOcrApi = {
     await invoke('cancel_translation_download_cmd', { lang });
   },
 
-  async deleteLangPack(lang: TranslationLangCode): Promise<void> {
-    if (!isTauriRuntime()) return;
-    await invoke('delete_translation_lang_pack_cmd', { lang });
+  /** 驱逐当前窗口内本地离线翻译工作线程已加载的模型缓存（跨窗删除语言包时同步调用） */
+  async evictLocalTranslationCache(): Promise<void> {
     if (workerInstance) {
       const id = workerMsgSeq++;
       await sendWorkerMessage({ type: 'evict-all', id }).catch(() => {});
     }
+  },
+
+  async deleteLangPack(lang: TranslationLangCode): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke('delete_translation_lang_pack_cmd', { lang });
+    await this.evictLocalTranslationCache();
+  },
+
+  /** 监听其他窗口删除本地翻译语言包的广播，及时驱逐工作线程模型缓存 */
+  async onLangPackChanged(cb: (lang: string) => void): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) return () => {};
+    return listen<string>('translate://pack-changed', (ev) => cb(ev.payload));
   },
 
   async openOsLanguageSettings(

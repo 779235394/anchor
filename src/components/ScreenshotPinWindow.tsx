@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
-import { LogicalPosition, LogicalSize } from '@tauri-apps/api/dpi';
+import { LogicalSize, PhysicalPosition, PhysicalSize } from '@tauri-apps/api/dpi';
 import { Copy, Download, Eye, Maximize2, X } from 'lucide-react';
 import {
   PIN_OPACITY_PRESETS,
@@ -33,6 +33,9 @@ export const ScreenshotPinWindow: React.FC<Props> = ({ pinId }) => {
   const resizingProgrammaticallyRef = useRef(false);
   const resizeTimerRef = useRef<number | null>(null);
   const scaleRef = useRef(1.0);
+  const pendingScaleRef = useRef<number | null>(null);
+  const scaleWorkerRunningRef = useRef(false);
+  const scaleGuardTimerRef = useRef<number | null>(null);
   const hudTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const isMac = isMacPlatform();
@@ -151,10 +154,12 @@ export const ScreenshotPinWindow: React.FC<Props> = ({ pinId }) => {
       unlistenPrefs?.();
       unlistenResized?.();
       if (resizeTimerRef.current) window.clearTimeout(resizeTimerRef.current);
+      if (scaleGuardTimerRef.current) window.clearTimeout(scaleGuardTimerRef.current);
       if (urlToRevoke) URL.revokeObjectURL(urlToRevoke);
     };
   }, [pinId, isMac]);
 
+  /** 串行合批缩放贴图窗口，并以物理像素计算中心锚点消除高频滚轮并发飞跳与异缩放多屏偏移 */
   const applyScale = useCallback(
     async (nextRaw: number) => {
       const target = computeProportionalPinSize(
@@ -162,34 +167,57 @@ export const ScreenshotPinWindow: React.FC<Props> = ({ pinId }) => {
         baseSizeRef.current.h,
         nextRaw,
       );
-      const prev = scaleRef.current;
-      if (Math.abs(target.scale - prev) < 0.005) return;
+      if (Math.abs(target.scale - scaleRef.current) < 0.005 && pendingScaleRef.current === null) {
+        return;
+      }
+      pendingScaleRef.current = target.scale;
       scaleRef.current = target.scale;
       setScale(target.scale);
       showHud(`${Math.round(target.scale * 100)}%`);
 
+      if (scaleWorkerRunningRef.current) {
+        return;
+      }
+      scaleWorkerRunningRef.current = true;
+      resizingProgrammaticallyRef.current = true;
+      if (scaleGuardTimerRef.current) {
+        window.clearTimeout(scaleGuardTimerRef.current);
+        scaleGuardTimerRef.current = null;
+      }
+
       try {
-        resizingProgrammaticallyRef.current = true;
         const win = getCurrentWebviewWindow();
-        const sf = await win.scaleFactor();
-        const oldPos = await win.outerPosition();
-        const oldSize = await win.innerSize();
-        const oldLogW = oldSize.width / sf;
-        const oldLogH = oldSize.height / sf;
-        const newLogW = target.width;
-        const newLogH = target.height;
-        const dx = (oldLogW - newLogW) / 2;
-        const dy = (oldLogH - newLogH) / 2;
-        const newLogX = Math.round(oldPos.x / sf + dx);
-        const newLogY = Math.round(oldPos.y / sf + dy);
-        lastSizeRef.current = { w: newLogW, h: newLogH };
-        await win.setSize(new LogicalSize(newLogW, newLogH));
-        await win.setPosition(new LogicalPosition(newLogX, newLogY));
+        while (pendingScaleRef.current !== null) {
+          const desiredScale = pendingScaleRef.current;
+          pendingScaleRef.current = null;
+          const stepTarget = computeProportionalPinSize(
+            baseSizeRef.current.w,
+            baseSizeRef.current.h,
+            desiredScale,
+          );
+          const sf = await win.scaleFactor();
+          const oldPos = await win.outerPosition();
+          const oldSize = await win.innerSize();
+          const newPhysW = Math.max(1, Math.round(stepTarget.width * sf));
+          const newPhysH = Math.max(1, Math.round(stepTarget.height * sf));
+          const newPhysX = Math.round(oldPos.x + (oldSize.width - newPhysW) / 2);
+          const newPhysY = Math.round(oldPos.y + (oldSize.height - newPhysH) / 2);
+          lastSizeRef.current = { w: stepTarget.width, h: stepTarget.height };
+          await win.setSize(new PhysicalSize(newPhysW, newPhysH));
+          await win.setPosition(new PhysicalPosition(newPhysX, newPhysY));
+        }
       } catch {
         // ignore if window closing
       } finally {
-        window.setTimeout(() => {
-          resizingProgrammaticallyRef.current = false;
+        scaleWorkerRunningRef.current = false;
+        if (scaleGuardTimerRef.current) {
+          window.clearTimeout(scaleGuardTimerRef.current);
+        }
+        scaleGuardTimerRef.current = window.setTimeout(() => {
+          scaleGuardTimerRef.current = null;
+          if (!scaleWorkerRunningRef.current) {
+            resizingProgrammaticallyRef.current = false;
+          }
         }, 80);
       }
     },

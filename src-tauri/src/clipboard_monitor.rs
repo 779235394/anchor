@@ -114,6 +114,14 @@ impl ClipboardRuntime {
         self.suppress_blur_hide.load(Ordering::Relaxed)
     }
 
+    /// 判断当前是否处于允许后台采集剪贴板的状态（未暂停且总开关已开启）
+    pub fn is_capturing(&self) -> bool {
+        if self.is_paused() {
+            return false;
+        }
+        self.policy.lock().unwrap().enabled
+    }
+
     pub fn list_items(&self) -> Vec<ClipboardItem> {
         self.store.lock().unwrap().list_items()
     }
@@ -387,18 +395,25 @@ impl ClipboardRuntime {
         Ok(())
     }
 
+    /// 回填剪贴板条目并安全恢复原前台窗口粘贴（无有效外部目标时仅复制不误贴）
     pub fn paste_item_blocking(&self, app: &AppHandle, id: &str) -> Result<PasteClipboardResult, String> {
         let _ = self.copy_item_to_os_clipboard(app, id)?;
         self.set_blur_hide_suppressed(false);
-        hide_clothesline_window(app)?;
 
         let target = *self.prev_target.lock().unwrap();
-        if let Some(target_id) = target {
-            reactivate_previous_target(target_id);
-        }
+        let Some(target_id) = target else {
+            hide_clothesline_window(app)?;
+            return Ok(PasteClipboardResult {
+                copied: true,
+                auto_pasted: false,
+                needs_accessibility_permission: false,
+                prompted_permission: false,
+            });
+        };
 
         // Check Accessibility permission on macOS before synthesizing Cmd+V
         if !permissions::check_accessibility_permission() {
+            hide_clothesline_window(app)?;
             let already_prompted = self.accessibility_prompted.swap(true, Ordering::SeqCst);
             let prompted = !already_prompted;
             if prompted {
@@ -412,21 +427,68 @@ impl ClipboardRuntime {
             });
         }
 
-        // Wait briefly for the previous app window to regain key focus before pasting
-        std::thread::sleep(Duration::from_millis(65));
-        let pasted = simulate_os_paste().is_ok();
-        Ok(PasteClipboardResult {
-            copied: true,
-            auto_pasted: pasted,
-            needs_accessibility_permission: false,
-            prompted_permission: false,
-        })
+        #[cfg(target_os = "macos")]
+        {
+            // 在主线程顺序执行「隐藏浮窗 → 激活原目标应用」，消除后台竞态并等待目标应用确认成为前台
+            platform::hide_and_reactivate_target(app, target_id);
+            let deadline = std::time::Instant::now() + Duration::from_millis(300);
+            let mut focused = false;
+            while std::time::Instant::now() < deadline {
+                if platform::is_target_frontmost(target_id) {
+                    focused = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            if !focused {
+                return Ok(PasteClipboardResult {
+                    copied: true,
+                    auto_pasted: false,
+                    needs_accessibility_permission: false,
+                    prompted_permission: false,
+                });
+            }
+            std::thread::sleep(Duration::from_millis(25));
+            let pasted = simulate_os_paste().is_ok();
+            return Ok(PasteClipboardResult {
+                copied: true,
+                auto_pasted: pasted,
+                needs_accessibility_permission: false,
+                prompted_permission: false,
+            });
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            // Windows 必须先移交前台权并切回目标窗口，再隐藏自身浮窗，防止触发系统前台锁
+            reactivate_previous_target(target_id);
+            hide_clothesline_window(app)?;
+            std::thread::sleep(Duration::from_millis(65));
+            let pasted = simulate_os_paste().is_ok();
+            return Ok(PasteClipboardResult {
+                copied: true,
+                auto_pasted: pasted,
+                needs_accessibility_permission: false,
+                prompted_permission: false,
+            });
+        }
+
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            let _ = target_id;
+            hide_clothesline_window(app)?;
+            Ok(PasteClipboardResult {
+                copied: true,
+                auto_pasted: false,
+                needs_accessibility_permission: false,
+                prompted_permission: false,
+            })
+        }
     }
 
+    /// 每次显示浮窗前无条件覆写上一个外部前台窗口目标（自身窗口或无外部焦点时清为 `None`，防止旧 PID/HWND 误贴）
     pub fn snapshot_focus_before_show(&self) {
-        if let Some(target) = snapshot_os_frontmost_target() {
-            *self.prev_target.lock().unwrap() = Some(target);
-        }
+        *self.prev_target.lock().unwrap() = snapshot_os_frontmost_target();
     }
 
     pub fn toggle_window(&self, app: &AppHandle) -> Result<(), String> {
@@ -473,15 +535,9 @@ fn snapshot_os_frontmost_target() -> Option<isize> {
     }
 }
 
+#[cfg(target_os = "windows")]
 fn reactivate_previous_target(target_id: isize) {
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    {
-        platform::reactivate_target(target_id);
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        let _ = target_id;
-    }
+    platform::reactivate_target(target_id);
 }
 
 fn simulate_os_paste() -> Result<(), String> {
@@ -557,15 +613,21 @@ pub fn start_clipboard_background_tasks(app: AppHandle, runtime: Arc<ClipboardRu
         std::thread::spawn(move || {
             // Initialize to current pasteboard changeCount so pre-existing clipboard contents on boot
             // are not suddenly imported as brand-new copies.
-            let mut last_count = platform::current_change_count();
+            let mut last_count = objc2::rc::autoreleasepool(|_| platform::current_change_count());
             loop {
                 std::thread::sleep(Duration::from_millis(350));
-                let cur = platform::current_change_count();
-                if cur != last_count {
-                    last_count = cur;
-                    let payload = platform::read_system_clipboard();
-                    rt_c.ingest_external_payload(&app_c, payload);
-                }
+                objc2::rc::autoreleasepool(|_| {
+                    let cur = platform::current_change_count();
+                    if cur != last_count {
+                        // 先推进版本号再判断采集开关，避免停录期间复制的内容在重新开启后被追录
+                        last_count = cur;
+                        if !rt_c.is_capturing() {
+                            return;
+                        }
+                        let payload = platform::read_system_clipboard(&app_c);
+                        rt_c.ingest_external_payload(&app_c, payload);
+                    }
+                });
             }
         });
     }
@@ -575,6 +637,9 @@ pub fn start_clipboard_background_tasks(app: AppHandle, runtime: Arc<ClipboardRu
         let app_c = app.clone();
         let rt_c = runtime.clone();
         platform::spawn_win_clipboard_listener(Box::new(move || {
+            if !rt_c.is_capturing() {
+                return;
+            }
             let payload = platform::read_system_clipboard();
             rt_c.ingest_external_payload(&app_c, payload);
         }));

@@ -65,6 +65,8 @@ export interface GitPullResult {
   hadConflict: boolean;
   localBundle: WorkspaceLoadResult | null;
   remoteBundle: WorkspaceLoadResult | null;
+  /** 同步变基冲突时为两端分叉的本地文档生成的冲突副本相对路径列表 */
+  conflictDocCopies: string[];
 }
 
 export interface GitPushResult {
@@ -310,11 +312,18 @@ export const storageApi = {
     }
   },
 
-  async saveShard(shard: string, payload: unknown, fullWebFallback?: WorkspaceData): Promise<void> {
+  /** 保存数据分片；默认走后端记录级 LWW 合并，传入 `opts.replace = true` 时执行全量覆盖 */
+  async saveShard(
+    shard: string,
+    payload: unknown,
+    fullWebFallback?: WorkspaceData,
+    opts?: { replace?: boolean },
+  ): Promise<void> {
     if (isTauriRuntime()) {
       await invoke('save_shard_cmd', {
         shard,
         payloadJson: JSON.stringify(payload),
+        replace: opts?.replace ?? false,
       });
       return;
     }
@@ -324,6 +333,16 @@ export const storageApi = {
     }
     if (fullWebFallback) {
       localStorage.setItem(WEB_DATA_KEY, JSON.stringify(fullWebFallback));
+    }
+  },
+
+  /** 快捷记录浮窗原子追加单条待办或灵感至后端分片（持统一写锁，防止多窗覆写） */
+  async appendQuickCaptureItem(shard: 'tasks' | 'notes', item: unknown): Promise<void> {
+    if (isTauriRuntime()) {
+      await invoke('append_quick_capture_item_cmd', {
+        shard,
+        itemJson: JSON.stringify(item),
+      });
     }
   },
 
@@ -576,6 +595,21 @@ export const storageApi = {
       return listen('quick-capture://shown', () => cb());
     }
     return () => {};
+  },
+
+  /** 监听退出前强制刷盘广播（主窗口与桌面便签共用） */
+  async onFlushBeforeExit(cb: (requestId: string) => void): Promise<UnlistenFn> {
+    if (isTauriRuntime()) {
+      return listen<string>('workspace://flush-before-exit', (e) => cb(e.payload));
+    }
+    return () => {};
+  },
+
+  /** 向后端确认指定窗口已完成退出前刷盘 */
+  async confirmFlushBeforeExit(requestId: string, windowLabel: string): Promise<void> {
+    if (isTauriRuntime()) {
+      await invoke('confirm_flush_before_exit_cmd', { requestId, windowLabel });
+    }
   },
 
   // ================= DESKTOP STICKY NOTES =================
@@ -839,12 +873,14 @@ export const storageApi = {
       hadConflict: boolean;
       localBundle: RawWorkspaceBundle | null;
       remoteBundle: RawWorkspaceBundle | null;
+      conflictDocCopies?: string[];
     }>('git_pull_prepare_cmd');
     return {
       outcome: raw.outcome,
       hadConflict: raw.hadConflict,
       localBundle: raw.localBundle ? hydrateBundle(raw.localBundle) : null,
       remoteBundle: raw.remoteBundle ? hydrateBundle(raw.remoteBundle) : null,
+      conflictDocCopies: Array.isArray(raw.conflictDocCopies) ? raw.conflictDocCopies : [],
     };
   },
 

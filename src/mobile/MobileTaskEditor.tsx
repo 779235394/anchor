@@ -94,6 +94,10 @@ export function MobileTaskEditor({
       onToast(zh ? '请输入待办内容或添加图片' : 'Please enter task content or add a photo', 'err');
       return;
     }
+    if (startTime && endTime && endTime <= startTime) {
+      onToast(zh ? '结束时间必须晚于开始时间' : 'End time must be later than start time', 'err');
+      return;
+    }
     setSaving(true);
     try {
       const payload = {

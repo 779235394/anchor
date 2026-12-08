@@ -1,7 +1,7 @@
 import { useEffect } from 'react';
 import { AlertTriangle, X } from 'lucide-react';
 import type { ViewKey } from '@/domain/types';
-import { useWorkbenchStore } from '@/store/workbenchStore';
+import { flushRegisteredBeforeHooks, useWorkbenchStore } from '@/store/workbenchStore';
 import { Sidebar } from '@/components/Sidebar';
 import { CommandPalette } from '@/components/CommandPalette';
 import { QuickCaptureWindow } from '@/components/QuickCaptureWindow';
@@ -10,7 +10,7 @@ import { MobileAccessModal } from '@/components/MobileAccessModal';
 import { PermissionPromptModal } from '@/components/PermissionPromptModal';
 import { ToastHost } from '@/components/Dialogs';
 import { AUTO_UPDATE_INTERVAL_MS } from '@/services/updater';
-import { isTauriRuntime } from '@/services/storage';
+import { isTauriRuntime, storageApi } from '@/services/storage';
 import {
   getDemoFlagshipDocPath,
   getDemoMobileServerStatus,
@@ -88,15 +88,19 @@ export function App() {
 
   // Flush writes on hide/unload and verify external changes + stale update checks on focus
   useEffect(() => {
+    const flushAllNow = async () => {
+      await flushRegisteredBeforeHooks();
+      await flushPendingWrites();
+    };
     const onVis = () => {
       if (document.hidden) {
-        void flushPendingWrites();
+        void flushAllNow();
       } else {
         void checkForUpdatesIfStale();
       }
     };
     const onUnload = () => {
-      void flushPendingWrites();
+      void flushAllNow();
     };
     const onFocus = () => {
       void handleExternalChange({ source: 'focus' });
@@ -105,10 +109,31 @@ export function App() {
     document.addEventListener('visibilitychange', onVis);
     window.addEventListener('beforeunload', onUnload);
     window.addEventListener('focus', onFocus);
+
+    let disposed = false;
+    let unlistenExitFlush: (() => void) | null = null;
+    if (isTauriRuntime()) {
+      void storageApi
+        .onFlushBeforeExit((requestId) => {
+          void flushAllNow().finally(() => {
+            void storageApi.confirmFlushBeforeExit(requestId, 'main');
+          });
+        })
+        .then((fn) => {
+          if (disposed) {
+            fn();
+          } else {
+            unlistenExitFlush = fn;
+          }
+        });
+    }
+
     return () => {
+      disposed = true;
       document.removeEventListener('visibilitychange', onVis);
       window.removeEventListener('beforeunload', onUnload);
       window.removeEventListener('focus', onFocus);
+      if (unlistenExitFlush) unlistenExitFlush();
     };
   }, [flushPendingWrites, handleExternalChange, checkForUpdatesIfStale]);
 

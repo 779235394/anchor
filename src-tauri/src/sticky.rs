@@ -5,9 +5,15 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+#[cfg(not(target_os = "windows"))]
+use tauri::LogicalPosition;
+#[cfg(target_os = "windows")]
+use tauri::PhysicalPosition;
+use tauri::{
+    AppHandle, Emitter, LogicalSize, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
+};
 
 static STICKY_ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -60,18 +66,20 @@ pub struct StickyState {
     bounds_path: PathBuf,
     bounds: Mutex<HashMap<String, StickyBounds>>,
     open_ids: Mutex<HashSet<String>>,
-    pub shard_lock: Mutex<()>,
+    /// 与 `AppRuntime.shard_lock` 共享同一进程级分片写锁，消除便签与主窗/移动端并发写盘隔离
+    pub shard_lock: Arc<Mutex<()>>,
 }
 
 impl StickyState {
-    pub fn new(config_dir: &Path) -> Self {
+    /// 初始化桌面便签状态，复用进程级统一分片写锁
+    pub fn new(config_dir: &Path, shard_lock: Arc<Mutex<()>>) -> Self {
         let bounds_path = config_dir.join("sticky-bounds.json");
         let loaded = load_bounds_map(&bounds_path);
         Self {
             bounds_path,
             bounds: Mutex::new(loaded),
             open_ids: Mutex::new(HashSet::new()),
-            shard_lock: Mutex::new(()),
+            shard_lock,
         }
     }
 
@@ -581,27 +589,54 @@ pub fn order_screens_primary_first(
     rects
 }
 
-fn monitor_to_logical_rect(m: &tauri::Monitor) -> (f64, f64, f64, f64) {
-    let sf = sanitize_scale_factor(m.scale_factor());
+/// 获取主显示器缩放因子作为 Windows 虚拟桌面统一位置换算基准，避免异缩放多屏下便签坐标偏移
+fn primary_scale_factor(app: &AppHandle) -> f64 {
+    app.primary_monitor()
+        .ok()
+        .flatten()
+        .map(|m| sanitize_scale_factor(m.scale_factor()))
+        .unwrap_or(1.0)
+}
+
+fn monitor_to_logical_rect(m: &tauri::Monitor, pos_scale: f64) -> (f64, f64, f64, f64) {
     let pos = m.position();
     let size = m.size();
-    (
-        pos.x as f64 / sf,
-        pos.y as f64 / sf,
-        size.width as f64 / sf,
-        size.height as f64 / sf,
-    )
+    #[cfg(target_os = "windows")]
+    {
+        (
+            pos.x as f64 / pos_scale,
+            pos.y as f64 / pos_scale,
+            size.width as f64 / pos_scale,
+            size.height as f64 / pos_scale,
+        )
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = pos_scale;
+        let size_sf = sanitize_scale_factor(m.scale_factor());
+        (
+            pos.x as f64 / size_sf,
+            pos.y as f64 / size_sf,
+            size.width as f64 / size_sf,
+            size.height as f64 / size_sf,
+        )
+    }
 }
 
 fn collect_logical_screens(app: &AppHandle) -> Vec<(f64, f64, f64, f64)> {
+    let pos_sf = primary_scale_factor(app);
     let primary = app
         .primary_monitor()
         .ok()
         .flatten()
-        .map(|m| monitor_to_logical_rect(&m));
+        .map(|m| monitor_to_logical_rect(&m, pos_sf));
     let monitors = app
         .available_monitors()
-        .map(|list| list.iter().map(monitor_to_logical_rect).collect())
+        .map(|list| {
+            list.iter()
+                .map(|m| monitor_to_logical_rect(m, pos_sf))
+                .collect()
+        })
         .unwrap_or_default();
     order_screens_primary_first(primary, monitors)
 }
@@ -617,7 +652,12 @@ pub fn capture_window_bounds(app: &AppHandle, win: &WebviewWindow, sticky_id: &s
     if !state.is_open(sticky_id) {
         return;
     }
-    let sf = sanitize_scale_factor(win.scale_factor().unwrap_or(1.0));
+    let size_sf = sanitize_scale_factor(win.scale_factor().unwrap_or(1.0));
+    #[cfg(target_os = "windows")]
+    let pos_sf = primary_scale_factor(app);
+    #[cfg(not(target_os = "windows"))]
+    let pos_sf = size_sf;
+
     let pos = win.outer_position().ok();
     let size = win.inner_size().ok();
     if pos.is_none() && size.is_none() {
@@ -625,12 +665,12 @@ pub fn capture_window_bounds(app: &AppHandle, win: &WebviewWindow, sticky_id: &s
     }
     state.update_bounds(sticky_id, |b| {
         if let Some(p) = pos {
-            b.x = Some((p.x as f64 / sf).round());
-            b.y = Some((p.y as f64 / sf).round());
+            b.x = Some((p.x as f64 / pos_sf).round());
+            b.y = Some((p.y as f64 / pos_sf).round());
         }
         if let Some(s) = size {
-            let w = (s.width as f64 / sf).round();
-            let h = (s.height as f64 / sf).round();
+            let w = (s.width as f64 / size_sf).round();
+            let h = (s.height as f64 / size_sf).round();
             if w >= MIN_STICKY_WIDTH && h >= MIN_STICKY_HEIGHT {
                 b.width = w;
                 b.height = h;
@@ -750,7 +790,18 @@ fn open_sticky_window_inner(
         .map_err(|e| format!("Failed to create sticky window {label}: {e}"))?;
 
     let _ = win.set_size(LogicalSize::new(w, h));
-    let _ = win.set_position(LogicalPosition::new(x, y));
+    #[cfg(target_os = "windows")]
+    {
+        let pos_sf = primary_scale_factor(app);
+        let _ = win.set_position(PhysicalPosition::new(
+            (x * pos_sf).round() as i32,
+            (y * pos_sf).round() as i32,
+        ));
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = win.set_position(LogicalPosition::new(x, y));
+    }
 
     let open_ids = state.mark_open(sticky_id);
     emit_open_ids(app, &open_ids);
@@ -876,9 +927,13 @@ pub fn close_sticky_window(
                 .map(|s| !s.is_open(&sid_owned))
                 .unwrap_or(true);
             if still_closed {
-                if let Some(win) = app_destroy.get_webview_window(&label_destroy) {
-                    let _ = win.destroy();
-                }
+                // 销毁 Windows WebView2 窗口必须回到主事件循环线程执行
+                let app_main = app_destroy.clone();
+                let _ = app_destroy.run_on_main_thread(move || {
+                    if let Some(win) = app_main.get_webview_window(&label_destroy) {
+                        let _ = win.destroy();
+                    }
+                });
             }
         });
     }

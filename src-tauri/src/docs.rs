@@ -2,7 +2,10 @@ use crate::storage::{atomic_write_text, SelfWriteTracker};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static RENAME_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub const DOCS_DIR_NAME: &str = "docs";
 
@@ -250,6 +253,89 @@ pub fn create_doc_folder(
     })
 }
 
+/// 重算单篇 Markdown 文档中指向工作区 `attachments/` 的相对路径层级深度
+fn rewrite_attachment_relative_depth(content: &str, new_rel_path: &str) -> Option<String> {
+    let depth = new_rel_path.matches('/').count();
+    let expected_prefix = "../".repeat(depth + 1);
+    let mut out = String::with_capacity(content.len() + 16);
+    let mut rest = content;
+    let mut changed = false;
+
+    while let Some(idx) = rest.find("attachments/") {
+        // 向前回溯紧邻的连续 `../`（兼容可选 `./`）
+        let before = &rest[..idx];
+        let mut prefix_start = before.len();
+        loop {
+            if prefix_start >= 3 && &before[prefix_start - 3..prefix_start] == "../" {
+                prefix_start -= 3;
+            } else {
+                break;
+            }
+        }
+        // 若不是相对父级路径（例如前一个字符是字母数字或 `:` 属于外链 URL），保持原样
+        let valid_boundary = prefix_start < before.len()
+            && (prefix_start == 0
+                || matches!(
+                    before.as_bytes()[prefix_start - 1],
+                    b'(' | b'"' | b'\'' | b'<' | b'=' | b' ' | b'\t' | b'\n' | b'\r'
+                ));
+        if valid_boundary {
+            let old_prefix = &before[prefix_start..];
+            out.push_str(&before[..prefix_start]);
+            out.push_str(&expected_prefix);
+            out.push_str("attachments/");
+            if old_prefix != expected_prefix {
+                changed = true;
+            }
+        } else {
+            out.push_str(&rest[..idx + "attachments/".len()]);
+        }
+        rest = &rest[idx + "attachments/".len()..];
+    }
+
+    if !changed {
+        return None;
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+/// 递归修复移动后的文档或文件夹内所有 Markdown 文件的相对附件路径深度
+fn fix_moved_docs_attachment_paths(
+    root_docs: &Path,
+    target_path: &Path,
+    tracker: &SelfWriteTracker,
+) {
+    if target_path.is_file() {
+        let is_md = target_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"));
+        if !is_md {
+            return;
+        }
+        let Ok(rel) = target_path.strip_prefix(root_docs) else {
+            return;
+        };
+        let rel_posix = rel.to_string_lossy().replace('\\', "/");
+        if let Ok(content) = fs::read_to_string(target_path) {
+            if let Some(rewritten) = rewrite_attachment_relative_depth(&content, &rel_posix) {
+                tracker.record(target_path);
+                let _ = atomic_write_text(target_path, &rewritten);
+                tracker.record(target_path);
+            }
+        }
+        return;
+    }
+    if target_path.is_dir() {
+        if let Ok(entries) = fs::read_dir(target_path) {
+            for entry in entries.flatten() {
+                fix_moved_docs_attachment_paths(root_docs, &entry.path(), tracker);
+            }
+        }
+    }
+}
+
 pub fn rename_doc_entry(
     data_dir: &Path,
     old_rel_path: &str,
@@ -268,16 +354,24 @@ pub fn rename_doc_entry(
     if old_full.is_file() {
         ensure_md_extension(&new_norm)?;
     }
+    let old_lower = old_norm.to_lowercase();
+    let new_lower = new_norm.to_lowercase();
+    // 兼容 macOS/Windows 大小写不敏感文件系统，按小写前缀校验禁止文件夹移入自身子目录
     if old_full.is_dir()
-        && (new_norm == old_norm || new_norm.starts_with(&format!("{old_norm}/")))
+        && (new_norm == old_norm
+            || new_norm.starts_with(&format!("{old_norm}/"))
+            || new_lower.starts_with(&format!("{old_lower}/")))
     {
         return Err("不能将文件夹移动到自身子目录内".to_string());
     }
     // Allow case-only rename on case-insensitive filesystems (macOS/Windows)
-    let case_only_rename = old_norm.to_lowercase() == new_norm.to_lowercase();
+    let case_only_rename = old_lower == new_lower;
     if new_full.exists() && !case_only_rename {
         return Err(format!("目标已存在：{new_norm}"));
     }
+
+    let old_depth = old_norm.matches('/').count();
+    let new_depth = new_norm.matches('/').count();
 
     if let Some(parent) = new_full.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建目标目录失败: {e}"))?;
@@ -287,7 +381,12 @@ pub fn rename_doc_entry(
     tracker.record(&new_full);
 
     if case_only_rename {
-        let tmp = old_full.with_extension(format!("anchor_rename_{}.tmp", std::process::id()));
+        let seq = RENAME_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = old_full.with_extension(format!(
+            "anchor_rename_{}_{}.tmp",
+            std::process::id(),
+            seq
+        ));
         fs::rename(&old_full, &tmp).map_err(|e| format!("重命名失败: {e}"))?;
         if let Err(e) = fs::rename(&tmp, &new_full) {
             let _ = fs::rename(&tmp, &old_full);
@@ -295,6 +394,11 @@ pub fn rename_doc_entry(
         }
     } else {
         fs::rename(&old_full, &new_full).map_err(|e| format!("移动/重命名失败: {e}"))?;
+    }
+
+    // 跨目录层级移动时同步修正文档正文中 `attachments/` 的相对路径前缀
+    if old_depth != new_depth {
+        fix_moved_docs_attachment_paths(&docs_root(data_dir), &new_full, tracker);
     }
 
     Ok(new_norm)
@@ -353,7 +457,9 @@ pub fn import_md_file_into_dir(
         })
         .collect::<String>()
         .trim()
-        .trim_end_matches('.')
+        // 同步剥离前导与尾随 `.`，避免导入 `.` 开头文件被路径安全校验拒绝
+        .trim_matches('.')
+        .trim()
         .to_string();
     let base_stem = if clean_stem.is_empty() {
         "imported-doc".to_string()

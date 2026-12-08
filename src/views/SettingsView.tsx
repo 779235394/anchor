@@ -1494,8 +1494,8 @@ export function SettingsView() {
         title={t.wipeAllBtn}
         body={
           zh
-            ? '这将清空全部待办、项目与灵感记录（自动快照仍会保留）。确定继续？'
-            : 'This clears all live tasks, projects, and notes (daily snapshots remain on disk). Continue?'
+            ? '这将清空全部待办、项目、灵感与桌面便签（已打开的便签窗口会自动关闭，删除记录将在 3 天后自动彻底清理；知识库文档与每日自动快照仍会保留）。确定继续？'
+            : 'This clears all active tasks, projects, notes, and sticky notes (open sticky windows will close and deletion tombstones are purged after 3 days; Knowledge Base docs and daily snapshots remain intact). Continue?'
         }
         confirmLabel={t.wipeAllBtn}
         cancelLabel={t.cancel}

@@ -11,7 +11,7 @@ use tauri::{
     AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindow,
     WebviewWindowBuilder,
 };
-use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::Foundation::{CloseHandle, GlobalFree, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
@@ -29,9 +29,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_CONTROL,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos, GetForegroundWindow,
-    GetMessageW, GetWindowThreadProcessId, RegisterClassW, SetForegroundWindow, TranslateMessage,
-    HWND_MESSAGE, MSG, WM_CLIPBOARDUPDATE, WNDCLASSW,
+    AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos,
+    GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, RegisterClassW,
+    SetForegroundWindow, TranslateMessage, HWND_MESSAGE, MSG, WM_CLIPBOARDUPDATE, WNDCLASSW,
 };
 
 const CF_DIB: u32 = 8;
@@ -58,20 +58,34 @@ pub fn current_sequence_number() -> u32 {
     unsafe { GetClipboardSequenceNumber() }
 }
 
+/// 记录唤起前的前台外部窗口句柄；若当前前台为 Anchor 自身进程窗口则返回 `None` 避免误贴
 pub fn snapshot_frontmost_target() -> Option<isize> {
     let hwnd = unsafe { GetForegroundWindow() };
     if hwnd.is_null() {
         return None;
     }
+    let mut pid: u32 = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut pid);
+    }
+    if pid == 0 || pid == std::process::id() {
+        return None;
+    }
     Some(hwnd as isize)
 }
 
+/// 激活先前外部窗口前先调用 `AllowSetForegroundWindow` 移交前台权，防止触发 Windows 前台锁
 pub fn reactivate_target(hwnd_raw: isize) {
     if hwnd_raw == 0 {
         return;
     }
+    let hwnd = hwnd_raw as HWND;
     unsafe {
-        let _ = SetForegroundWindow(hwnd_raw as HWND);
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        let allow_pid = if pid != 0 { pid } else { u32::MAX };
+        let _ = AllowSetForegroundWindow(allow_pid);
+        let _ = SetForegroundWindow(hwnd);
     }
 }
 
@@ -166,8 +180,65 @@ fn read_global_bytes(handle: *mut core::ffi::c_void) -> Option<Vec<u8>> {
     }
 }
 
-/// Converts a Windows CF_DIB (BITMAPINFOHEADER + 24/32bpp pixels) to lossless PNG.
+/// 带退避重试的 `OpenClipboard`，容忍其他软件短暂占用系统剪贴板锁
+fn open_clipboard_with_retry() -> bool {
+    for attempt in 0..8 {
+        if unsafe { OpenClipboard(ptr::null_mut()) } != 0 {
+            return true;
+        }
+        if attempt < 7 {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+    }
+    false
+}
+
+/// 封装 Windows `HGLOBAL` 内存守卫，确保在 `SetClipboardData` 接管前任何错误路径均自动 `GlobalFree` 防止泄漏
+struct HGlobalGuard(*mut core::ffi::c_void);
+
+impl HGlobalGuard {
+    /// 移交所有权给系统剪贴板并解除自动释放
+    fn disarm(mut self) -> *mut core::ffi::c_void {
+        let ptr = self.0;
+        self.0 = ptr::null_mut();
+        ptr
+    }
+
+    fn as_ptr(&self) -> *mut core::ffi::c_void {
+        self.0
+    }
+}
+
+impl Drop for HGlobalGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = GlobalFree(self.0);
+            }
+            self.0 = ptr::null_mut();
+        }
+    }
+}
+
+/// 按 `BI_BITFIELDS` 通道掩码将 32-bit 像素值解包到 0~255 单通道字节
+fn extract_masked_channel(pixel: u32, mask: u32) -> u8 {
+    if mask == 0 {
+        return 0;
+    }
+    let shift = mask.trailing_zeros();
+    let max_val = mask >> shift;
+    if max_val == 0 {
+        return 0;
+    }
+    let raw = (pixel & mask) >> shift;
+    ((raw as u64 * 255 + (max_val as u64 / 2)) / max_val as u64).min(255) as u8
+}
+
+/// Converts a Windows CF_DIB (BITMAPINFOHEADER + 24/32bpp pixels, supporting BI_RGB & BI_BITFIELDS) to lossless PNG.
 fn dib_to_png(dib: &[u8]) -> Option<Vec<u8>> {
+    const MAX_DIM: usize = 16_384;
+    const MAX_PIXELS: usize = 128_000_000;
+
     if dib.len() < 40 {
         return None;
     }
@@ -187,29 +258,64 @@ fn dib_to_png(dib: &[u8]) -> Option<Vec<u8>> {
     }
     let w = width as usize;
     let h = height_raw.unsigned_abs() as usize;
-    let top_down = height_raw < 0;
-    let extra_masks = if compression == 3 && header_size == 40 {
-        12
-    } else {
-        0
-    };
-    let pixel_offset = header_size + extra_masks;
-    let bytes_per_px = (bit_count / 8) as usize;
-    let row_stride = ((w * bytes_per_px + 3) / 4) * 4;
-    if dib.len() < pixel_offset + row_stride * h {
+    if w > MAX_DIM || h > MAX_DIM || w.checked_mul(h).map_or(true, |px| px > MAX_PIXELS) {
         return None;
     }
-    let mut rgba = vec![0u8; w * h * 4];
+    let top_down = height_raw < 0;
+
+    // 读取 BI_BITFIELDS（compression == 3）通道掩码；V3 40 字节头后紧跟 12 字节掩码、V4/V5 头内嵌掩码均位于偏移 40 处
+    let (extra_masks, masks) = if compression == 3 && bit_count == 32 {
+        const MASK_OFFSET: usize = 40;
+        if dib.len() < MASK_OFFSET + 12 {
+            return None;
+        }
+        let r_mask = u32::from_le_bytes(dib[MASK_OFFSET..MASK_OFFSET + 4].try_into().ok()?);
+        let g_mask = u32::from_le_bytes(dib[MASK_OFFSET + 4..MASK_OFFSET + 8].try_into().ok()?);
+        let b_mask = u32::from_le_bytes(dib[MASK_OFFSET + 8..MASK_OFFSET + 12].try_into().ok()?);
+        let a_mask = if header_size >= 56 && dib.len() >= 56 {
+            u32::from_le_bytes(dib[52..56].try_into().ok()?)
+        } else {
+            // 40 字节 BITMAPINFOHEADER 的 BI_BITFIELDS 仅包含 RGB 三通道掩码，剩余位为未定义填充字节而非 Alpha
+            0
+        };
+        let extra = if header_size == 40 { 12 } else { 0 };
+        (extra, Some((r_mask, g_mask, b_mask, a_mask)))
+    } else {
+        (0, None)
+    };
+
+    let pixel_offset = header_size.checked_add(extra_masks)?;
+    let bytes_per_px = (bit_count / 8) as usize;
+    let row_stride = w.checked_mul(bytes_per_px)?.checked_add(3)? / 4 * 4;
+    let total_bytes = row_stride.checked_mul(h)?;
+    if dib.len() < pixel_offset.checked_add(total_bytes)? {
+        return None;
+    }
+
+    let rgba_len = w.checked_mul(h)?.checked_mul(4)?;
+    let mut rgba = vec![0u8; rgba_len];
     for row in 0..h {
         let src_row = if top_down { row } else { h - 1 - row };
         let src_base = pixel_offset + src_row * row_stride;
         for col in 0..w {
             let s = src_base + col * bytes_per_px;
             let d = (row * w + col) * 4;
-            rgba[d] = dib[s + 2];
-            rgba[d + 1] = dib[s + 1];
-            rgba[d + 2] = dib[s];
-            rgba[d + 3] = if bytes_per_px == 4 { dib[s + 3] } else { 255 };
+            if let Some((rm, gm, bm, am)) = masks {
+                let px = u32::from_le_bytes([dib[s], dib[s + 1], dib[s + 2], dib[s + 3]]);
+                rgba[d] = extract_masked_channel(px, rm);
+                rgba[d + 1] = extract_masked_channel(px, gm);
+                rgba[d + 2] = extract_masked_channel(px, bm);
+                rgba[d + 3] = if am != 0 {
+                    extract_masked_channel(px, am)
+                } else {
+                    255
+                };
+            } else {
+                rgba[d] = dib[s + 2];
+                rgba[d + 1] = dib[s + 1];
+                rgba[d + 2] = dib[s];
+                rgba[d + 3] = if bytes_per_px == 4 { dib[s + 3] } else { 255 };
+            }
         }
     }
     // Fix all-zero alpha channel produced by many Win32 GDI captures.
@@ -227,7 +333,7 @@ pub fn read_system_clipboard() -> ClipboardPayload {
     let fmt_png = register_format("PNG");
 
     unsafe {
-        if OpenClipboard(ptr::null_mut()) == 0 {
+        if !open_clipboard_with_retry() {
             return ClipboardPayload::Empty;
         }
 
@@ -303,19 +409,21 @@ pub fn read_system_clipboard() -> ClipboardPayload {
     ClipboardPayload::Empty
 }
 
-fn alloc_global_copy(bytes: &[u8]) -> Result<*mut core::ffi::c_void, String> {
+/// 分配并拷贝字节至受 RAII 守卫保护的 `HGLOBAL` 缓冲区
+fn alloc_global_copy(bytes: &[u8]) -> Result<HGlobalGuard, String> {
     unsafe {
         let handle = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
         if handle.is_null() {
             return Err("GlobalAlloc failed".to_string());
         }
-        let dst = GlobalLock(handle);
+        let guard = HGlobalGuard(handle);
+        let dst = GlobalLock(guard.as_ptr());
         if dst.is_null() {
             return Err("GlobalLock failed".to_string());
         }
         ptr::copy_nonoverlapping(bytes.as_ptr(), dst as *mut u8, bytes.len());
-        GlobalUnlock(handle);
-        Ok(handle)
+        GlobalUnlock(guard.as_ptr());
+        Ok(guard)
     }
 }
 
@@ -323,15 +431,17 @@ pub fn write_text_to_clipboard(text: &str) -> Result<(), String> {
     let wide = to_wide_null(text);
     let bytes: Vec<u8> = wide.iter().flat_map(|w| w.to_le_bytes()).collect();
     unsafe {
-        if OpenClipboard(ptr::null_mut()) == 0 {
+        if !open_clipboard_with_retry() {
             return Err("无法打开 Windows 剪贴板".to_string());
         }
         EmptyClipboard();
         let res = match alloc_global_copy(&bytes) {
-            Ok(h) => {
-                if SetClipboardData(CF_UNICODETEXT, h).is_null() {
+            Ok(guard) => {
+                if SetClipboardData(CF_UNICODETEXT, guard.as_ptr()).is_null() {
+                    // `guard` 在作用域结束自动调用 `GlobalFree` 释放未接管内存
                     Err("写入 Windows 剪贴板文本失败".to_string())
                 } else {
+                    let _ = guard.disarm();
                     Ok(())
                 }
             }
@@ -370,21 +480,23 @@ pub fn write_png_to_clipboard(png_bytes: &[u8]) -> Result<(), String> {
     let fmt_png = register_format("PNG");
     let dib = png_to_dib(png_bytes);
     unsafe {
-        if OpenClipboard(ptr::null_mut()) == 0 {
+        if !open_clipboard_with_retry() {
             return Err("无法打开 Windows 剪贴板".to_string());
         }
         EmptyClipboard();
         let mut wrote_any = false;
         if fmt_png != 0 {
-            if let Ok(h) = alloc_global_copy(png_bytes) {
-                if !SetClipboardData(fmt_png, h).is_null() {
+            if let Ok(guard) = alloc_global_copy(png_bytes) {
+                if !SetClipboardData(fmt_png, guard.as_ptr()).is_null() {
+                    let _ = guard.disarm();
                     wrote_any = true;
                 }
             }
         }
         if let Some(dib_bytes) = dib {
-            if let Ok(h) = alloc_global_copy(&dib_bytes) {
-                if !SetClipboardData(CF_DIB, h).is_null() {
+            if let Ok(guard) = alloc_global_copy(&dib_bytes) {
+                if !SetClipboardData(CF_DIB, guard.as_ptr()).is_null() {
+                    let _ = guard.disarm();
                     wrote_any = true;
                 }
             }
@@ -470,9 +582,26 @@ pub fn spawn_win_clipboard_listener(on_change: Box<dyn Fn() + Send + Sync + 'sta
 
 // ==================== TOP-OF-SCREEN CLOTHESLINE WINDOW (Windows) ====================
 
+/// 根据光标所在物理坐标查找目标显示器对应的独立缩放比例，修复多屏异 DPI 下晾衣绳高度错位
+fn scale_factor_for_point(win: &WebviewWindow, x: i32, y: i32) -> f64 {
+    if let Ok(monitors) = win.available_monitors() {
+        for m in monitors {
+            let pos = m.position();
+            let size = m.size();
+            let right = pos.x.saturating_add(size.width as i32);
+            let bottom = pos.y.saturating_add(size.height as i32);
+            if x >= pos.x && x < right && y >= pos.y && y < bottom {
+                let sf = m.scale_factor();
+                if sf.is_finite() && sf > 0.25 {
+                    return sf;
+                }
+            }
+        }
+    }
+    win.scale_factor().unwrap_or(1.0).max(0.5)
+}
+
 fn position_clothesline_on_cursor_monitor(win: &WebviewWindow) {
-    let sf = win.scale_factor().unwrap_or(1.0).max(0.5);
-    let height_px = (CLIPBOARD_WINDOW_HEIGHT * sf).round() as u32;
     unsafe {
         let mut pt = POINT { x: 0, y: 0 };
         if GetCursorPos(&mut pt) != 0 {
@@ -481,20 +610,25 @@ fn position_clothesline_on_cursor_monitor(win: &WebviewWindow) {
                 let mut info: MONITORINFO = std::mem::zeroed();
                 info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
                 if GetMonitorInfoW(hmon, &mut info) != 0 {
+                    let target_sf = scale_factor_for_point(win, pt.x, pt.y);
+                    let height_px = (CLIPBOARD_WINDOW_HEIGHT * target_sf).round() as u32;
                     let w = (info.rcWork.right - info.rcWork.left).max(400) as u32;
                     let h = height_px.min((info.rcWork.bottom - info.rcWork.top).max(200) as u32);
-                    let _ = win.set_size(PhysicalSize::new(w, h));
+                    // 先定位到目标屏再设置尺寸，避免窗口跨异 DPI 屏时被系统按旧 DPI 二次缩放
                     let _ = win.set_position(PhysicalPosition::new(info.rcWork.left, info.rcWork.top));
+                    let _ = win.set_size(PhysicalSize::new(w, h));
                     return;
                 }
             }
         }
     }
     if let Ok(Some(mon)) = win.primary_monitor() {
+        let sf = mon.scale_factor().max(0.5);
+        let height_px = (CLIPBOARD_WINDOW_HEIGHT * sf).round() as u32;
         let pos = mon.position();
         let size = mon.size();
-        let _ = win.set_size(PhysicalSize::new(size.width, height_px.min(size.height)));
         let _ = win.set_position(PhysicalPosition::new(pos.x, pos.y));
+        let _ = win.set_size(PhysicalSize::new(size.width, height_px.min(size.height)));
     }
 }
 

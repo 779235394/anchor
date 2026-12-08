@@ -80,8 +80,12 @@ export function MobileApp() {
 
   const reloadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const sessionIdRef = useRef<string | null>(null);
+  const dirtyEventsRef = useRef<Set<string>>(new Set());
+  const zhRef = useRef<boolean>(lang !== 'en');
 
   const zh = lang !== 'en';
+  zhRef.current = zh;
 
   const showToast = useCallback((text: string, tone: 'ok' | 'err' = 'ok') => {
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
@@ -154,8 +158,9 @@ export function MobileApp() {
         // Immediately clean URL bar so screenshots/forwards never leak pairing code
         window.history.replaceState({}, '', window.location.pathname || '/');
         try {
-          await mobileApi.pair(pairToken);
+          const paired = await mobileApi.pair(pairToken);
           if (cancelled) return;
+          sessionIdRef.current = paired.sessionId || null;
           setPhase('authenticated');
           await loadBootstrap(false);
           return;
@@ -165,6 +170,7 @@ export function MobileApp() {
           try {
             const sess = await mobileApi.checkSession();
             if (sess.authenticated && !cancelled) {
+              sessionIdRef.current = sess.sessionId || null;
               setPhase('authenticated');
               await loadBootstrap(false);
               return;
@@ -186,6 +192,7 @@ export function MobileApp() {
         const sess = await mobileApi.checkSession();
         if (cancelled) return;
         if (sess.authenticated) {
+          sessionIdRef.current = sess.sessionId || null;
           setPhase('authenticated');
           await loadBootstrap(false);
         } else {
@@ -206,42 +213,158 @@ export function MobileApp() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Live SSE sync stream from desktop
+  // Live SSE sync stream from desktop (支持定向会话吊销、事件脏集合合并防吞事件、指数退避重连与重连补拉)
   useEffect(() => {
     if (phase !== 'authenticated') return;
-    const es = new EventSource('/api/events', { withCredentials: true });
-    es.onopen = () => {
-      setSseDisconnected(false);
-    };
-    es.addEventListener('sync', (ev) => {
-      const kind = String((ev as MessageEvent).data || '');
-      if (kind === 'auth-revoked') {
-        es.close();
-        setPhase('unauthenticated');
-        setAuthError(
-          zh
-            ? '当前设备已被电脑端断开连接，请重新扫码配对。'
-            : 'This device was disconnected from desktop. Scan a fresh QR code to reconnect.',
-        );
-        return;
+    let disposed = false;
+    let es: EventSource | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let retryDelayMs = 1000;
+    let hadConnectedOnce = false;
+    let checkingAuth = false;
+
+    const flushDirtyEvents = () => {
+      const pending = new Set(dirtyEventsRef.current);
+      dirtyEventsRef.current.clear();
+      if (pending.size === 0) return;
+      const needsDocs = pending.has('docs');
+      const needsBootstrap = Array.from(pending).some((k) => k !== 'docs');
+      if (needsBootstrap) {
+        void loadBootstrap(true);
       }
-      if (reloadTimerRef.current) clearTimeout(reloadTimerRef.current);
-      reloadTimerRef.current = setTimeout(() => {
-        if (kind === 'docs') {
-          void refreshDocsTree();
-        } else {
-          void loadBootstrap(true);
-        }
-      }, 260);
-    });
-    es.onerror = () => {
+      if (needsDocs) {
+        void refreshDocsTree();
+      }
+    };
+
+    const closeCurrentStream = () => {
+      if (es) {
+        es.close();
+        es = null;
+      }
+    };
+
+    const scheduleReconnect = () => {
+      if (disposed || reconnectTimer) return;
+      const delay = retryDelayMs;
+      retryDelayMs = Math.min(15_000, retryDelayMs * 2);
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        if (!disposed) connect();
+      }, delay);
+    };
+
+    const handleDisconnect = () => {
+      if (disposed) return;
       setSseDisconnected(true);
+      closeCurrentStream();
+      if (checkingAuth) return;
+      checkingAuth = true;
+      void mobileApi
+        .checkSession()
+        .then((sess) => {
+          if (disposed) return;
+          if (!sess.authenticated) {
+            sessionIdRef.current = null;
+            setPhase('unauthenticated');
+            setAuthError(
+              zhRef.current
+                ? '当前会话已失效或被电脑端断开，请重新扫码配对。'
+                : 'Session expired or disconnected from desktop. Scan a fresh QR code to reconnect.',
+            );
+            return;
+          }
+          if (sess.sessionId) {
+            sessionIdRef.current = sess.sessionId;
+          }
+          scheduleReconnect();
+        })
+        .catch(() => {
+          if (!disposed) {
+            scheduleReconnect();
+          }
+        })
+        .finally(() => {
+          checkingAuth = false;
+        });
     };
+
+    const connect = () => {
+      if (disposed) return;
+      closeCurrentStream();
+      const nextEs = new EventSource('/api/events', { withCredentials: true });
+      es = nextEs;
+
+      nextEs.onopen = () => {
+        if (disposed || es !== nextEs) return;
+        const isReconnect = hadConnectedOnce;
+        hadConnectedOnce = true;
+        retryDelayMs = 1000;
+        setSseDisconnected(false);
+        // 断线重连成功后自动补拉工作区与文档树，避免漏掉离线期间变更
+        if (isReconnect) {
+          void loadBootstrap(true);
+          void refreshDocsTree();
+        }
+      };
+
+      nextEs.addEventListener('sync', (ev) => {
+        if (disposed || es !== nextEs) return;
+        const kind = String((ev as MessageEvent).data || '');
+        if (kind === 'auth-revoked' || kind.startsWith('auth-revoked:')) {
+          const targetId = kind.startsWith('auth-revoked:') ? kind.slice('auth-revoked:'.length) : '';
+          const myId = sessionIdRef.current || '';
+          const isMe = !targetId || !myId || targetId === myId;
+          if (!isMe) {
+            return;
+          }
+          closeCurrentStream();
+          sessionIdRef.current = null;
+          setPhase('unauthenticated');
+          setAuthError(
+            zhRef.current
+              ? '当前设备已被电脑端断开连接，请重新扫码配对。'
+              : 'This device was disconnected from desktop. Scan a fresh QR code to reconnect.',
+          );
+          return;
+        }
+        dirtyEventsRef.current.add(kind || 'all');
+        if (reloadTimerRef.current) clearTimeout(reloadTimerRef.current);
+        reloadTimerRef.current = setTimeout(flushDirtyEvents, 260);
+      });
+
+      nextEs.onerror = () => {
+        if (disposed || es !== nextEs) return;
+        handleDisconnect();
+      };
+    };
+
+    const onWake = () => {
+      if (disposed || document.hidden) return;
+      if (!es || es.readyState === EventSource.CLOSED) {
+        if (reconnectTimer) {
+          clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+        }
+        retryDelayMs = 1000;
+        connect();
+      }
+    };
+
+    connect();
+    window.addEventListener('online', onWake);
+    document.addEventListener('visibilitychange', onWake);
+
     return () => {
-      es.close();
+      disposed = true;
+      closeCurrentStream();
+      window.removeEventListener('online', onWake);
+      document.removeEventListener('visibilitychange', onWake);
+      if (reconnectTimer) clearTimeout(reconnectTimer);
       if (reloadTimerRef.current) clearTimeout(reloadTimerRef.current);
+      dirtyEventsRef.current.clear();
     };
-  }, [phase, loadBootstrap, refreshDocsTree, zh]);
+  }, [phase, loadBootstrap, refreshDocsTree]);
 
   const activeTasks = useMemo(() => workspace.tasks.filter(isActive), [workspace.tasks]);
   const activeProjects = useMemo(() => workspace.projects.filter(isActive), [workspace.projects]);

@@ -48,6 +48,8 @@ export interface DocMarkdownEditorHandle {
   isDirty: () => boolean;
   /** Synchronously serializes & flushes any pending edit, returning undefined when untouched (unless force=true). */
   flush: (force?: boolean) => string | undefined;
+  /** 丢弃当前未序列化草稿并取消防抖，用于删除当前文档前防止卸载时将文件重新写回 */
+  discardPending: () => void;
 }
 
 /**
@@ -71,7 +73,7 @@ interface DocMarkdownEditorProps {
   docRelPath: string;
   value: string;
   imageDataMap: Record<string, string>;
-  onChange: (markdown: string) => void;
+  onChange: (markdown: string, sourceDocRelPath?: string) => void;
   onDirty?: () => void;
   onManualSave?: (latestMarkdown: string) => void;
   onImageStored?: (mdSrc: string, dataUrl: string) => void;
@@ -272,7 +274,7 @@ export function DocMarkdownEditor({
       : tiptapJsonToMarkdown(ed.getJSON() as Parameters<typeof tiptapJsonToMarkdown>[0]);
     if (md !== lastEmittedRef.current) {
       lastEmittedRef.current = md;
-      onChangeRef.current(md);
+      onChangeRef.current(md, docRelPathRef.current);
     }
     return md;
   };
@@ -423,7 +425,7 @@ export function DocMarkdownEditor({
         hasPendingUserEditRef.current = false;
         if (lastEmittedRef.current !== '') {
           lastEmittedRef.current = '';
-          onChangeRef.current('');
+          onChangeRef.current('', docRelPathRef.current);
         }
         return;
       }
@@ -433,7 +435,7 @@ export function DocMarkdownEditor({
         const md = tiptapJsonToMarkdown(ed.getJSON() as Parameters<typeof tiptapJsonToMarkdown>[0]);
         if (md !== lastEmittedRef.current) {
           lastEmittedRef.current = md;
-          onChangeRef.current(md);
+          onChangeRef.current(md, docRelPathRef.current);
         }
       }, 180);
     },
@@ -732,6 +734,13 @@ export function DocMarkdownEditor({
           }
           return editorRef.current ? serializeNow(editorRef.current) : lastEmittedRef.current;
         },
+        discardPending: () => {
+          if (serializeTimerRef.current) {
+            clearTimeout(serializeTimerRef.current);
+            serializeTimerRef.current = null;
+          }
+          hasPendingUserEditRef.current = false;
+        },
       };
     }
     return () => {
@@ -749,21 +758,30 @@ export function DocMarkdownEditor({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [controlRef]);
 
+  const prevDocRelPathRef = useRef<string>(docRelPath);
+
   // Sync external document switch or external reload
+  // 注意：先判定是否属于本编辑器刚发出的受控回流，严禁在受控回流时清除 180ms 防抖定时器与脏标，防止连续打字丢字
   useEffect(() => {
-    exitVirtualAllSelect();
     if (!editor) return;
+    const pathChanged = prevDocRelPathRef.current !== docRelPath;
+    prevDocRelPathRef.current = docRelPath;
+    if (!pathChanged && value === lastEmittedRef.current) {
+      return;
+    }
+    exitVirtualAllSelect();
     if (serializeTimerRef.current) {
       clearTimeout(serializeTimerRef.current);
       serializeTimerRef.current = null;
     }
     hasPendingUserEditRef.current = false;
-    if (value !== lastEmittedRef.current) {
+    if (pathChanged || value !== lastEmittedRef.current) {
       lastEmittedRef.current = value;
-      editor.commands.setContent(
-        markdownToHtml(value, { resolveImageSrc: (src) => imageDataMapRef.current[src] || src }),
-        { emitUpdate: false },
-      );
+      const html = markdownToHtml(value, {
+        resolveImageSrc: (src) => imageDataMapRef.current[src] || src,
+      });
+      // 外部载入或热重载不进入撤销栈，避免按撤销回退到旧文件内容
+      editor.chain().setMeta('addToHistory', false).setContent(html, { emitUpdate: false }).run();
       scheduleToolbarRefresh();
     }
   }, [editor, value, docRelPath]);

@@ -50,6 +50,7 @@ export function StickyNoteWindow({
   const [content, setContent] = useState('');
   const [opacity, setOpacity] = useState(1);
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState(false);
 
   const [colorOpen, setColorOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -86,6 +87,7 @@ export function StickyNoteWindow({
     root.lang = cfg.lang === 'en' ? 'en' : 'zh-CN';
   }, []);
 
+  /** 将当前便签内存内容持久化到 `stickies.json`；失败时保留脏标记并提示重试 */
   const persistNow = useCallback(async (override?: Partial<StickyNote>) => {
     if (saveTimerRef.current) {
       clearTimeout(saveTimerRef.current);
@@ -102,13 +104,14 @@ export function StickyNoteWindow({
     };
     stickyRef.current = next;
     setSticky(next);
-    dirtyRef.current = false;
 
     const empty = isStickyEmpty(next);
     const isDeleting = !!next.deletedAt;
 
     // Never persist a brand-new empty draft until the user writes actual content
     if (!isDeleting && empty && !persistedRef.current) {
+      dirtyRef.current = false;
+      setSaveError(false);
       setSaving(false);
       return;
     }
@@ -117,6 +120,12 @@ export function StickyNoteWindow({
     try {
       await storageApi.upsertSticky(next);
       persistedRef.current = true;
+      dirtyRef.current = false;
+      setSaveError(false);
+    } catch (err) {
+      dirtyRef.current = true;
+      setSaveError(true);
+      console.error('[Anchor][Sticky] Failed to persist sticky:', err);
     } finally {
       setSaving(false);
     }
@@ -220,6 +229,37 @@ export function StickyNoteWindow({
     mq.addEventListener('change', handler);
     return () => mq.removeEventListener('change', handler);
   }, [config, applyTheme]);
+
+  // 监听应用退出前刷盘协调事件，确保桌面便签未保存草稿及时落盘后再退出进程
+  useEffect(() => {
+    let disposed = false;
+    let unlistenExit: (() => void) | null = null;
+    const flushIfNeeded = async () => {
+      const emptyNow = isStickyEmpty({ title: '', content: contentRef.current });
+      if ((dirtyRef.current || saveTimerRef.current !== null) && (!emptyNow || persistedRef.current)) {
+        await persistNow();
+      }
+    };
+
+    void storageApi
+      .onFlushBeforeExit((requestId) => {
+        void flushIfNeeded().finally(() => {
+          void storageApi.confirmFlushBeforeExit(requestId, `sticky-${stickyId}`);
+        });
+      })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlistenExit = fn;
+        }
+      });
+
+    return () => {
+      disposed = true;
+      if (unlistenExit) unlistenExit();
+    };
+  }, [persistNow, stickyId]);
 
   const handleCloseWindow = useCallback(async () => {
     const emptyNow = isStickyEmpty({ title: '', content: contentRef.current });
@@ -657,7 +697,18 @@ export function StickyNoteWindow({
         }}
       >
         <div className="flex items-center gap-2 min-w-0">
-          <span>{saving ? t.stickySavingLabel : t.stickySavedLabel}</span>
+          {saveError ? (
+            <button
+              type="button"
+              onClick={() => void persistNow()}
+              className="underline cursor-pointer"
+              style={{ color: 'var(--status-red)' }}
+            >
+              {lang === 'zh' ? '保存失败，点击重试' : 'Save failed, retry'}
+            </button>
+          ) : (
+            <span>{saving ? t.stickySavingLabel : t.stickySavedLabel}</span>
+          )}
           {sticky.autoOpen && (
             <span
               className="inline-flex items-center gap-0.5 px-1.5 py-[0.5px] rounded-full text-[10px] font-medium"

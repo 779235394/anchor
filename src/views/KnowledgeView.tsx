@@ -43,7 +43,9 @@ import {
   getParentRelPath,
   joinDocRelPath,
   pruneDocOrderOnDelete,
+  prunePinnedDocsOnDelete,
   remapDocOrderOnRename,
+  remapPinnedDocsOnRename,
   reorderDocSiblings,
   resolveUniqueDocRelPath,
   sanitizeEntryName,
@@ -65,7 +67,7 @@ import {
   storageApi,
   type NativeDropPoint,
 } from '@/services/storage';
-import { useWorkbenchStore } from '@/store/workbenchStore';
+import { registerBeforeFlushHook, useWorkbenchStore } from '@/store/workbenchStore';
 
 type DocDisplayMode = 'view' | 'edit' | 'source' | 'split';
 type SaveIndicator = 'saved' | 'dirty' | 'saving';
@@ -116,6 +118,8 @@ export function KnowledgeView() {
   } = useWorkbenchStore();
   const t = getDict(config.lang);
   const pinnedDocs = config.pinnedDocs ?? [];
+  const pinnedDocsRef = useRef<string[]>(pinnedDocs);
+  pinnedDocsRef.current = pinnedDocs;
   const docOrder: DocOrderMap = useMemo(() => data.meta.docOrder ?? {}, [data.meta.docOrder]);
   const sortBy: DocSortBy = config.docsSortBy ?? 'manual';
 
@@ -252,12 +256,15 @@ export function KnowledgeView() {
           ? editorControlRef.current.flush()
           : undefined;
       const c = targetContent ?? flushedFromEditor ?? contentRef.current;
-      if (!shouldFlushDocEditor(hasUserEdit, c, diskContentRef.current)) {
+      const isActiveTarget = p === activePathRef.current;
+      if (isActiveTarget && !shouldFlushDocEditor(hasUserEdit, c, diskContentRef.current)) {
         docDirtyRef.current = false;
         return;
       }
 
-      setSaveState('saving');
+      if (isActiveTarget) {
+        setSaveState('saving');
+      }
       try {
         const saved = await storageApi.writeDocFile(p, c);
         if (activePathRef.current === p) {
@@ -272,11 +279,48 @@ export function KnowledgeView() {
           ),
         );
       } catch (err) {
-        setSaveState('dirty');
+        if (activePathRef.current === p) {
+          setSaveState('dirty');
+        }
         pushToast(err instanceof Error ? err.message : String(err), 'err');
       }
     },
     [pushToast],
+  );
+
+  // 注册全局刷盘钩子，并在离开知识库视图卸载前自动强制刷盘当前草稿
+  useEffect(() => {
+    const unregister = registerBeforeFlushHook('knowledge-active-doc', () => flushSave());
+    return () => {
+      unregister();
+      void flushSave();
+    };
+  }, [flushSave]);
+
+  /** 文档或文件夹重命名/移动后同步更新配置里的 `pinnedDocs` 收藏路径 */
+  const syncPinnedDocsOnRename = useCallback(
+    (oldRelPath: string, newRelPath: string, isDir: boolean) => {
+      const prev = pinnedDocsRef.current;
+      const next = remapPinnedDocsOnRename(prev, oldRelPath, newRelPath, isDir);
+      const changed =
+        next.length !== prev.length || next.some((item, idx) => item !== prev[idx]);
+      if (changed) {
+        void updateConfig({ pinnedDocs: next });
+      }
+    },
+    [updateConfig],
+  );
+
+  /** 文档或文件夹删除后同步清理 `pinnedDocs` 中的失效收藏路径 */
+  const syncPinnedDocsOnDelete = useCallback(
+    (relPath: string, isDir: boolean) => {
+      const prev = pinnedDocsRef.current;
+      const next = prunePinnedDocsOnDelete(prev, relPath, isDir);
+      if (next.length !== prev.length) {
+        void updateConfig({ pinnedDocs: next });
+      }
+    },
+    [updateConfig],
   );
 
   // Load active document content when activeDocPath changes
@@ -526,7 +570,12 @@ export function KnowledgeView() {
   }, []);
 
   const handleContentChange = useCallback(
-    (nextMd: string) => {
+    (nextMd: string, sourceDocPath?: string) => {
+      // 若触发来源属于已切走的旧文档卸载刷盘，仅直写旧文档路径，绝不覆盖当前已切换文档的内存状态
+      if (sourceDocPath && sourceDocPath !== activePathRef.current) {
+        void flushSave(sourceDocPath, nextMd);
+        return;
+      }
       const isModified = nextMd !== diskContentRef.current;
       docDirtyRef.current = isModified;
       setContent(nextMd);
@@ -617,13 +666,17 @@ export function KnowledgeView() {
           setPromptModal(null);
           return;
         }
-        if (activeDocPath === entry.relPath) {
+        const isActiveInside =
+          activeDocPath === entry.relPath ||
+          (entry.isDir && !!activeDocPath?.startsWith(`${entry.relPath}/`));
+        if (isActiveInside) {
           await flushSave();
         }
         const renamed = await storageApi.renameDocEntry(entry.relPath, newRelPath);
         if (Object.keys(docOrderRef.current).length > 0) {
           setDocOrder(remapDocOrderOnRename(docOrderRef.current, entry.relPath, renamed, entry.isDir));
         }
+        syncPinnedDocsOnRename(entry.relPath, renamed, entry.isDir);
         await refreshTree();
         if (activeDocPath === entry.relPath) {
           setActiveDocPath(renamed);
@@ -655,6 +708,7 @@ export function KnowledgeView() {
       if (Object.keys(docOrderRef.current).length > 0) {
         setDocOrder(remapDocOrderOnRename(docOrderRef.current, activeDocPath, renamed, false));
       }
+      syncPinnedDocsOnRename(activeDocPath, renamed, false);
       await refreshTree();
       setActiveDocPath(renamed);
     } catch (err) {
@@ -714,8 +768,12 @@ export function KnowledgeView() {
       }
       const newRelPath = joinDocRelPath(targetDirRelPath, entry.name);
       try {
-        if (activePathRef.current === srcRelPath) await flushSave();
+        const isActiveInside =
+          activePathRef.current === srcRelPath ||
+          (entry.isDir && !!activePathRef.current?.startsWith(`${srcRelPath}/`));
+        if (isActiveInside) await flushSave();
         const moved = await storageApi.renameDocEntry(srcRelPath, newRelPath);
+        syncPinnedDocsOnRename(srcRelPath, moved, entry.isDir);
         if (targetDirRelPath) {
           setExpandedDirs((prev) => ({ ...prev, [targetDirRelPath]: true }));
         }
@@ -747,7 +805,16 @@ export function KnowledgeView() {
         pushToast(err instanceof Error ? err.message : String(err), 'err');
       }
     },
-    [ensureManualSortMode, flushSave, handleReorderEntry, pushToast, refreshTree, setActiveDocPath, setDocOrder],
+    [
+      ensureManualSortMode,
+      flushSave,
+      handleReorderEntry,
+      pushToast,
+      refreshTree,
+      setActiveDocPath,
+      setDocOrder,
+      syncPinnedDocsOnRename,
+    ],
   );
 
   const confirmDelete = async () => {
@@ -755,10 +822,22 @@ export function KnowledgeView() {
     const target = deleteTarget;
     setDeleteTarget(null);
     try {
+      const deletesActive =
+        activeDocPath === target.relPath ||
+        (target.isDir && !!activeDocPath?.startsWith(`${target.relPath}/`));
+      if (deletesActive) {
+        if (saveTimerRef.current) {
+          clearTimeout(saveTimerRef.current);
+          saveTimerRef.current = null;
+        }
+        docDirtyRef.current = false;
+        editorControlRef.current?.discardPending();
+      }
       await storageApi.deleteDocEntry(target.relPath);
       if (Object.keys(docOrderRef.current).length > 0) {
         setDocOrder(pruneDocOrderOnDelete(docOrderRef.current, target.relPath, target.isDir));
       }
+      syncPinnedDocsOnDelete(target.relPath, target.isDir);
       const list = await refreshTree();
       if (
         activeDocPath === target.relPath ||
@@ -798,6 +877,7 @@ export function KnowledgeView() {
         });
       }
 
+      await flushSave();
       await refreshTree();
       const first = res.importedDocs[0];
       setActiveDocPath(first.relPath);
@@ -838,6 +918,7 @@ export function KnowledgeView() {
     try {
       const imported = await storageApi.importMdFiles(targetDir);
       if (imported.length > 0) {
+        await flushSave();
         await refreshTree();
         const first = imported[0];
         setActiveDocPath(first.relPath);
@@ -913,6 +994,7 @@ export function KnowledgeView() {
         for (const folderRel of res.importedFolders) {
           expandPathAncestors(folderRel);
         }
+        await flushSave();
         await refreshTree();
         const first = res.importedDocs[0];
         setActiveDocPath(first.relPath);
@@ -931,6 +1013,7 @@ export function KnowledgeView() {
     },
     [
       expandPathAncestors,
+      flushSave,
       pushToast,
       refreshTree,
       scanImportedDocsForAssets,
@@ -1014,6 +1097,7 @@ export function KnowledgeView() {
       }
     }
     if (count > 0) {
+      await flushSave();
       if (targetDir) expandPathAncestors(targetDir);
       await refreshTree();
       if (firstCreated) setActiveDocPath(firstCreated);
@@ -2057,6 +2141,7 @@ export function KnowledgeView() {
                 {displayMode === 'edit' && (
                   <div className="flex-1 min-w-0 h-full">
                     <DocMarkdownEditor
+                      key={activeDocPath}
                       docRelPath={activeDocPath}
                       value={content}
                       imageDataMap={imageDataMap}
@@ -2078,6 +2163,7 @@ export function KnowledgeView() {
                 {displayMode === 'source' && (
                   <div className="flex-1 min-w-0 h-full flex flex-col">
                     <textarea
+                      key={activeDocPath}
                       value={content}
                       onChange={(e) => handleContentChange(e.target.value)}
                       onPaste={(e) => {
@@ -2112,6 +2198,7 @@ export function KnowledgeView() {
                 {displayMode === 'split' && (
                   <div className="flex-1 min-w-0 h-full grid grid-cols-2 divide-x divide-[var(--hairline-soft)]">
                     <textarea
+                      key={activeDocPath}
                       value={content}
                       onChange={(e) => handleContentChange(e.target.value)}
                       onPaste={(e) => {

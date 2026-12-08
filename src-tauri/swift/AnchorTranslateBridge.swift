@@ -55,6 +55,13 @@ private struct NativeBatchResponse: Encodable {
 }
 
 @available(macOS 15.0, *)
+private struct NativeDownloadResponse: Encodable {
+    let ok: Bool
+    let cancelled: Bool
+    let error: String?
+}
+
+@available(macOS 15.0, *)
 private func probeInstalledLanguages(_ langs: [String]) async -> (Set<String>, Set<String>) {
     let availability = LanguageAvailability()
     var installed = Set<String>()
@@ -132,21 +139,80 @@ private struct SilentTranslateHostView: View {
     }
 }
 
+/// 封装隐藏 SwiftUI 翻译宿主窗口的关闭句柄，确保正常完成、超时退出以及超时后迟到注册均可安全关闭窗口防泄漏
+private final class WindowCleanupBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cleanup: (() -> Void)?
+    private var cancelled = false
+
+    var isCancelled: Bool {
+        lock.lock()
+        let v = cancelled
+        lock.unlock()
+        return v
+    }
+
+    func register(_ handler: @escaping () -> Void) {
+        lock.lock()
+        let alreadyCancelled = cancelled
+        if !alreadyCancelled {
+            cleanup = handler
+        }
+        lock.unlock()
+        if alreadyCancelled {
+            DispatchQueue.main.async {
+                handler()
+            }
+        }
+    }
+
+    func runAndClear() {
+        lock.lock()
+        cancelled = true
+        let handler = cleanup
+        cleanup = nil
+        lock.unlock()
+        if let handler = handler {
+            DispatchQueue.main.async {
+                handler()
+            }
+        }
+    }
+}
+
 @available(macOS 15.0, *)
 private func runBatchViaHiddenHostingWindow(
     srcCode: String,
     tgtCode: String,
-    texts: [String]
+    texts: [String],
+    cleanupBox: WindowCleanupBox? = nil
 ) async -> ([String]?, String?) {
     await withCheckedContinuation { continuation in
         DispatchQueue.main.async {
+            if cleanupBox?.isCancelled == true {
+                continuation.resume(returning: (nil, "系统翻译执行超时"))
+                return
+            }
             var helperWindow: NSWindow?
+            var resumed = false
+            let closeWindow: () -> Void = {
+                helperWindow?.orderOut(nil)
+                helperWindow?.close()
+                helperWindow = nil
+            }
             let finish: @Sendable ([String]?, String?) -> Void = { results, err in
                 DispatchQueue.main.async {
-                    helperWindow?.orderOut(nil)
-                    helperWindow?.close()
-                    helperWindow = nil
+                    closeWindow()
+                    guard !resumed else { return }
+                    resumed = true
                     continuation.resume(returning: (results, err))
+                }
+            }
+            cleanupBox?.register {
+                closeWindow()
+                if !resumed {
+                    resumed = true
+                    continuation.resume(returning: (nil, "系统翻译执行超时"))
                 }
             }
 
@@ -288,7 +354,10 @@ public func anchor_mac_translate_statuses_json(
                 done()
             }
         }
-        return allocCString(resultJson)
+        lock.lock()
+        let snapshot = resultJson
+        lock.unlock()
+        return allocCString(snapshot)
     }
     #endif
 
@@ -334,9 +403,10 @@ public func anchor_mac_translate_batch_json(
     #if canImport(Translation)
     if #available(macOS 15.0, *) {
         let lock = NSLock()
+        let cleanupBox = WindowCleanupBox()
         var outJson = "{\"ok\":false,\"translations\":[],\"missingLangs\":[],\"error\":\"系统翻译执行超时\"}"
 
-        _ = waitWithRunLoopSafety(timeoutSeconds: 25.0) { done in
+        let completed = waitWithRunLoopSafety(timeoutSeconds: 25.0) { done in
             Task.detached(priority: .userInitiated) {
                 let availability = LanguageAvailability()
                 let srcLang = toLocaleLanguage(srcCode)
@@ -384,7 +454,8 @@ public func anchor_mac_translate_batch_json(
                         let (ordered, err) = await runBatchViaHiddenHostingWindow(
                             srcCode: srcCode,
                             tgtCode: tgtCode,
-                            texts: texts
+                            texts: texts,
+                            cleanupBox: cleanupBox
                         )
                         if let ordered = ordered {
                             produced = encodeResp(
@@ -405,7 +476,8 @@ public func anchor_mac_translate_batch_json(
                     let (ordered, err) = await runBatchViaHiddenHostingWindow(
                         srcCode: srcCode,
                         tgtCode: tgtCode,
-                        texts: texts
+                        texts: texts,
+                        cleanupBox: cleanupBox
                     )
                     if let ordered = ordered {
                         produced = encodeResp(
@@ -469,7 +541,14 @@ public func anchor_mac_translate_batch_json(
             }
         }
 
-        return allocCString(outJson)
+        if !completed {
+            cleanupBox.runAndClear()
+        }
+
+        lock.lock()
+        let snapshot = outJson
+        lock.unlock()
+        return allocCString(snapshot)
     }
     #endif
 
@@ -503,14 +582,26 @@ public func anchor_mac_translate_request_download_json(
     #if canImport(Translation)
     if #available(macOS 15.0, *) {
         let lock = NSLock()
+        let cleanupBox = WindowCleanupBox()
         var settled = false
         var resultCode: Int32 = 1
         var resultErr: String? = nil
 
         let completed = waitWithRunLoopSafety(timeoutSeconds: 600.0) { done in
             DispatchQueue.main.async {
+                if cleanupBox.isCancelled {
+                    return
+                }
                 var helperWindow: NSWindow?
                 var closeDelegate: DownloadWindowCloseDelegate?
+
+                let closeHelperWindow: () -> Void = {
+                    helperWindow?.delegate = nil
+                    helperWindow?.orderOut(nil)
+                    helperWindow?.close()
+                    helperWindow = nil
+                    closeDelegate = nil
+                }
 
                 let complete: @Sendable (Int32, String?) -> Void = { code, err in
                     DispatchQueue.main.async {
@@ -524,13 +615,16 @@ public func anchor_mac_translate_request_download_json(
                         resultErr = err
                         lock.unlock()
 
-                        helperWindow?.delegate = nil
-                        helperWindow?.orderOut(nil)
-                        helperWindow?.close()
-                        helperWindow = nil
-                        closeDelegate = nil
+                        closeHelperWindow()
                         done()
                     }
+                }
+
+                cleanupBox.register {
+                    lock.lock()
+                    settled = true
+                    lock.unlock()
+                    closeHelperWindow()
                 }
 
                 let rootView = DownloadSheetHostView(
@@ -563,16 +657,26 @@ public func anchor_mac_translate_request_download_json(
         }
 
         if !completed {
+            cleanupBox.runAndClear()
             return allocCString("{\"ok\":false,\"cancelled\":false,\"error\":\"等待系统下载语言包超时\"}")
         }
 
-        let ok = resultCode == 0
-        let cancelled = resultCode == 2
-        let escapedErr = (resultErr ?? "")
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-        let errField = resultErr == nil ? "null" : "\"\(escapedErr)\""
-        return allocCString("{\"ok\":\(ok ? "true" : "false"),\"cancelled\":\(cancelled ? "true" : "false"),\"error\":\(errField)}")
+        lock.lock()
+        let codeSnapshot = resultCode
+        let errSnapshot = resultErr
+        lock.unlock()
+
+        let resp = NativeDownloadResponse(
+            ok: codeSnapshot == 0,
+            cancelled: codeSnapshot == 2,
+            error: errSnapshot
+        )
+        if let encoded = try? JSONEncoder().encode(resp),
+           let jsonStr = String(data: encoded, encoding: .utf8)
+        {
+            return allocCString(jsonStr)
+        }
+        return allocCString("{\"ok\":false,\"cancelled\":false,\"error\":\"编码下载结果失败\"}")
     }
     #endif
 

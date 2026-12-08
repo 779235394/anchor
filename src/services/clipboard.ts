@@ -15,7 +15,7 @@ import type {
 } from '@/domain/types';
 import { isTauriRuntime } from './storage';
 
-const ASSET_CACHE_MAX = 96;
+const ASSET_CACHE_MAX = 160;
 const assetUrlCache = new Map<string, string>();
 
 function cacheAssetUrl(key: string, url: string) {
@@ -39,6 +39,22 @@ export function clearClipboardAssetCache() {
     URL.revokeObjectURL(url);
   }
   assetUrlCache.clear();
+}
+
+/** 校验指定缓存路径当前是否仍在活跃 LRU 池中（避免已被淘汰的失效 Object URL 导致卡片破图） */
+export function isClipboardAssetCached(relPath: string, expectedUrl?: string): boolean {
+  const cached = assetUrlCache.get(relPath);
+  if (!cached) return false;
+  return expectedUrl ? cached === expectedUrl : true;
+}
+
+/** 主动失效并回收某条图片 Object URL 缓存，供图片加载失败时触发重新拉取 */
+export function invalidateClipboardAssetUrl(relPath: string): void {
+  const old = assetUrlCache.get(relPath);
+  if (old) {
+    URL.revokeObjectURL(old);
+    assetUrlCache.delete(relPath);
+  }
 }
 
 export interface ClipboardPrefsEvent {

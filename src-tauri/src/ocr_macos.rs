@@ -9,7 +9,15 @@ use objc2_vision::{
     VNImageRequestHandler, VNRecognizeTextRequest, VNRequest, VNRequestTextRecognitionLevel,
 };
 
+/// 调用 macOS Vision 执行离线文字识别（外包 `@autoreleasepool` 防止后台线程 Objective-C 对象累积泄漏）
 pub fn recognize_text(
+    prepared: &PreparedOcrImage,
+    preferred_lang: Option<&str>,
+) -> Result<OcrResult, String> {
+    objc2::rc::autoreleasepool(|_| recognize_text_inner(prepared, preferred_lang))
+}
+
+fn recognize_text_inner(
     prepared: &PreparedOcrImage,
     preferred_lang: Option<&str>,
 ) -> Result<OcrResult, String> {

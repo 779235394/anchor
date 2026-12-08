@@ -101,6 +101,7 @@ export function MobileKnowledgeTab({
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const imgInputRef = useRef<HTMLInputElement | null>(null);
+  const togglingCheckboxRef = useRef(false);
 
   const openDocument = async (relPath: string, startInEdit = false) => {
     setLoadingDoc(true);
@@ -216,25 +217,55 @@ export function MobileKnowledgeTab({
     }
 
     if (target.tagName === 'INPUT' && (target as HTMLInputElement).type === 'checkbox') {
-      if (!activeDoc || editing) return;
+      // 阻止浏览器先行切换 DOM 勾选态，待服务端通过乐观锁校验后再由新状态统一驱动渲染，防失败或冲突时界面与磁盘不一致
+      e.preventDefault();
+      if (!activeDoc || editing || togglingCheckboxRef.current) return;
       const container = e.currentTarget;
       const boxes = Array.from(container.querySelectorAll('input[type="checkbox"]'));
       const idx = boxes.indexOf(target as HTMLInputElement);
       if (idx === -1) return;
       const toggled = toggleCheckboxInMarkdown(activeDoc.content, idx);
       if (toggled === null) return;
+      togglingCheckboxRef.current = true;
       try {
+        // 携带文档修改时间戳校验冲突，不再强制覆盖，避免静默覆盖桌面端最新修改
         const saved = await mobileApi.writeDocFile({
           relPath: activeDoc.relPath,
           content: toggled,
           expectedUpdatedAt: activeDoc.updatedAt,
-          force: true,
         });
         setActiveDoc(saved);
         setDraftContent(saved.content);
         void onRefreshDocsTree();
       } catch (err) {
+        if (err instanceof MobileApiError && err.status === 409) {
+          const disk =
+            err.data && typeof err.data === 'object' && 'disk' in err.data
+              ? (err.data as { disk?: DocFileContent }).disk
+              : undefined;
+          if (disk) {
+            setActiveDoc(disk);
+            setDraftContent(disk.content);
+          } else {
+            void mobileApi
+              .readDocFile(activeDoc.relPath)
+              .then((latest) => {
+                setActiveDoc(latest);
+                setDraftContent(latest.content);
+              })
+              .catch(() => {});
+          }
+          onToast(
+            zh
+              ? '桌面端已修改此文档，已刷新为最新版本，请重新勾选'
+              : 'Document changed on desktop; refreshed to latest version',
+            'err',
+          );
+          return;
+        }
         onToast(err instanceof Error ? err.message : String(err), 'err');
+      } finally {
+        togglingCheckboxRef.current = false;
       }
     }
   };
@@ -324,9 +355,11 @@ export function MobileKnowledgeTab({
         const fileName = ensureMdFileName(raw);
         const relPath = joinDocRelPath(currentDir, fileName);
         const title = stripMdExtension(fileName);
+        // 新建文档开启 `createOnly: true`，若同名文件已存在由服务端返回 409 拦截绝不覆写
         const created = await mobileApi.writeDocFile({
           relPath,
           content: `# ${title}\n\n`,
+          createOnly: true,
         });
         await onRefreshDocsTree();
         setPromptModal(null);
@@ -348,7 +381,20 @@ export function MobileKnowledgeTab({
         onToast(zh ? '已重命名' : 'Renamed', 'ok');
       }
     } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), 'err');
+      if (
+        err instanceof MobileApiError &&
+        err.status === 409 &&
+        err.data &&
+        typeof err.data === 'object' &&
+        (err.data as { error?: unknown }).error === 'doc_already_exists'
+      ) {
+        onToast(
+          zh ? '同名文档已存在，请更换名称' : 'A document with this name already exists',
+          'err',
+        );
+      } else {
+        onToast(err instanceof Error ? err.message : String(err), 'err');
+      }
     } finally {
       setPromptBusy(false);
     }

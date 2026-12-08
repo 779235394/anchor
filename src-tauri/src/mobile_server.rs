@@ -1,6 +1,6 @@
 use crate::docs::{
     create_doc_folder, delete_doc_entry, list_docs_tree, read_doc_file, rename_doc_entry,
-    search_docs, write_doc_file, DocEntry, DocFileContent,
+    resolve_doc_path, search_docs, write_doc_file, DocEntry, DocFileContent,
 };
 use crate::mobile_tunnel::{TunnelHandle, TunnelStatus};
 use crate::storage::{
@@ -25,19 +25,28 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
-use tokio::sync::{broadcast, oneshot};
-use tokio_stream::wrappers::BroadcastStream;
-use tokio_stream::StreamExt;
+use tokio::sync::{broadcast, oneshot, watch};
 
 const SESSION_COOKIE_NAME: &str = "anchor_mobile_sid";
 const CSRF_HEADER_NAME: &str = "x-anchor-client";
 const CSRF_HEADER_VALUE: &str = "mobile";
 const PAIR_TOKEN_TTL_MS: u64 = 5 * 60 * 1000;
+/// 移动端会话滑动空闲过期时长（7 天）与绝对过期上限（30 天）
+const SESSION_IDLE_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+const SESSION_MAX_TTL_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 const MAX_IMAGE_UPLOAD_BYTES: usize = 15 * 1024 * 1024;
 const ALLOWED_PROJECT_COLORS: &[&str] = &[
     "blue", "indigo", "purple", "pink", "orange", "green", "teal", "slate",
 ];
 const ALLOWED_IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "heic"];
+/// 仅允许安全光栅图以 `inline` 内联展示，阻断 `.svg`/`.html` 等可执行格式在同源触发脚本注入
+const INLINE_SAFE_ATTACHMENT_MIMES: &[&str] = &[
+    "image/png",
+    "image/jpeg",
+    "image/gif",
+    "image/webp",
+    "image/avif",
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -111,6 +120,8 @@ struct PairingTicket {
 
 struct ServerInner {
     running: bool,
+    /// 启动防重入锁标记，避免并发调用 `start()` 重复绑定端口和启动双隧道
+    starting: bool,
     port: u16,
     auto_stop_minutes: u32,
     last_activity_at: Option<u64>,
@@ -132,6 +143,8 @@ pub struct MobileHttpContext {
     on_docs_update: DocsEventEmitter,
     on_status_change: StatusEventEmitter,
     sse_tx: broadcast::Sender<String>,
+    /// 停服取消信号通道，用于瞬间终止所有活跃 SSE 长连接防止优雅停机阻塞
+    sse_stop_tx: watch::Sender<bool>,
 }
 
 pub struct MobileServerState {
@@ -327,8 +340,9 @@ fn is_same_device_session(
         return true;
     }
     if let (Some(a), Some(b)) = (existing.device_key.as_deref(), incoming_device_key) {
-        if !a.is_empty() && a == b {
-            return true;
+        if !a.is_empty() && !b.is_empty() {
+            // 双方均携带持久化设备标识时严格按标识判定，避免同局域网两台同款手机因同 IP/OS 互相顶号
+            return a == b;
         }
     }
     if !incoming_ip.is_empty() && existing.client_ip == incoming_ip {
@@ -413,6 +427,17 @@ pub fn default_dist_asset_loader() -> StaticAssetLoader {
     })
 }
 
+/// 判断单个移动端会话是否已超过空闲 TTL 或绝对生存上限
+fn is_session_expired(sess: &StoredSession, now: u64) -> bool {
+    now.saturating_sub(sess.last_seen_at) > SESSION_IDLE_TTL_MS
+        || now.saturating_sub(sess.paired_at) > SESSION_MAX_TTL_MS
+}
+
+/// 清理服务端内存中已过期的移动端会话
+fn purge_expired_sessions(inner: &mut ServerInner, now: u64) {
+    inner.sessions.retain(|_, sess| !is_session_expired(sess, now));
+}
+
 fn snapshot_status_locked(inner: &ServerInner) -> MobileServerStatus {
     let base_url = if inner.running {
         inner.tunnel_status.public_url.clone()
@@ -439,6 +464,7 @@ fn snapshot_status_locked(inner: &ServerInner) -> MobileServerStatus {
     let mut sessions: Vec<MobileSessionInfo> = inner
         .sessions
         .values()
+        .filter(|s| !is_session_expired(s, now))
         .map(|s| MobileSessionInfo {
             id: s.public_id.clone(),
             device_name: s.device_name.clone(),
@@ -465,7 +491,8 @@ fn snapshot_status_locked(inner: &ServerInner) -> MobileServerStatus {
 
 impl MobileHttpContext {
     fn status_snapshot(&self) -> MobileServerStatus {
-        let guard = self.inner.lock().unwrap();
+        let mut guard = self.inner.lock().unwrap();
+        purge_expired_sessions(&mut guard, now_ms());
         snapshot_status_locked(&guard)
     }
 
@@ -479,6 +506,10 @@ impl MobileHttpContext {
         let now = now_ms();
         let mut guard = self.inner.lock().unwrap();
         if let Some(sess) = guard.sessions.get_mut(&sid) {
+            if is_session_expired(sess, now) {
+                guard.sessions.remove(&sid);
+                return Err(StatusCode::UNAUTHORIZED);
+            }
             sess.last_seen_at = now;
             guard.last_activity_at = Some(now);
             Ok(sid)
@@ -518,9 +549,11 @@ impl MobileServerState {
         on_status_change: StatusEventEmitter,
     ) -> Self {
         let (sse_tx, _) = broadcast::channel::<String>(64);
+        let (sse_stop_tx, _) = watch::channel::<bool>(false);
         let ctx = Arc::new(MobileHttpContext {
             inner: Mutex::new(ServerInner {
                 running: false,
+                starting: false,
                 port: 21890,
                 auto_stop_minutes: initial_auto_stop_minutes,
                 last_activity_at: None,
@@ -539,6 +572,7 @@ impl MobileServerState {
             on_docs_update,
             on_status_change,
             sse_tx,
+            sse_stop_tx,
         });
         Self { ctx }
     }
@@ -563,18 +597,29 @@ impl MobileServerState {
             if let Some(mins) = auto_stop_minutes {
                 guard.auto_stop_minutes = mins;
             }
-            if guard.running {
+            if guard.running || guard.starting {
                 return Ok(snapshot_status_locked(&guard));
             }
+            guard.starting = true;
         }
 
-        let (std_listener, bound_port) = bind_available_port(21890)?;
+        let (std_listener, bound_port) = match bind_available_port(21890) {
+            Ok(v) => v,
+            Err(e) => {
+                let mut guard = self.ctx.inner.lock().unwrap();
+                guard.starting = false;
+                return Err(e);
+            }
+        };
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let now = now_ms();
+        // 重置 SSE 停服取消信号
+        let _ = self.ctx.sse_stop_tx.send(false);
 
         {
             let mut guard = self.ctx.inner.lock().unwrap();
             guard.running = true;
+            guard.starting = false;
             guard.port = bound_port;
             guard.last_activity_at = Some(now);
             guard.pairing = Some(PairingTicket {
@@ -599,23 +644,32 @@ impl MobileServerState {
                 let mut interval = tokio::time::interval(Duration::from_secs(20));
                 loop {
                     interval.tick().await;
-                    let should_stop = {
-                        let guard = ctx_watchdog.inner.lock().unwrap();
+                    let (should_stop, pruned_sessions) = {
+                        let mut guard = ctx_watchdog.inner.lock().unwrap();
                         if !guard.running {
                             break;
                         }
-                        if guard.auto_stop_minutes == 0 {
+                        let now = now_ms();
+                        // 定时巡检同步剔除已过期的移动端会话，确保桌面端设备列表自动刷新
+                        let before_len = guard.sessions.len();
+                        purge_expired_sessions(&mut guard, now);
+                        let pruned = guard.sessions.len() != before_len;
+                        let stop = if guard.auto_stop_minutes == 0 {
                             false
                         } else if let Some(last) = guard.last_activity_at {
                             let limit_ms = (guard.auto_stop_minutes as u64) * 60 * 1000;
-                            now_ms().saturating_sub(last) >= limit_ms
+                            now.saturating_sub(last) >= limit_ms
                         } else {
                             false
-                        }
+                        };
+                        (stop, pruned)
                     };
                     if should_stop {
                         stop_context(&ctx_watchdog);
                         break;
+                    }
+                    if pruned_sessions {
+                        ctx_watchdog.emit_status();
                     }
                 }
             });
@@ -731,16 +785,23 @@ impl MobileServerState {
         st
     }
 
+    /// 吊销单个或全部移动端会话；定向吊销时广播 `auth-revoked:<publicId>`，避免误踢其他在线设备
     pub fn revoke_session(&self, session_id: Option<&str>, revoke_all: bool) -> MobileServerStatus {
-        {
+        let broadcast_event = {
             let mut guard = self.ctx.inner.lock().unwrap();
             if revoke_all {
                 guard.sessions.clear();
+                Some("auth-revoked".to_string())
             } else if let Some(pub_id) = session_id {
                 guard.sessions.retain(|_, v| v.public_id != pub_id);
+                Some(format!("auth-revoked:{pub_id}"))
+            } else {
+                None
             }
+        };
+        if let Some(evt) = broadcast_event {
+            self.ctx.broadcast_sse(&evt);
         }
-        self.ctx.broadcast_sse("auth-revoked");
         let st = self.ctx.status_snapshot();
         (self.ctx.on_status_change)(st.clone());
         st
@@ -751,12 +812,16 @@ fn stop_context(ctx: &Arc<MobileHttpContext>) -> MobileServerStatus {
     let (shutdown_tx, tunnel) = {
         let mut guard = ctx.inner.lock().unwrap();
         guard.running = false;
+        guard.starting = false;
         guard.pairing = None;
         guard.sessions.clear();
         guard.last_activity_at = None;
         guard.tunnel_status = TunnelStatus::default();
         (guard.shutdown_tx.take(), guard.tunnel.take())
     };
+    // 先广播停服并触发 SSE 取消令牌，确保全部活跃长连接立刻释放，避免阻塞 `with_graceful_shutdown`
+    ctx.broadcast_sse("auth-revoked");
+    let _ = ctx.sse_stop_tx.send(true);
     if let Some(t) = tunnel {
         t.stop();
     }
@@ -841,6 +906,11 @@ async fn serve_mobile_index(State(ctx): State<Arc<MobileHttpContext>>) -> Respon
             .header(CONTENT_TYPE, "text/html; charset=utf-8")
             .header(CACHE_CONTROL, "no-store")
             .header("x-content-type-options", "nosniff")
+            .header("x-frame-options", "DENY")
+            .header(
+                "content-security-policy",
+                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+            )
             .body(Body::from(asset.bytes))
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
         None => Response::builder()
@@ -971,9 +1041,9 @@ async fn api_pair(
     ctx.emit_status();
 
     let cookie = if https {
-        format!("{SESSION_COOKIE_NAME}={secret_sid}; HttpOnly; SameSite=Lax; Path=/; Max-Age=86400; Secure")
+        format!("{SESSION_COOKIE_NAME}={secret_sid}; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800; Secure")
     } else {
-        format!("{SESSION_COOKIE_NAME}={secret_sid}; HttpOnly; SameSite=Lax; Path=/; Max-Age=86400")
+        format!("{SESSION_COOKIE_NAME}={secret_sid}; HttpOnly; SameSite=Lax; Path=/; Max-Age=604800")
     };
 
     let mut resp = Json(json!({
@@ -995,6 +1065,10 @@ async fn api_session(State(ctx): State<Arc<MobileHttpContext>>, headers: HeaderM
     let now = now_ms();
     let mut guard = ctx.inner.lock().unwrap();
     if let Some(sess) = guard.sessions.get_mut(&sid) {
+        if is_session_expired(sess, now) {
+            guard.sessions.remove(&sid);
+            return Json(json!({ "authenticated": false })).into_response();
+        }
         sess.last_seen_at = now;
         let name = sess.device_name.clone();
         let pid = sess.public_id.clone();
@@ -1057,14 +1131,34 @@ async fn api_bootstrap(State(ctx): State<Arc<MobileHttpContext>>, headers: Heade
 async fn api_events(
     State(ctx): State<Arc<MobileHttpContext>>,
     headers: HeaderMap,
-) -> Result<Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>>, Response> {
+) -> Result<Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>>, Response> {
     if let Err(code) = ctx.verify_session(&headers) {
         return Err(json_error(code, "会话未授权或已失效"));
     }
     let rx = ctx.sse_tx.subscribe();
-    let stream = BroadcastStream::new(rx).filter_map(|msg| match msg {
-        Ok(kind) => Some(Ok(Event::default().event("sync").data(kind))),
-        Err(_) => None,
+    let stop_rx = ctx.sse_stop_tx.subscribe();
+    let stream = futures_util::stream::unfold((rx, stop_rx), |(mut rx, mut stop_rx)| async move {
+        if *stop_rx.borrow() {
+            return None;
+        }
+        loop {
+            tokio::select! {
+                _ = stop_rx.changed() => {
+                    if *stop_rx.borrow() {
+                        return None;
+                    }
+                }
+                msg = rx.recv() => {
+                    match msg {
+                        Ok(kind) => {
+                            return Some((Ok(Event::default().event("sync").data(kind)), (rx, stop_rx)));
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => return None,
+                    }
+                }
+            }
+        }
     });
     Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("ping")))
 }
@@ -1125,6 +1219,76 @@ fn normalize_tags(raw: Vec<String>) -> Vec<String> {
         }
     }
     out
+}
+
+/// 校验合法 `HH:MM`（00:00 ~ 23:59）时间格式并返回分钟数，避免非零填充串按字典序误判
+fn parse_hhmm_minutes(raw: &str) -> Option<u16> {
+    let bytes = raw.as_bytes();
+    if bytes.len() != 5 || bytes[2] != b':' {
+        return None;
+    }
+    let hh = raw[0..2].parse::<u16>().ok()?;
+    let mm = raw[3..5].parse::<u16>().ok()?;
+    if hh <= 23 && mm <= 59 {
+        Some(hh * 60 + mm)
+    } else {
+        None
+    }
+}
+
+/// 校验任务开始/结束时间段合法性（两者均非空时要求均为合法 `HH:MM` 且结束时间晚于开始时间）
+fn validate_time_range(start_time: Option<&str>, end_time: Option<&str>) -> Result<(), &'static str> {
+    let st = start_time.filter(|s| !s.is_empty());
+    let et = end_time.filter(|s| !s.is_empty());
+    if let (Some(s), Some(e)) = (st, et) {
+        let Some(sm) = parse_hhmm_minutes(s) else {
+            return Err("开始时间格式无效，应为 HH:MM");
+        };
+        let Some(em) = parse_hhmm_minutes(e) else {
+            return Err("结束时间格式无效，应为 HH:MM");
+        };
+        if em <= sm {
+            return Err("结束时间必须晚于开始时间");
+        }
+    }
+    Ok(())
+}
+
+/// 按 RFC 5987 构造全 ASCII 安全的 `Content-Disposition: attachment` 响应头，避免中文文件名触发 HeaderValue 500
+fn build_attachment_content_disposition(filename: &str) -> String {
+    let clean: String = filename
+        .chars()
+        .filter(|c| !matches!(c, '"' | '\\' | '\r' | '\n' | ';') && !c.is_control())
+        .collect();
+    let effective = if clean.is_empty() { "attachment.bin" } else { clean.as_str() };
+
+    let ascii_fallback: String = effective
+        .chars()
+        .map(|c| {
+            if c.is_ascii() && (c as u8) >= 0x20 && (c as u8) <= 0x7E {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let ascii_name = if ascii_fallback.trim_matches('_').is_empty() {
+        "attachment.bin"
+    } else {
+        ascii_fallback.as_str()
+    };
+
+    let mut utf8_encoded = String::with_capacity(effective.len() * 3);
+    for &b in effective.as_bytes() {
+        let unreserved = b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'_' | b'.' | b'~');
+        if unreserved {
+            utf8_encoded.push(b as char);
+        } else {
+            utf8_encoded.push_str(&format!("%{b:02X}"));
+        }
+    }
+    format!("attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{utf8_encoded}")
 }
 
 fn clean_opt_str(v: Option<String>) -> Option<String> {
@@ -1234,10 +1398,15 @@ async fn api_create_task(
     if !start_date.is_empty() {
         obj.insert("startDate".into(), json!(start_date));
     }
-    if let Some(st) = clean_opt_str(req.start_time) {
+    let start_time = clean_opt_str(req.start_time);
+    let end_time = clean_opt_str(req.end_time);
+    if let Err(msg) = validate_time_range(start_time.as_deref(), end_time.as_deref()) {
+        return json_error(StatusCode::BAD_REQUEST, msg);
+    }
+    if let Some(st) = start_time {
         obj.insert("startTime".into(), json!(st));
     }
-    if let Some(et) = clean_opt_str(req.end_time) {
+    if let Some(et) = end_time {
         obj.insert("endTime".into(), json!(et));
     }
     obj.insert("done".into(), json!(done));
@@ -1410,6 +1579,12 @@ async fn api_update_task(
             } else {
                 map.insert("endTime".into(), json!(trimmed));
             }
+        }
+        // 统一校验合并后的时间段合法性：两者均非空时要求合法 `HH:MM` 且结束时间晚于开始时间
+        let final_st = map.get("startTime").and_then(|v| v.as_str());
+        let final_et = map.get("endTime").and_then(|v| v.as_str());
+        if let Err(msg) = validate_time_range(final_st, final_et) {
+            return json_error(StatusCode::BAD_REQUEST, msg);
         }
 
         // Maintain strict status <-> done synchronization
@@ -1943,6 +2118,9 @@ struct WriteDocPayload {
     expected_updated_at: Option<u64>,
     #[serde(default)]
     force: bool,
+    /// 为 true 时仅允许新建文档，若目标文件已存在则返回 409 冲突阻止覆盖
+    #[serde(default)]
+    create_only: bool,
 }
 
 async fn api_docs_write(
@@ -1960,6 +2138,22 @@ async fn api_docs_write(
     let dir = (ctx.data_dir)();
     let saved: DocFileContent = {
         let _guard = ctx.shard_lock.lock().unwrap();
+        if req.create_only {
+            match resolve_doc_path(&dir, &req.rel_path) {
+                Ok((_, full_path)) if full_path.exists() => {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(json!({
+                            "error": "doc_already_exists",
+                            "message": "同名文档已存在，请更换名称"
+                        })),
+                    )
+                        .into_response();
+                }
+                Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
+                _ => {}
+            }
+        }
         if !req.force {
             if let Some(expected) = req.expected_updated_at {
                 if let Ok(disk_doc) = read_doc_file(&dir, &req.rel_path) {
@@ -2103,11 +2297,26 @@ async fn api_read_attachment(
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("读取附件失败: {e}")),
     };
     let ext = full.extension().and_then(|e| e.to_str()).unwrap_or("");
-    let mime = infer_mime_type(ext);
+    let inferred_mime = infer_mime_type(ext);
+    let is_inline_safe = INLINE_SAFE_ATTACHMENT_MIMES
+        .iter()
+        .any(|m| inferred_mime.eq_ignore_ascii_case(m));
+    let final_mime = if is_inline_safe {
+        inferred_mime.as_str()
+    } else {
+        "application/octet-stream"
+    };
+    let disposition = if is_inline_safe {
+        "inline".to_string()
+    } else {
+        build_attachment_content_disposition(&filename)
+    };
 
     Response::builder()
         .status(StatusCode::OK)
-        .header(CONTENT_TYPE, mime)
+        .header(CONTENT_TYPE, final_mime)
+        .header("content-disposition", disposition)
+        .header("content-security-policy", "default-src 'none'; sandbox")
         .header(CACHE_CONTROL, "private, max-age=3600")
         .header("x-content-type-options", "nosniff")
         .body(Body::from(bytes))
@@ -2212,9 +2421,11 @@ mod tests {
         let dir = tmp.path().to_path_buf();
         let token = "test-one-time-pair-token-abcdef123456".to_string();
         let (sse_tx, _) = broadcast::channel::<String>(16);
+        let (sse_stop_tx, _) = watch::channel::<bool>(false);
         let ctx = Arc::new(MobileHttpContext {
             inner: Mutex::new(ServerInner {
                 running: true,
+                starting: false,
                 port: 21890,
                 auto_stop_minutes: 120,
                 last_activity_at: Some(now_ms()),
@@ -2250,6 +2461,7 @@ mod tests {
             on_docs_update: Arc::new(|| {}),
             on_status_change: Arc::new(|_| {}),
             sse_tx,
+            sse_stop_tx,
         });
         (ctx, token)
     }

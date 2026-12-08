@@ -166,10 +166,7 @@ pub fn setup_tray(app: &AppHandle<tauri::Wry>) -> Result<TrayState, Box<dyn std:
                 let _ = app.emit_to("main", "workspace://open-mobile-modal", ());
             }
             MENU_QUIT => {
-                if let Some(mobile) = app.try_state::<crate::mobile_server::MobileServerState>() {
-                    let _ = mobile.stop();
-                }
-                app.exit(0);
+                crate::request_graceful_exit(app);
             }
             _ => {}
         })

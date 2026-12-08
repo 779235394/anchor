@@ -129,6 +129,56 @@ export function joinDocRelPath(parentDir: string, name: string): string {
   return `${p}/${n}`;
 }
 
+/** 文档或文件夹重命名/移动后同步映射收藏列表 `pinnedDocs`，保持去重与原顺序 */
+export function remapPinnedDocsOnRename(
+  pinnedDocs: string[],
+  oldRelPath: string,
+  newRelPath: string,
+  isDir: boolean,
+): string[] {
+  const oldNorm = normalizeDocRelPath(oldRelPath);
+  const newNorm = normalizeDocRelPath(newRelPath);
+  if (!oldNorm || !newNorm || oldNorm === newNorm || pinnedDocs.length === 0) {
+    return pinnedDocs;
+  }
+  const prefix = `${oldNorm}/`;
+  const next: string[] = [];
+  const seen = new Set<string>();
+  for (const item of pinnedDocs) {
+    const norm = normalizeDocRelPath(item);
+    let mapped = norm;
+    if (norm === oldNorm) {
+      mapped = newNorm;
+    } else if (isDir && norm.startsWith(prefix)) {
+      mapped = `${newNorm}/${norm.slice(prefix.length)}`;
+    }
+    if (mapped && !seen.has(mapped)) {
+      seen.add(mapped);
+      next.push(mapped);
+    }
+  }
+  return next;
+}
+
+/** 文档或文件夹删除后同步清理收藏列表 `pinnedDocs` 中的失效路径 */
+export function prunePinnedDocsOnDelete(
+  pinnedDocs: string[],
+  relPath: string,
+  isDir: boolean,
+): string[] {
+  const targetNorm = normalizeDocRelPath(relPath);
+  if (!targetNorm || pinnedDocs.length === 0) {
+    return pinnedDocs;
+  }
+  const prefix = `${targetNorm}/`;
+  return pinnedDocs.filter((item) => {
+    const norm = normalizeDocRelPath(item);
+    if (norm === targetNorm) return false;
+    if (isDir && norm.startsWith(prefix)) return false;
+    return true;
+  });
+}
+
 function compareNamesNatural(a: string, b: string): number {
   return a.localeCompare(b, undefined, {
     numeric: true,

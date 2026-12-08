@@ -285,17 +285,63 @@ pub fn detect_primary_language(text: &str) -> String {
     "en".to_string()
 }
 
+/// 按阅读顺序（自上而下视觉行聚类，同行自左向右）稳定排序识别行；
+/// 全程仅使用满足严格全序的比较器，彻底杜绝 Rust `driftsort` 违反严格弱序触发崩溃
 pub fn sort_lines_reading_order(lines: &mut [OcrLine]) {
+    if lines.len() <= 1 {
+        return;
+    }
+
+    // 1. 先按中心纵坐标 `cy`（次键 `x`、`y`）执行严格全序排序
     lines.sort_by(|a, b| {
         let a_mid = a.y + a.height / 2.0;
         let b_mid = b.y + b.height / 2.0;
-        let tol = a.height.min(b.height) * 0.45;
-        if (a_mid - b_mid).abs() <= tol {
-            a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal)
-        } else {
-            a.y.partial_cmp(&b.y).unwrap_or(std::cmp::Ordering::Equal)
-        }
+        a_mid
+            .total_cmp(&b_mid)
+            .then_with(|| a.x.total_cmp(&b.x))
+            .then_with(|| a.y.total_cmp(&b.y))
     });
+
+    // 2. 单遍扫描聚成视觉行桶，再对每个行桶内部按 `x` 严格升序排列
+    let mut rows: Vec<Vec<OcrLine>> = Vec::new();
+    let mut row_mids: Vec<f64> = Vec::new();
+    let mut row_heights: Vec<f64> = Vec::new();
+
+    for line in lines.iter().cloned() {
+        let mid = line.y + line.height / 2.0;
+        let line_h = line.height;
+        let fits_last = match (row_mids.last(), row_heights.last()) {
+            (Some(&last_mid), Some(&last_h)) => {
+                let tol = last_h.min(line_h) * 0.45;
+                (mid - last_mid).abs() <= tol
+            }
+            _ => false,
+        };
+        if fits_last {
+            let last_row = rows.last_mut().unwrap();
+            let count = last_row.len() as f64;
+            last_row.push(line);
+            if let Some(m) = row_mids.last_mut() {
+                *m = (*m * count + mid) / (count + 1.0);
+            }
+            if let Some(h) = row_heights.last_mut() {
+                *h = (*h * count + line_h) / (count + 1.0);
+            }
+        } else {
+            row_mids.push(mid);
+            row_heights.push(line_h);
+            rows.push(vec![line]);
+        }
+    }
+
+    let mut out_idx = 0usize;
+    for mut row in rows {
+        row.sort_by(|a, b| a.x.total_cmp(&b.x).then_with(|| a.y.total_cmp(&b.y)));
+        for item in row {
+            lines[out_idx] = item;
+            out_idx += 1;
+        }
+    }
 }
 
 pub fn run_ocr_on_prepared(

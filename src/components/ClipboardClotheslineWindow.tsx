@@ -29,7 +29,11 @@ import {
   type ClipboardItem,
 } from '@/domain/clipboard';
 import type { AccentColor, Lang, ThemeMode } from '@/domain/types';
-import { clipboardApi } from '@/services/clipboard';
+import {
+  clipboardApi,
+  invalidateClipboardAssetUrl,
+  isClipboardAssetCached,
+} from '@/services/clipboard';
 import { screenshotApi } from '@/services/screenshot';
 import { isMacPlatform, storageApi } from '@/services/storage';
 
@@ -249,16 +253,54 @@ export const ClipboardClotheslineWindow: React.FC = () => {
     targetScrollXRef.current = Math.max(0, Math.min(maxS, targetScrollXRef.current));
   }, [filteredItems, selectedId, stageWidth, getMaxScroll]);
 
-  // Load thumbnail & source app icon object URLs lazily
+  const assetUrlsRef = useRef<Record<string, string>>(assetUrls);
+  assetUrlsRef.current = assetUrls;
+  const retriedAssetsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    retriedAssetsRef.current.clear();
+  }, [items]);
+
+  /** 卡片缩略图或图标因缓存淘汰加载失败时失效旧 URL 并自动重新拉取一次（单路径最多重试一次防死循环） */
+  const reloadEvictedAsset = useCallback((relPath: string) => {
+    if (retriedAssetsRef.current.has(relPath)) return;
+    retriedAssetsRef.current.add(relPath);
+    invalidateClipboardAssetUrl(relPath);
+    void clipboardApi.readAssetUrl(relPath).then((url) => {
+      if (!url) return;
+      setAssetUrls((prev) => (prev[relPath] === url ? prev : { ...prev, [relPath]: url }));
+    });
+  }, []);
+
+  // 按当前筛选结果与选中视口范围按需懒加载缩略图与来源图标；单次需求量严格小于 LRU 上限且不依赖 assetUrls，杜绝缓存淘汰循环抖动
   useEffect(() => {
     let cancelled = false;
+    const MAX_BATCH_ASSETS = 120;
     const needed = new Set<string>();
-    for (const item of items.slice(0, 60)) {
-      if (item.thumbRelPath && !assetUrls[item.thumbRelPath]) {
-        needed.add(item.thumbRelPath);
+    const currentUrls = assetUrlsRef.current;
+    const selIdx = selectedId ? filteredItems.findIndex((it) => it.id === selectedId) : 0;
+    const centerIdx = selIdx >= 0 ? selIdx : 0;
+    const winStart = Math.max(0, centerIdx - 20);
+    const winEnd = Math.min(filteredItems.length, centerIdx + 28);
+    const candidates = [
+      ...filteredItems.slice(winStart, winEnd),
+      ...filteredItems.slice(0, 16),
+    ];
+
+    for (const item of candidates) {
+      if (needed.size >= MAX_BATCH_ASSETS) break;
+      if (item.thumbRelPath) {
+        const curUrl = currentUrls[item.thumbRelPath];
+        if (!curUrl || !isClipboardAssetCached(item.thumbRelPath, curUrl)) {
+          needed.add(item.thumbRelPath);
+        }
       }
-      if (item.sourceAppIconRelPath && !assetUrls[item.sourceAppIconRelPath]) {
-        needed.add(item.sourceAppIconRelPath);
+      if (needed.size >= MAX_BATCH_ASSETS) break;
+      if (item.sourceAppIconRelPath) {
+        const curIcon = currentUrls[item.sourceAppIconRelPath];
+        if (!curIcon || !isClipboardAssetCached(item.sourceAppIconRelPath, curIcon)) {
+          needed.add(item.sourceAppIconRelPath);
+        }
       }
     }
     if (needed.size === 0) return;
@@ -284,7 +326,7 @@ export const ClipboardClotheslineWindow: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [items, assetUrls]);
+  }, [filteredItems, selectedId]);
 
   // Load full-resolution PNG when inline preview opens on an image
   useEffect(() => {
@@ -1149,6 +1191,11 @@ export const ClipboardClotheslineWindow: React.FC = () => {
                                 alt={item.sourceAppName}
                                 className="w-7 h-7 object-contain"
                                 draggable={false}
+                                onError={() => {
+                                  if (item.sourceAppIconRelPath) {
+                                    reloadEvictedAsset(item.sourceAppIconRelPath);
+                                  }
+                                }}
                               />
                             ) : item.sourceAppId === 'anchor.screenshot' ? (
                               <Camera className="w-4 h-4 text-white" />
@@ -1253,6 +1300,9 @@ export const ClipboardClotheslineWindow: React.FC = () => {
                             alt="clipboard preview"
                             className="max-w-full max-h-full rounded-lg object-contain"
                             draggable={false}
+                            onError={() => {
+                              if (item.thumbRelPath) reloadEvictedAsset(item.thumbRelPath);
+                            }}
                           />
                         ) : (
                           <div className="text-xs opacity-45">{isEn ? 'Loading...' : '加载中...'}</div>

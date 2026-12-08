@@ -309,7 +309,6 @@ impl TunnelHandle {
                 // random *.trycloudflare.com URL so phones don't cache NXDOMAIN on immediate scan.
                 let min_dns_settle = Duration::from_millis(4500);
                 let max_dns_wait = Duration::from_secs(12);
-                let mut warned_timeout = false;
 
                 loop {
                     thread::sleep(Duration::from_millis(350));
@@ -401,7 +400,7 @@ impl TunnelHandle {
                         break;
                     }
 
-                    if !warned_timeout && started.elapsed() >= timeout {
+                    if started.elapsed() >= timeout {
                         let maybe_err = {
                             let mut st = status_c.lock().unwrap();
                             if st.state == "starting" && st.public_url.is_none() {
@@ -416,8 +415,16 @@ impl TunnelHandle {
                             }
                         };
                         if let Some(s) = maybe_err {
-                            warned_timeout = true;
+                            // 超时立即终止僵尸 cloudflared 子进程并退出监控线程，防止孤儿进程滞留后台
+                            stop_c.store(true, Ordering::SeqCst);
+                            if let Ok(mut guard) = child_c.lock() {
+                                if let Some(mut proc) = guard.take() {
+                                    let _ = proc.kill();
+                                    let _ = proc.wait();
+                                }
+                            }
                             cb_c(s);
+                            break;
                         }
                     }
                 }

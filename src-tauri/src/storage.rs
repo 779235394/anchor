@@ -1,15 +1,36 @@
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_SNAPSHOTS: usize = 7;
+
+/// 统一软删除墓碑保留时长（3 天，毫秒），与前端 `TOMBSTONE_TTL_MS` 保持严格一致
+const TOMBSTONE_TTL_MS: i64 = 3 * 24 * 60 * 60 * 1000;
+
+/// 进程级临时文件递增序号，防止同进程多线程并发原子写盘相互踩踏临时文件
+static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// 获取当前 Unix 毫秒时间戳
+fn unix_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+/// 生成进程内唯一的临时文件路径（含 PID 与原子自增序号）
+fn next_temp_path(parent: &Path, file_name: &str) -> PathBuf {
+    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    parent.join(format!(".{}.{}.{}.tmp", file_name, std::process::id(), seq))
+}
 
 fn default_storage_mode() -> String {
     "local".to_string()
@@ -401,15 +422,21 @@ pub fn load_app_config(config_path: &Path, default_data_dir: &Path) -> AppConfig
     cfg
 }
 
+/// 保存应用配置（Unix 平台自动收紧为 `0600` 权限，保护明文 `gitToken` 不被同机其他用户读取）
 pub fn save_app_config(config_path: &Path, config: &AppConfig) -> Result<(), String> {
     let serialized = serde_json::to_string_pretty(config)
         .map_err(|e| format!("Failed to serialize app config: {e}"))?;
-    atomic_write_text(config_path, &(serialized + "\n"))
+    atomic_write_text_inner(config_path, &(serialized + "\n"), true)
 }
 
 /// Atomically writes UTF-8 LF text via temp file -> sync_all -> rename, with backoff retry
 /// for transient cloud-sync file locks (especially OneDrive / Nutstore on Windows).
 pub fn atomic_write_text(target: &Path, content: &str) -> Result<(), String> {
+    atomic_write_text_inner(target, content, false)
+}
+
+/// 原子写入 UTF-8 LF 文本内部实现；当 `owner_only` 为真时在 Unix 下对临时文件与目标文件设置 `0600` 权限
+fn atomic_write_text_inner(target: &Path, content: &str, owner_only: bool) -> Result<(), String> {
     let parent = target
         .parent()
         .ok_or_else(|| format!("Invalid target path: {}", target.display()))?;
@@ -421,11 +448,18 @@ pub fn atomic_write_text(target: &Path, content: &str) -> Result<(), String> {
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| "Invalid filename".to_string())?;
-    let tmp_path = parent.join(format!(".{}.{}.tmp", file_name, std::process::id()));
+    let tmp_path = next_temp_path(parent, file_name);
 
     {
         let mut f = File::create(&tmp_path)
             .map_err(|e| format!("Failed to create temp file {}: {e}", tmp_path.display()))?;
+        #[cfg(unix)]
+        if owner_only {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+        }
+        #[cfg(not(unix))]
+        let _ = owner_only;
         f.write_all(normalized.as_bytes())
             .map_err(|e| format!("Failed to write temp file {}: {e}", tmp_path.display()))?;
         f.sync_all()
@@ -437,7 +471,14 @@ pub fn atomic_write_text(target: &Path, content: &str) -> Result<(), String> {
 
     for attempt in 0..=backoffs.len() {
         match fs::rename(&tmp_path, target) {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                #[cfg(unix)]
+                if owner_only {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(target, fs::Permissions::from_mode(0o600));
+                }
+                return Ok(());
+            }
             Err(e) => {
                 last_err = Some(e);
                 if attempt < backoffs.len() {
@@ -789,21 +830,253 @@ pub fn load_workspace(data_dir: &Path) -> Result<WorkspaceBundle, String> {
     })
 }
 
+/// 提取实体记录中的毫秒时间戳字段（兼容整数与浮点序列化）
+fn extract_timestamp_ms(item: &Value, field: &str) -> Option<i64> {
+    let val = item.get(field)?;
+    if let Some(n) = val.as_i64() {
+        return Some(n);
+    }
+    if let Some(u) = val.as_u64() {
+        return i64::try_from(u).ok();
+    }
+    val.as_f64().map(|f| f as i64)
+}
+
+/// 判断软删除记录是否已超过 3 天墓碑保留期
+fn is_expired_tombstone(item: &Value, now_ms: i64) -> bool {
+    match extract_timestamp_ms(item, "deletedAt") {
+        Some(deleted_at) if deleted_at > 0 => now_ms.saturating_sub(deleted_at) > TOMBSTONE_TTL_MS,
+        _ => false,
+    }
+}
+
+/// 判断分片名是否为支持按 `id` 做记录级 LWW 合并的实体数组分片
+fn is_mergeable_array_shard(shard: &str) -> bool {
+    matches!(shard, "tasks" | "projects" | "notes" | "stickies")
+}
+
+/// 将前端传入的实体数组与磁盘已有数组按 `id` 执行记录级 LWW 合并并清理超过 3 天的过期墓碑
+fn merge_array_shard_with_disk(full_path: &Path, incoming: Value) -> Value {
+    let Value::Array(incoming_arr) = incoming else {
+        return incoming;
+    };
+
+    let existing_arr = fs::read_to_string(full_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|val| match val {
+            Value::Array(arr) => Some(arr),
+            _ => None,
+        })
+        .unwrap_or_default();
+
+    let mut disk_map: HashMap<String, Value> = HashMap::new();
+    let mut disk_order: Vec<String> = Vec::new();
+    for item in existing_arr {
+        if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+            if !id.is_empty() {
+                if !disk_map.contains_key(id) {
+                    disk_order.push(id.to_string());
+                }
+                disk_map.insert(id.to_string(), item);
+            }
+        }
+    }
+
+    let now_ms = unix_millis();
+    let mut result: Vec<Value> = Vec::with_capacity(incoming_arr.len().max(disk_map.len()));
+    let mut seen: HashSet<String> = HashSet::new();
+
+    for inc in incoming_arr {
+        let Some(id) = inc
+            .get("id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+        else {
+            if !is_expired_tombstone(&inc, now_ms) {
+                result.push(inc);
+            }
+            continue;
+        };
+
+        let chosen = if let Some(cur) = disk_map.get(&id) {
+            let inc_ts = extract_timestamp_ms(&inc, "updatedAt").unwrap_or(0);
+            let cur_ts = extract_timestamp_ms(cur, "updatedAt").unwrap_or(0);
+            if inc_ts > cur_ts {
+                inc
+            } else if cur_ts > inc_ts {
+                cur.clone()
+            } else {
+                // 同毫秒时间戳冲突时按软删除墓碑优先，避免并发删除被旧状态覆盖复活，其余情况以传入值为准
+                let cur_deleted = extract_timestamp_ms(cur, "deletedAt").is_some_and(|ts| ts > 0);
+                let inc_deleted = extract_timestamp_ms(&inc, "deletedAt").is_some_and(|ts| ts > 0);
+                if cur_deleted && !inc_deleted {
+                    cur.clone()
+                } else {
+                    inc
+                }
+            }
+        } else {
+            inc
+        };
+
+        seen.insert(id);
+        if !is_expired_tombstone(&chosen, now_ms) {
+            result.push(chosen);
+        }
+    }
+
+    // 保留仅存在于磁盘上的记录（如移动端、便签或快捷小窗刚并发写入的新条目）
+    for id in disk_order {
+        if seen.contains(&id) {
+            continue;
+        }
+        if let Some(item) = disk_map.remove(&id) {
+            if !is_expired_tombstone(&item, now_ms) {
+                result.push(item);
+            }
+        }
+    }
+
+    Value::Array(result)
+}
+
+/// 合并 `meta.json` 对象，避免旧快照覆盖更新的 `docOrder` 或 `lastOpenDate`
+fn merge_meta_shard_with_disk(full_path: &Path, incoming: Value) -> Value {
+    let Value::Object(mut inc_obj) = incoming else {
+        return incoming;
+    };
+    let existing = fs::read_to_string(full_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+    let Some(Value::Object(cur_obj)) = existing else {
+        return Value::Object(inc_obj);
+    };
+
+    let inc_order_ts = inc_obj
+        .get("docOrderUpdatedAt")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let cur_order_ts = cur_obj
+        .get("docOrderUpdatedAt")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    if cur_order_ts > inc_order_ts {
+        if let Some(doc_order) = cur_obj.get("docOrder") {
+            inc_obj.insert("docOrder".to_string(), doc_order.clone());
+        }
+        inc_obj.insert("docOrderUpdatedAt".to_string(), json!(cur_order_ts));
+    }
+
+    if let (Some(cur_date), Some(inc_date)) = (
+        cur_obj.get("lastOpenDate").and_then(|v| v.as_str()),
+        inc_obj.get("lastOpenDate").and_then(|v| v.as_str()),
+    ) {
+        if cur_date > inc_date {
+            inc_obj.insert("lastOpenDate".to_string(), json!(cur_date));
+        }
+    }
+
+    Value::Object(inc_obj)
+}
+
+/// 保存数据分片（默认执行磁盘记录级 LWW 合并与 3 天墓碑清理）
+#[allow(dead_code)]
 pub fn save_shard(
     data_dir: &Path,
     shard: &str,
     payload_json: &str,
     tracker: &SelfWriteTracker,
 ) -> Result<SaveResult, String> {
+    save_shard_with_options(data_dir, shard, payload_json, tracker, false)
+}
+
+/// 保存数据分片（支持通过 `replace = true` 显式全量覆盖，用于备份覆盖导入场景）
+pub fn save_shard_with_options(
+    data_dir: &Path,
+    shard: &str,
+    payload_json: &str,
+    tracker: &SelfWriteTracker,
+    replace: bool,
+) -> Result<SaveResult, String> {
     let rel_path = shard_to_rel_path(shard)?;
     let parsed: Value = serde_json::from_str(payload_json)
         .map_err(|e| format!("Invalid JSON payload for shard {shard}: {e}"))?;
-    let pretty = serde_json::to_string_pretty(&parsed)
-        .map_err(|e| format!("Failed to format JSON for shard {shard}: {e}"))?;
 
     let _ = ensure_daily_snapshot(data_dir);
 
     let full_path = data_dir.join(rel_path);
+    let final_val = if replace {
+        parsed
+    } else if is_mergeable_array_shard(shard) {
+        merge_array_shard_with_disk(&full_path, parsed)
+    } else if shard == "meta" {
+        merge_meta_shard_with_disk(&full_path, parsed)
+    } else {
+        parsed
+    };
+
+    let pretty = serde_json::to_string_pretty(&final_val)
+        .map_err(|e| format!("Failed to format JSON for shard {shard}: {e}"))?;
+
+    tracker.record(&full_path);
+    atomic_write_text(&full_path, &(pretty + "\n"))?;
+    tracker.record(&full_path);
+
+    Ok(SaveResult {
+        shard: shard.to_string(),
+        saved_at: unix_secs(),
+    })
+}
+
+/// 向 `tasks` 或 `notes` 分片原子前插单条记录（供快捷记录浮窗持统一写锁调用，防止多窗覆写）
+pub fn append_shard_item(
+    data_dir: &Path,
+    shard: &str,
+    item_json: &str,
+    tracker: &SelfWriteTracker,
+) -> Result<SaveResult, String> {
+    if shard != "tasks" && shard != "notes" {
+        return Err(format!("Unsupported quick capture shard: {shard}"));
+    }
+    let rel_path = shard_to_rel_path(shard)?;
+    let incoming: Value = serde_json::from_str(item_json)
+        .map_err(|e| format!("Invalid quick capture item JSON: {e}"))?;
+    let incoming_id = incoming
+        .get("id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Quick capture item missing valid id".to_string())?
+        .to_string();
+
+    let _ = ensure_daily_snapshot(data_dir);
+    let full_path = data_dir.join(rel_path);
+
+    let existing_arr = fs::read_to_string(&full_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|val| match val {
+            Value::Array(arr) => Some(arr),
+            _ => None,
+        })
+        .unwrap_or_default();
+
+    let now_ms = unix_millis();
+    let mut next_arr: Vec<Value> = Vec::with_capacity(existing_arr.len() + 1);
+    next_arr.push(incoming);
+    for item in existing_arr {
+        let same_id = item
+            .get("id")
+            .and_then(|v| v.as_str())
+            .is_some_and(|id| id == incoming_id);
+        if !same_id && !is_expired_tombstone(&item, now_ms) {
+            next_arr.push(item);
+        }
+    }
+
+    let pretty = serde_json::to_string_pretty(&Value::Array(next_arr))
+        .map_err(|e| format!("Failed to format JSON for shard {shard}: {e}"))?;
     tracker.record(&full_path);
     atomic_write_text(&full_path, &(pretty + "\n"))?;
     tracker.record(&full_path);
@@ -825,6 +1098,45 @@ pub fn export_markdown_report(
     let path = data_dir.join("reports").join(format!("{week_key}.md"));
     atomic_write_text(&path, content)?;
     Ok(path.to_string_lossy().to_string())
+}
+
+/// 递归复制目录（跳过符号链接与临时 `.tmp` 文件），用于完整迁移知识库 `docs/` 与复盘 `reports/`
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    if !src.is_dir() {
+        return Ok(());
+    }
+    fs::create_dir_all(dst)
+        .map_err(|e| format!("Failed to create directory {}: {e}", dst.display()))?;
+    let entries = fs::read_dir(src)
+        .map_err(|e| format!("Failed to read directory {}: {e}", src.display()))?;
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if fname.ends_with(".tmp") || fname == ".DS_Store" || fname == "Thumbs.db" {
+            continue;
+        }
+        let target = dst.join(fname);
+        if ft.is_dir() {
+            copy_dir_recursive(&path, &target)?;
+        } else if ft.is_file() {
+            fs::copy(&path, &target).map_err(|e| {
+                format!(
+                    "Failed to copy {} to {}: {e}",
+                    path.display(),
+                    target.display()
+                )
+            })?;
+        }
+    }
+    Ok(())
 }
 
 pub fn copy_workspace_files(src_dir: &Path, dst_dir: &Path) -> Result<(), String> {
@@ -886,6 +1198,10 @@ pub fn copy_workspace_files(src_dir: &Path, dst_dir: &Path) -> Result<(), String
         }
     }
 
+    // 同步完整拷贝知识库（docs/）与导出的复盘报告（reports/）
+    copy_dir_recursive(&src_dir.join("docs"), &dst_dir.join("docs"))?;
+    copy_dir_recursive(&src_dir.join("reports"), &dst_dir.join("reports"))?;
+
     Ok(())
 }
 
@@ -913,6 +1229,7 @@ pub fn infer_mime_type(ext: &str) -> String {
         "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif",
         "webp" => "image/webp",
+        "avif" => "image/avif",
         "svg" => "image/svg+xml",
         "bmp" => "image/bmp",
         "heic" => "image/heic",
@@ -969,7 +1286,7 @@ fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), String> {
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| "Invalid filename".to_string())?;
-    let tmp_path = parent.join(format!(".{}.{}.tmp", file_name, std::process::id()));
+    let tmp_path = next_temp_path(parent, file_name);
 
     {
         let mut f = File::create(&tmp_path)
@@ -1168,8 +1485,35 @@ pub fn read_attachment_data_url(data_dir: &Path, rel_path: &str) -> Result<Strin
     Ok(format!("data:{mime};base64,{}", encode_base64(&bytes)))
 }
 
+/// 删除附件文件前先统一校验磁盘活跃任务/灵感/分配分片与 `<dataDir>/docs/**/*.md` 引用；若仍被任一处引用则安全跳过
 pub fn delete_attachment_file(data_dir: &Path, rel_path: &str) -> Result<(), String> {
     let full = resolve_attachment_path(data_dir, rel_path)?;
+    for shard_file in ["tasks.json", "assignments.json", "notes.json"] {
+        let p = data_dir.join(shard_file);
+        if let Ok(raw) = fs::read_to_string(&p) {
+            if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&raw) {
+                for item in items {
+                    let deleted = extract_timestamp_ms(&item, "deletedAt")
+                        .is_some_and(|ts| ts > 0);
+                    if deleted {
+                        continue;
+                    }
+                    if let Some(Value::Array(atts)) = item.get("attachments") {
+                        for att in atts {
+                            if att.get("relPath").and_then(|v| v.as_str()) == Some(rel_path) {
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut doc_refs = HashSet::<String>::new();
+    collect_doc_attachment_refs(&data_dir.join("docs"), &mut doc_refs);
+    if doc_refs.contains(rel_path) {
+        return Ok(());
+    }
     if full.is_file() {
         fs::remove_file(&full)
             .map_err(|e| format!("Failed to delete attachment {}: {e}", full.display()))?;

@@ -15,18 +15,29 @@ export function mergeMobileShardItems<T extends BaseEntity>(
   next.forEach((item, idx) => indexById.set(item.id, idx));
 
   const prepends: T[] = [];
+  // 记录同一批次中新增记录在 `prepends` 数组中的下标，防止批内同编号更新丢失后到记录
+  const prependIndexById = new Map<string, number>();
+
   for (const raw of incoming) {
     const item = normalize ? normalize(raw) : raw;
     if (!item || !item.id) continue;
-    const idx = indexById.get(item.id);
-    if (idx === undefined) {
-      prepends.push(item);
-      indexById.set(item.id, -1);
-    } else if (idx >= 0) {
-      const prev = next[idx];
+    const existingIdx = indexById.get(item.id);
+    if (existingIdx !== undefined) {
+      const prev = next[existingIdx];
       if ((item.updatedAt || 0) >= (prev.updatedAt || 0)) {
-        next[idx] = item;
+        next[existingIdx] = item;
       }
+      continue;
+    }
+    const prependIdx = prependIndexById.get(item.id);
+    if (prependIdx !== undefined) {
+      const prev = prepends[prependIdx];
+      if ((item.updatedAt || 0) >= (prev.updatedAt || 0)) {
+        prepends[prependIdx] = item;
+      }
+    } else {
+      prependIndexById.set(item.id, prepends.length);
+      prepends.push(item);
     }
   }
 
@@ -119,7 +130,8 @@ export function toggleCheckboxInMarkdown(markdown: string, targetIndex: number):
     }
     if (inFence) continue;
 
-    const m = /^(\s*(?:[-*+]|\d+\.)\s+\[)([ xX])(\]\s*.*)$/.exec(line);
+    // 与 `markdownToHtml` 中的 `matchListLine` 保持严格一致，确保勾选序号与渲染复选框 1:1 对应
+    const m = /^(\s*[-*]\s+\[)([ xX])(\](?:\s+.*|\s*))$/.exec(line);
     if (m) {
       if (count === targetIndex) {
         const nextMark = m[2] === ' ' ? 'x' : ' ';

@@ -240,7 +240,8 @@ export interface WorkspaceLoadResult {
   warnings: string[];
 }
 
-export const TOMBSTONE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+/** 统一软删除墓碑保留时长（3 天），到期后在写盘与合并阶段自动彻底清理 */
+export const TOMBSTONE_TTL_MS = 3 * 24 * 60 * 60 * 1000;
 
 export function createId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {

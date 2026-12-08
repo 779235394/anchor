@@ -375,13 +375,14 @@ export function markdownToHtml(md: string, opts?: MarkdownRenderOptions): string
       }
     }
 
-    // Heading (#, ##, ###)
-    const headingMatch = line.match(/^(#{1,3})\s+(.+)$/);
-    if (headingMatch) {
+    // Heading (#, ##, ###；允许空标题如 "## " 正常推进索引，避免死循环)
+    const headingMatch = line.match(/^(#{1,3})(?:\s+(.*))?$/);
+    if (headingMatch && (headingMatch[2] !== undefined || line.trim() === headingMatch[1])) {
       const level = headingMatch[1].length;
       const idAttr = opts?.addHeadingIds ? ` id="doc-heading-${headingIdx}"` : '';
       headingIdx += 1;
-      out.push(`<h${level}${idAttr}>${renderInlineMarkdown(headingMatch[2], opts)}</h${level}>`);
+      const headingText = (headingMatch[2] ?? '').trim();
+      out.push(`<h${level}${idAttr}>${renderInlineMarkdown(headingText, opts)}</h${level}>`);
       i += 1;
       continue;
     }
@@ -408,17 +409,23 @@ export function markdownToHtml(md: string, opts?: MarkdownRenderOptions): string
     }
 
     // Paragraph (group consecutive plain text lines until blank line or block syntax)
+    const startIdx = i;
     const paraLines: string[] = [];
     while (
       i < lines.length &&
       lines[i].trim() !== '' &&
       !/^```/.test(lines[i].trim()) &&
-      !/^(#{1,3})\s+/.test(lines[i]) &&
+      !/^(#{1,3})(?:\s+|$)/.test(lines[i]) &&
       !/^>\s?/.test(lines[i]) &&
       !matchListLine(lines[i]) &&
       !isHorizontalRuleLine(lines[i]) &&
       !(lines[i].includes('|') && i + 1 < lines.length && isTableSeparatorLine(lines[i + 1]))
     ) {
+      paraLines.push(renderInlineMarkdown(lines[i], opts));
+      i += 1;
+    }
+    // 严格进展守卫：若未匹配任何块级规则且段落未消费任何行，强制按普通文本消费当前行防止死循环
+    if (i === startIdx) {
       paraLines.push(renderInlineMarkdown(lines[i], opts));
       i += 1;
     }
@@ -791,16 +798,23 @@ export function markdownToPlainText(md: string): string {
 }
 
 /**
- * Toggles the N-th (0-based) Markdown task list checkbox (`- [ ]` <-> `- [x]`) in place.
+ * Toggles the N-th (0-based) Markdown task list checkbox (`- [ ]` <-> `- [x]`) in place,
+ * skipping lines inside fenced code blocks to stay aligned with `markdownToHtml`.
  */
 export function toggleMarkdownTaskItem(md: string, targetIndex: number): string {
   if (targetIndex < 0 || !md) return md;
   let seen = 0;
+  let inFence = false;
   return md
     .replace(/\r\n?/g, '\n')
     .split('\n')
     .map((line) => {
-      const m = line.match(/^(\s*[-*]\s+\[)([ xX])(\].*)$/);
+      if (/^\s*(```|~~~)/.test(line)) {
+        inFence = !inFence;
+        return line;
+      }
+      if (inFence) return line;
+      const m = line.match(/^(\s*[-*]\s+\[)([ xX])(\](?:\s+.*|\s*))$/);
       if (!m) return line;
       if (seen === targetIndex) {
         seen += 1;

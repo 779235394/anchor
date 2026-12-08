@@ -11,7 +11,8 @@ use objc2_foundation::{NSData, NSDictionary, NSString};
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::Mutex;
+use std::sync::{mpsc, Mutex};
+use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tauri_nspanel::{tauri_panel, ManagerExt, PanelHandle, PanelLevel, WebviewWindowExt};
 
@@ -86,6 +87,34 @@ pub fn reactivate_target(pid: isize) {
     }
 }
 
+/// 在主线程上顺序隐藏晾衣绳浮窗并激活先前外部应用，消除后台线程切焦点竞态
+pub fn hide_and_reactivate_target(app: &AppHandle, pid: isize) {
+    let app_c = app.clone();
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let _ = app.run_on_main_thread(move || {
+        if let Ok(panel) = app_c.get_webview_panel(CLIPBOARD_WINDOW_LABEL) {
+            panel.hide();
+        } else if let Some(win) = app_c.get_webview_window(CLIPBOARD_WINDOW_LABEL) {
+            let _ = win.hide();
+        }
+        reactivate_target(pid);
+        let _ = done_tx.send(());
+    });
+    let _ = done_rx.recv_timeout(Duration::from_millis(200));
+}
+
+/// 检查指定 PID 的应用当前是否已确实成为 macOS 前台活动应用
+pub fn is_target_frontmost(pid: isize) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    objc2::rc::autoreleasepool(|_| {
+        let ws = NSWorkspace::sharedWorkspace();
+        ws.frontmostApplication()
+            .is_some_and(|app| app.processIdentifier() == pid as i32)
+    })
+}
+
 pub fn simulate_paste_shortcut() -> Result<(), String> {
     unsafe {
         let down = CGEventCreateKeyboardEvent(ptr::null(), K_VK_ANSI_V, true);
@@ -108,11 +137,38 @@ pub fn simulate_paste_shortcut() -> Result<(), String> {
     Ok(())
 }
 
-fn capture_frontmost_app_meta() -> SourceAppMeta {
+/// 在主线程安全提取指定 PID 应用图标并转换为 PNG 字节，避免后台线程调用 AppKit `NSImage::TIFFRepresentation()`
+fn extract_app_icon_png_on_main(app: &AppHandle, pid: i32) -> Option<Vec<u8>> {
+    if pid <= 0 {
+        return None;
+    }
+    let (tx, rx) = mpsc::channel::<Option<Vec<u8>>>();
+    let scheduled = app.run_on_main_thread(move || {
+        let png = objc2::rc::autoreleasepool(|_| {
+            let running = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)?;
+            let img = running.icon()?;
+            let tiff_data = img.TIFFRepresentation()?;
+            let rep = NSBitmapImageRep::imageRepWithData(&tiff_data)?;
+            let empty_props = NSDictionary::new();
+            let png_data = unsafe {
+                rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &empty_props)
+            }?;
+            Some(png_data.to_vec())
+        });
+        let _ = tx.send(png);
+    });
+    if scheduled.is_err() {
+        return None;
+    }
+    rx.recv_timeout(Duration::from_millis(500)).ok().flatten()
+}
+
+fn capture_frontmost_app_meta(app_handle: &AppHandle) -> SourceAppMeta {
     let ws = NSWorkspace::sharedWorkspace();
     let Some(app) = ws.frontmostApplication() else {
         return SourceAppMeta::unknown();
     };
+    let pid = app.processIdentifier();
     let app_id = app
         .bundleIdentifier()
         .map(|s| s.to_string())
@@ -130,15 +186,7 @@ fn capture_frontmost_app_meta() -> SourceAppMeta {
     };
 
     let icon_png = if should_extract_icon {
-        app.icon().and_then(|img| {
-            let tiff_data = img.TIFFRepresentation()?;
-            let rep = NSBitmapImageRep::imageRepWithData(&tiff_data)?;
-            let empty_props = NSDictionary::new();
-            let png_data = unsafe {
-                rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &empty_props)
-            }?;
-            Some(png_data.to_vec())
-        })
+        extract_app_icon_png_on_main(app_handle, pid)
     } else {
         None
     };
@@ -151,7 +199,11 @@ fn capture_frontmost_app_meta() -> SourceAppMeta {
     }
 }
 
-pub fn read_system_clipboard() -> ClipboardPayload {
+pub fn read_system_clipboard(app_handle: &AppHandle) -> ClipboardPayload {
+    objc2::rc::autoreleasepool(|_| read_system_clipboard_inner(app_handle))
+}
+
+fn read_system_clipboard_inner(app_handle: &AppHandle) -> ClipboardPayload {
     let pb = NSPasteboard::generalPasteboard();
     let Some(types) = pb.types() else {
         return ClipboardPayload::Empty;
@@ -179,7 +231,7 @@ pub fn read_system_clipboard() -> ClipboardPayload {
         return ClipboardPayload::Skipped;
     }
 
-    let source = capture_frontmost_app_meta();
+    let source = capture_frontmost_app_meta(app_handle);
 
     // 3. Image payload (PNG first, fallback to TIFF -> PNG)
     unsafe {
@@ -222,27 +274,31 @@ pub fn read_system_clipboard() -> ClipboardPayload {
 }
 
 pub fn write_text_to_clipboard(text: &str) -> Result<(), String> {
-    let pb = NSPasteboard::generalPasteboard();
-    pb.clearContents();
-    let ns_text: Retained<NSString> = NSString::from_str(text);
-    let ok = unsafe { pb.setString_forType(&ns_text, NSPasteboardTypeString) };
-    if ok {
-        Ok(())
-    } else {
-        Err("写入 macOS 剪贴板文本失败".to_string())
-    }
+    objc2::rc::autoreleasepool(|_| {
+        let pb = NSPasteboard::generalPasteboard();
+        pb.clearContents();
+        let ns_text: Retained<NSString> = NSString::from_str(text);
+        let ok = unsafe { pb.setString_forType(&ns_text, NSPasteboardTypeString) };
+        if ok {
+            Ok(())
+        } else {
+            Err("写入 macOS 剪贴板文本失败".to_string())
+        }
+    })
 }
 
 pub fn write_png_to_clipboard(png_bytes: &[u8]) -> Result<(), String> {
-    let pb = NSPasteboard::generalPasteboard();
-    pb.clearContents();
-    let ns_data: Retained<NSData> = NSData::with_bytes(png_bytes);
-    let ok = unsafe { pb.setData_forType(Some(&ns_data), NSPasteboardTypePNG) };
-    if ok {
-        Ok(())
-    } else {
-        Err("写入 macOS 剪贴板图片失败".to_string())
-    }
+    objc2::rc::autoreleasepool(|_| {
+        let pb = NSPasteboard::generalPasteboard();
+        pb.clearContents();
+        let ns_data: Retained<NSData> = NSData::with_bytes(png_bytes);
+        let ok = unsafe { pb.setData_forType(Some(&ns_data), NSPasteboardTypePNG) };
+        if ok {
+            Ok(())
+        } else {
+            Err("写入 macOS 剪贴板图片失败".to_string())
+        }
+    })
 }
 
 // ==================== TOP-OF-SCREEN CLOTHESLINE NSPanel ====================

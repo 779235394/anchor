@@ -64,15 +64,18 @@ use sticky::{
     open_new_draft_sticky_window, open_sticky_window, sticky_id_from_label,
     update_sticky_pinned_in_file, upsert_sticky_in_file, StickyBounds, StickyState,
 };
+use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
 use storage::{
-    cleanup_orphan_attachments, copy_workspace_files, delete_attachment_file, derive_sibling_dir,
-    export_markdown_report, import_attachment_file, list_snapshots, load_app_config,
-    load_workspace, read_attachment_data_url, resolve_attachment_path, restore_snapshot,
-    save_app_config, save_attachment_bytes, save_shard, try_import_local_path, AppConfig,
-    OrphanCleanupResult, SaveResult, SelfWriteTracker, SnapshotInfo, StoredAttachmentMeta,
-    SwitchStorageModeResult, WorkspaceBundle,
+    append_shard_item, cleanup_orphan_attachments, copy_workspace_files, delete_attachment_file,
+    derive_sibling_dir, export_markdown_report, import_attachment_file, list_snapshots,
+    load_app_config, load_workspace, read_attachment_data_url, resolve_attachment_path,
+    restore_snapshot, save_app_config, save_attachment_bytes, save_shard_with_options,
+    try_import_local_path, AppConfig, OrphanCleanupResult, SaveResult, SelfWriteTracker,
+    SnapshotInfo, StoredAttachmentMeta, SwitchStorageModeResult, WorkspaceBundle,
 };
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 use tauri_plugin_autostart::MacosLauncher;
@@ -83,6 +86,121 @@ use mobile_server::{
 };
 use tray::{setup_tray, update_tray_badge, update_tray_mobile_status};
 use watcher::{start_watcher, WatcherState};
+
+struct ExitFlushSession {
+    request_id: String,
+    expected_windows: HashSet<String>,
+    acked_windows: HashSet<String>,
+    done_tx: Option<mpsc::Sender<()>>,
+}
+
+/// 退出前刷盘协调器：在托盘退出或主窗真正关闭前协调主窗口与全部桌面便签窗口落盘内存草稿
+struct ExitFlushCoordinator {
+    exiting: AtomicBool,
+    seq: AtomicU64,
+    active: Mutex<Option<ExitFlushSession>>,
+}
+
+impl ExitFlushCoordinator {
+    fn new() -> Self {
+        Self {
+            exiting: AtomicBool::new(false),
+            seq: AtomicU64::new(1),
+            active: Mutex::new(None),
+        }
+    }
+
+    fn acknowledge(&self, request_id: &str, window_label: &str) {
+        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(session) = guard.as_mut() else {
+            return;
+        };
+        if session.request_id != request_id {
+            return;
+        }
+        session.acked_windows.insert(window_label.to_string());
+        if session
+            .expected_windows
+            .iter()
+            .all(|w| session.acked_windows.contains(w))
+        {
+            if let Some(tx) = session.done_tx.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+}
+
+/// 发起优雅退出：先通知主窗口与已开便签窗口刷盘（带 1500ms 硬超时防卡死），完成后再停服退出
+pub fn request_graceful_exit(app: &AppHandle) {
+    let Some(coord) = app.try_state::<Arc<ExitFlushCoordinator>>() else {
+        if let Some(mobile) = app.try_state::<MobileServerState>() {
+            let _ = mobile.stop();
+        }
+        app.exit(0);
+        return;
+    };
+    if coord
+        .exiting
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+
+    let mut targets: HashSet<String> = HashSet::new();
+    if app.get_webview_window("main").is_some() {
+        targets.insert("main".to_string());
+    }
+    for (label, _) in app.webview_windows() {
+        if sticky_id_from_label(&label).is_some() {
+            targets.insert(label);
+        }
+    }
+
+    if targets.is_empty() {
+        if let Some(mobile) = app.try_state::<MobileServerState>() {
+            let _ = mobile.stop();
+        }
+        app.exit(0);
+        return;
+    }
+
+    let request_id = format!("exit-{}", coord.seq.fetch_add(1, Ordering::Relaxed));
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    {
+        let mut guard = coord.active.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(ExitFlushSession {
+            request_id: request_id.clone(),
+            expected_windows: targets.clone(),
+            acked_windows: HashSet::new(),
+            done_tx: Some(done_tx),
+        });
+    }
+
+    for label in &targets {
+        let _ = app.emit_to(label.as_str(), "workspace://flush-before-exit", request_id.clone());
+    }
+
+    let app_handle = app.clone();
+    std::thread::spawn(move || {
+        let _ = done_rx.recv_timeout(Duration::from_millis(1500));
+        if let Some(mobile) = app_handle.try_state::<MobileServerState>() {
+            let _ = mobile.stop();
+        }
+        app_handle.exit(0);
+    });
+}
+
+/// 供主窗口与桌面便签汇报退出前刷盘完成
+#[tauri::command]
+fn confirm_flush_before_exit_cmd(
+    request_id: String,
+    window_label: String,
+    coordinator: State<'_, Arc<ExitFlushCoordinator>>,
+) {
+    coordinator.acknowledge(&request_id, &window_label);
+}
 
 struct AppRuntime {
     config_path: PathBuf,
@@ -294,18 +412,47 @@ fn load_workspace_cmd(state: State<'_, AppRuntime>) -> Result<WorkspaceBundle, S
     load_workspace(&dir)
 }
 
+/// 保存工作区数据分片；默认与磁盘记录做 LWW 合并并清理 3 天过期墓碑，`replace = Some(true)` 时执行全量覆盖
 #[tauri::command]
 fn save_shard_cmd(
     app: AppHandle,
     shard: String,
     payload_json: String,
+    replace: Option<bool>,
     state: State<'_, AppRuntime>,
 ) -> Result<SaveResult, String> {
     let dir = current_data_dir(&state);
     let res = {
         let _guard = state.shard_lock.lock().unwrap();
-        save_shard(&dir, &shard, &payload_json, &state.tracker)?
+        save_shard_with_options(
+            &dir,
+            &shard,
+            &payload_json,
+            &state.tracker,
+            replace.unwrap_or(false),
+        )?
     };
+    if let Some(mobile) = app.try_state::<MobileServerState>() {
+        mobile.broadcast_external_change(&shard);
+    }
+    Ok(res)
+}
+
+/// 快捷记录浮窗原子追加单条待办或灵感（后端持统一写锁读盘前插，避免多窗口整片覆写）
+#[tauri::command]
+fn append_quick_capture_item_cmd(
+    app: AppHandle,
+    shard: String,
+    item_json: String,
+    state: State<'_, AppRuntime>,
+) -> Result<SaveResult, String> {
+    let dir = current_data_dir(&state);
+    let res = {
+        let _guard = state.shard_lock.lock().unwrap();
+        append_shard_item(&dir, &shard, &item_json, &state.tracker)?
+    };
+    let kind = if shard == "notes" { "note" } else { "task" };
+    let _ = app.emit_to("main", "workspace://quick-capture-saved", kind.to_string());
     if let Some(mobile) = app.try_state::<MobileServerState>() {
         mobile.broadcast_external_change(&shard);
     }
@@ -762,6 +909,18 @@ fn update_clipboard_shortcut_cmd(
     guard.clipboard_shortcut = trimmed;
     guard.clipboard_enabled = enabled;
     save_app_config(&state.config_path, &guard)?;
+    // 同步剪贴板运行态策略，确保关闭总开关后后台监听线程立即停止采集
+    if let Some(cb) = app.try_state::<Arc<ClipboardRuntime>>() {
+        cb.sync_policy(
+            &app,
+            ClipboardPolicy {
+                enabled: guard.clipboard_enabled,
+                retention: guard.clipboard_retention.clone(),
+                max_size_mb: guard.clipboard_max_size_mb,
+                ignored_apps: guard.clipboard_ignored_apps.clone(),
+            },
+        );
+    }
     Ok(guard.clone())
 }
 
@@ -911,12 +1070,16 @@ fn cancel_translation_download_cmd(
     tr.cancel_download(&lang);
 }
 
+/// 删除本地翻译语言包并向所有窗口广播缓存驱逐事件（通知截图窗口清理工作线程模型缓存）
 #[tauri::command]
 fn delete_translation_lang_pack_cmd(
+    app: AppHandle,
     lang: String,
     tr: State<'_, Arc<TranslateRuntime>>,
 ) -> Result<(), String> {
-    tr.delete_lang_pack(&lang)
+    tr.delete_lang_pack(&lang)?;
+    let _ = app.emit("translate://pack-changed", lang);
+    Ok(())
 }
 
 #[tauri::command]
@@ -1284,12 +1447,14 @@ fn open_external_url_cmd(app: AppHandle, url: String) -> Result<(), String> {
         .map_err(|e| format!("Failed to open URL: {e}"))
 }
 
+/// 删除未再被知识库引用的附件物理文件（持统一写锁校验，避免与写盘竞态）
 #[tauri::command]
 fn delete_attachment_file_cmd(
     rel_path: String,
     state: State<'_, AppRuntime>,
 ) -> Result<(), String> {
     let dir = current_data_dir(&state);
+    let _guard = state.shard_lock.lock().unwrap();
     delete_attachment_file(&dir, &rel_path)
 }
 
@@ -1354,6 +1519,7 @@ async fn git_clone_into_dir_cmd(
     state: State<'_, AppRuntime>,
     watcher_state: State<'_, WatcherState>,
 ) -> Result<WorkspaceBundle, String> {
+    let prev_dir = current_data_dir(&state);
     let target = PathBuf::from(target_dir.trim());
     let st = git_clone_into_dir(&remote_url, &target, &branch, &auth)?;
     {
@@ -1375,17 +1541,33 @@ async fn git_clone_into_dir_cmd(
         save_app_config(&state.config_path, &cfg)?;
     }
     if let Ok(mut w_guard) = watcher_state.0.lock() {
-        *w_guard = start_watcher(app, target.clone(), state.tracker.clone()).ok();
+        *w_guard = start_watcher(app.clone(), target.clone(), state.tracker.clone()).ok();
+    }
+    close_all_sticky_windows(&app, Some(&prev_dir), Some(&state.tracker));
+    if let Some(mobile) = app.try_state::<MobileServerState>() {
+        mobile.broadcast_external_change("workspace-switched");
     }
     load_workspace(&target)
 }
 
 #[tauri::command]
-async fn git_pull_prepare_cmd(state: State<'_, AppRuntime>) -> Result<GitPullResult, String> {
+async fn git_pull_prepare_cmd(
+    app: AppHandle,
+    state: State<'_, AppRuntime>,
+) -> Result<GitPullResult, String> {
     ensure_git_mode(&state)?;
     let dir = current_data_dir(&state);
     let (branch, auth) = current_git_auth(&state);
-    git_pull_prepare(&dir, &branch, &auth, &state.tracker)
+    let res = git_pull_prepare(&dir, &branch, &auth, &state.tracker)?;
+    // 拉取更新或变基冲突恢复文档后，主动通知主窗知识库与移动端刷新目录树和最新内容
+    if res.outcome == "updated" || res.outcome == "semantic_merge" {
+        let _ = app.emit_to("main", "workspace://docs-external-change", ());
+        if let Some(mobile) = app.try_state::<MobileServerState>() {
+            mobile.broadcast_external_change("docs");
+            mobile.broadcast_external_change("workspace-synced");
+        }
+    }
+    Ok(res)
 }
 
 #[tauri::command]
@@ -1683,7 +1865,8 @@ pub fn run() {
                 shard_lock: shard_lock.clone(),
             };
             app.manage(runtime);
-            app.manage(StickyState::new(&config_dir));
+            app.manage(Arc::new(ExitFlushCoordinator::new()));
+            app.manage(StickyState::new(&config_dir, shard_lock.clone()));
 
             // Initialize Mobile Companion HTTP server state (off by default)
             let app_for_dir = app.handle().clone();
@@ -1823,6 +2006,9 @@ pub fn run() {
                 if should_hide {
                     api.prevent_close();
                     let _ = window.hide();
+                } else {
+                    api.prevent_close();
+                    request_graceful_exit(app);
                 }
             }
             _ => {}
@@ -1836,6 +2022,8 @@ pub fn run() {
             open_data_dir,
             load_workspace_cmd,
             save_shard_cmd,
+            append_quick_capture_item_cmd,
+            confirm_flush_before_exit_cmd,
             export_markdown_report_cmd,
             list_snapshots_cmd,
             restore_snapshot_cmd,
@@ -1946,6 +2134,13 @@ pub fn run() {
         .expect("error while building Anchor")
         .run(|app_handle, event| {
             match event {
+                tauri::RunEvent::ExitRequested { api, code, .. } => {
+                    // 拦截 macOS Cmd+Q / 程序坞退出等系统级退出请求（code 为 None），先协调主窗与便签刷盘再调用 app.exit(0)
+                    if code.is_none() && app_handle.try_state::<Arc<ExitFlushCoordinator>>().is_some() {
+                        api.prevent_exit();
+                        request_graceful_exit(app_handle);
+                    }
+                }
                 tauri::RunEvent::Exit => {
                     if let Some(mobile) = app_handle.try_state::<MobileServerState>() {
                         let _ = mobile.stop();

@@ -3,11 +3,14 @@ use crate::storage::{
 };
 use chrono::Local;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -65,6 +68,9 @@ pub struct GitPullResult {
     pub had_conflict: bool,
     pub local_bundle: Option<WorkspaceBundle>,
     pub remote_bundle: Option<WorkspaceBundle>,
+    /// 同步变基冲突时为两端分叉的本地文档生成的冲突副本相对路径列表
+    #[serde(default)]
+    pub conflict_doc_copies: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -93,7 +99,9 @@ impl AskPassGuard {
         #[cfg(target_os = "windows")]
         let (path, content) = (
             std::env::temp_dir().join(format!("anchor-askpass-{pid}-{nanos}.cmd")),
-            "@echo off\r\necho %~1 | findstr /i \"username\" >nul && (echo %ANCHOR_GIT_USER%) || (echo %ANCHOR_GIT_TOKEN%)\r\n"
+            // 严禁在 EnableDelayedExpansion 下把 !VAR! 放到管道 `|` 左侧（子 cmd 默认关闭延迟展开会导致 !ANCHOR_PROMPT! 按字面输出）；
+            // 改用纯内置子串替换检测 username，既无子进程开销又免疫 & | % ^ ! < > " 等所有特殊字符
+            "@echo off\r\nsetlocal DisableDelayedExpansion\r\nset \"ANCHOR_PROMPT=%~1\"\r\nsetlocal EnableDelayedExpansion\r\nset \"ANCHOR_PROMPT=!ANCHOR_PROMPT:\"=!\"\r\nif /i not \"!ANCHOR_PROMPT:username=!\"==\"!ANCHOR_PROMPT!\" (\r\n  echo(!ANCHOR_GIT_USER!\r\n) else (\r\n  echo(!ANCHOR_GIT_TOKEN!\r\n)\r\n"
                 .to_string(),
         );
 
@@ -203,7 +211,27 @@ fn sanitize_error(raw: &str, token: &str) -> String {
     trimmed.replace(token.trim(), "***")
 }
 
-fn run_git(cwd: Option<&Path>, args: &[&str], auth: Option<&GitAuth>) -> Result<String, String> {
+/// 根据 Git 子命令类型确定执行超时时间（网络命令 60 秒，本地命令 15 秒）
+fn git_timeout_for_args(args: &[&str]) -> Duration {
+    let is_network = args.iter().any(|arg| {
+        matches!(
+            *arg,
+            "fetch" | "pull" | "push" | "clone" | "ls-remote" | "remote"
+        )
+    });
+    if is_network {
+        Duration::from_secs(60)
+    } else {
+        Duration::from_secs(15)
+    }
+}
+
+/// 执行 Git 子进程并返回原始标准输出字节（内置超时强杀，防止 `GIT_CMD_LOCK` 永久死锁）
+fn run_git_raw(
+    cwd: Option<&Path>,
+    args: &[&str],
+    auth: Option<&GitAuth>,
+) -> Result<Vec<u8>, String> {
     let bin = find_git_binary()
         .ok_or_else(|| "未检测到本机 Git，请先安装 Git（macOS: xcode-select --install，Windows: git-scm.com）".to_string())?;
 
@@ -218,7 +246,10 @@ fn run_git(cwd: Option<&Path>, args: &[&str], auth: Option<&GitAuth>) -> Result<
     cmd.args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GCM_INTERACTIVE", "never")
-        .env("LC_ALL", "C");
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
@@ -234,16 +265,65 @@ fn run_git(cwd: Option<&Path>, args: &[&str], auth: Option<&GitAuth>) -> Result<
             .env("ANCHOR_GIT_TOKEN", effective_auth.token.trim());
     }
 
+    let timeout = git_timeout_for_args(args);
     let _git_guard = GIT_CMD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let output = cmd
-        .output()
+    let mut child = cmd
+        .spawn()
         .map_err(|e| format!("Failed to execute git {:?}: {e}", args))?;
 
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut out) = stdout_pipe {
+            let _ = out.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut err) = stderr_pipe {
+            let _ = err.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    // 超时分支直接分离管道读线程，避免被孙进程（如 git-remote-https/ssh）占住管道导致持锁永久阻塞
+                    drop(stdout_handle);
+                    drop(stderr_handle);
+                    return Err(format!(
+                        "Git 命令超时（>{} 秒）：请检查网络连接或仓库权限后重试",
+                        timeout.as_secs()
+                    ));
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                drop(stdout_handle);
+                drop(stderr_handle);
+                return Err(format!("Failed while waiting for git {:?}: {e}", args));
+            }
+        }
+    };
+
+    let stdout_bytes = stdout_handle.join().unwrap_or_default();
+    let stderr_bytes = stderr_handle.join().unwrap_or_default();
+
+    if status.success() {
+        Ok(stdout_bytes)
     } else {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
+        let stdout = String::from_utf8_lossy(&stdout_bytes);
         let combined = if stderr.trim().is_empty() {
             stdout.to_string()
         } else {
@@ -251,6 +331,12 @@ fn run_git(cwd: Option<&Path>, args: &[&str], auth: Option<&GitAuth>) -> Result<
         };
         Err(sanitize_error(&combined, &effective_auth.token))
     }
+}
+
+/// 执行 Git 子进程并返回 UTF-8 文本输出
+fn run_git(cwd: Option<&Path>, args: &[&str], auth: Option<&GitAuth>) -> Result<String, String> {
+    let bytes = run_git_raw(cwd, args, auth)?;
+    Ok(String::from_utf8_lossy(&bytes).to_string())
 }
 
 pub fn ensure_data_gitignore(data_dir: &Path) -> Result<(), String> {
@@ -567,12 +653,255 @@ fn restore_missing_attachments(backup_dir: &Path, data_dir: &Path) {
     let _ = fs::remove_dir_all(backup_dir);
 }
 
+/// 递归备份 `<dataDir>/docs/` 与 `<dataDir>/reports/` 至临时目录，保护变基冲突重置时的本地知识库与报告
+fn backup_local_docs_and_reports(data_dir: &Path) -> Option<PathBuf> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let pid = std::process::id();
+    let backup_root = std::env::temp_dir().join(format!("anchor-docs-bak-{pid}-{nanos}"));
+    let mut copied = 0usize;
+
+    fn copy_tree(src: &Path, dst: &Path, copied: &mut usize) {
+        let Ok(entries) = fs::read_dir(src) else {
+            return;
+        };
+        let _ = fs::create_dir_all(dst);
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let p = entry.path();
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.ends_with(".tmp") || name == ".DS_Store" || name == "Thumbs.db" {
+                continue;
+            }
+            let target = dst.join(name);
+            if ft.is_dir() {
+                copy_tree(&p, &target, copied);
+            } else if ft.is_file() && fs::copy(&p, &target).is_ok() {
+                *copied += 1;
+            }
+        }
+    }
+
+    for folder in ["docs", "reports"] {
+        let src_dir = data_dir.join(folder);
+        if src_dir.is_dir() {
+            copy_tree(&src_dir, &backup_root.join(folder), &mut copied);
+        }
+    }
+
+    if copied > 0 {
+        Some(backup_root)
+    } else {
+        let _ = fs::remove_dir_all(&backup_root);
+        None
+    }
+}
+
+/// 收集目录下所有文件的相对 POSIX 路径列表
+fn collect_relative_files(root: &Path, current: &Path, out: &mut Vec<String>) {
+    let Ok(entries) = fs::read_dir(current) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_relative_files(root, &p, out);
+        } else if p.is_file() {
+            if let Ok(rel) = p.strip_prefix(root) {
+                let posix = rel.to_string_lossy().replace('\\', "/");
+                out.push(posix);
+            }
+        }
+    }
+}
+
+/// 为内容分叉的本地文档生成同目录冲突副本路径（`<stem>.conflict-YYYYMMDD-HHMMSS.<ext>`）
+fn build_conflict_copy_rel_path(data_dir: &Path, rel_posix: &str, stamp: &str) -> String {
+    let path = Path::new(rel_posix);
+    let parent = path
+        .parent()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("doc");
+    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+
+    let format_name = |suffix: &str| -> String {
+        let file = if ext.is_empty() {
+            format!("{stem}.conflict-{stamp}{suffix}")
+        } else {
+            format!("{stem}.conflict-{stamp}{suffix}.{ext}")
+        };
+        if parent.is_empty() {
+            file
+        } else {
+            format!("{parent}/{file}")
+        }
+    };
+
+    let first = format_name("");
+    if !data_dir.join(&first).exists() {
+        return first;
+    }
+    for idx in 2..=99 {
+        let candidate = format_name(&format!("-{idx}"));
+        if !data_dir.join(&candidate).exists() {
+            return candidate;
+        }
+    }
+    format_name(&format!("-{}", std::process::id()))
+}
+
+/// 合并远端与本地 `docs/meta.json` 目录排序映射，保留远端顺序并补入本地新增项
+fn merge_docs_meta_bytes(remote_bytes: &[u8], local_bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut remote_val: serde_json::Value = serde_json::from_slice(remote_bytes).ok()?;
+    let local_val: serde_json::Value = serde_json::from_slice(local_bytes).ok()?;
+    let (Some(r_obj), Some(l_obj)) = (remote_val.as_object_mut(), local_val.as_object()) else {
+        return None;
+    };
+    for (dir_key, l_list_val) in l_obj {
+        let Some(l_arr) = l_list_val.as_array() else {
+            continue;
+        };
+        match r_obj.get_mut(dir_key).and_then(|v| v.as_array_mut()) {
+            Some(r_arr) => {
+                let mut seen: HashSet<String> = r_arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .collect();
+                for item in l_arr {
+                    if let Some(s) = item.as_str() {
+                        if seen.insert(s.to_string()) {
+                            r_arr.push(serde_json::Value::String(s.to_string()));
+                        }
+                    }
+                }
+            }
+            None => {
+                r_obj.insert(dir_key.clone(), l_list_val.clone());
+            }
+        }
+    }
+    let pretty = serde_json::to_string_pretty(&remote_val).ok()?;
+    Some((pretty + "\n").into_bytes())
+}
+
+/// 变基冲突 `git reset --hard` 后按三路语义无损恢复本地知识库与报告，并返回生成的冲突副本相对路径
+fn restore_local_docs_and_reports_after_reset(
+    backup_root: &Path,
+    data_dir: &Path,
+    base_rev: Option<&str>,
+    tracker: &SelfWriteTracker,
+) -> Vec<String> {
+    let mut conflict_copies = Vec::new();
+    let mut rel_files = Vec::new();
+    collect_relative_files(backup_root, backup_root, &mut rel_files);
+    rel_files.sort();
+    let stamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
+
+    for rel in rel_files {
+        let src = backup_root.join(&rel);
+        let dst = data_dir.join(&rel);
+        let Ok(local_bytes) = fs::read(&src) else {
+            continue;
+        };
+        let base_bytes = base_rev.and_then(|rev| {
+            let spec = format!("{rev}:{rel}");
+            run_git_raw(Some(data_dir), &["show", &spec], None).ok()
+        });
+
+        if !dst.exists() {
+            match base_bytes {
+                None => {
+                    // 本地新增文件：直接无损还原
+                    if let Some(parent) = dst.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    tracker.record(&dst);
+                    let _ = fs::write(&dst, &local_bytes);
+                }
+                Some(ref base) if base == &local_bytes => {
+                    // 远端已删除且本地未修改：尊重远端删除
+                }
+                Some(_) => {
+                    // 改删冲突：本地改过但远端删了，保留为本地冲突副本不丢稿
+                    let copy_rel = build_conflict_copy_rel_path(data_dir, &rel, &stamp);
+                    let copy_dst = data_dir.join(&copy_rel);
+                    if let Some(parent) = copy_dst.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    tracker.record(&copy_dst);
+                    if fs::write(&copy_dst, &local_bytes).is_ok() {
+                        conflict_copies.push(copy_rel);
+                    }
+                }
+            }
+            continue;
+        }
+
+        let Ok(remote_bytes) = fs::read(&dst) else {
+            continue;
+        };
+        if local_bytes == remote_bytes {
+            continue;
+        }
+
+        // 目录排序元数据文件做结构化合并，避免产生冗余冲突副本
+        if rel == "docs/meta.json" {
+            if let Some(merged) = merge_docs_meta_bytes(&remote_bytes, &local_bytes) {
+                tracker.record(&dst);
+                let _ = fs::write(&dst, merged);
+            }
+            continue;
+        }
+
+        if let Some(ref base) = base_bytes {
+            if &remote_bytes == base {
+                // 远端未修改、仅本地修改：直接恢复本地版本覆盖原路径
+                tracker.record(&dst);
+                let _ = fs::write(&dst, &local_bytes);
+                continue;
+            }
+            if &local_bytes == base {
+                // 本地未修改、仅远端修改：保留远端最新版本
+                continue;
+            }
+        }
+
+        // 真正两端分叉冲突：保留远端原文件名，将本地版本另存同目录冲突副本
+        let copy_rel = build_conflict_copy_rel_path(data_dir, &rel, &stamp);
+        let copy_dst = data_dir.join(&copy_rel);
+        if let Some(parent) = copy_dst.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        tracker.record(&copy_dst);
+        if fs::write(&copy_dst, &local_bytes).is_ok() {
+            conflict_copies.push(copy_rel);
+        }
+    }
+
+    let _ = fs::remove_dir_all(backup_root);
+    conflict_copies
+}
+
 fn record_all_json_self_writes(data_dir: &Path, tracker: &SelfWriteTracker) {
     for name in [
         "meta.json",
         "tasks.json",
         "projects.json",
         "notes.json",
+        "stickies.json",
         "members.json",
         "assignments.json",
     ] {
@@ -587,7 +916,7 @@ fn record_all_json_self_writes(data_dir: &Path, tracker: &SelfWriteTracker) {
 
 /// Fetches remote updates and integrates them cleanly.
 /// If a rebase conflict happens (two machines edited the same JSON shard offline),
-/// aborts the textual conflict, resets cleanly to remote + unions attachments,
+/// aborts the textual conflict, resets cleanly to remote + unions attachments & docs,
 /// and returns both `local_bundle` and `remote_bundle` so the frontend performs
 /// lossless record-level LWW semantic merge via `mergeWorkspaces`.
 pub fn git_pull_prepare(
@@ -621,6 +950,7 @@ pub fn git_pull_prepare(
             had_conflict: false,
             local_bundle: None,
             remote_bundle: None,
+            conflict_doc_copies: vec![],
         });
     }
 
@@ -630,8 +960,18 @@ pub fn git_pull_prepare(
         .unwrap_or(false);
     if dirty {
         run_git(Some(data_dir), &["add", "-A"], None)?;
-        let msg = format!("sync(anchor): local snapshot {}", Local::now().format("%Y-%m-%d %H:%M"));
-        let _ = run_git(Some(data_dir), &["commit", "-m", &msg], None);
+        let head_before = run_git(Some(data_dir), &["rev-parse", "--verify", "HEAD"], None).is_ok();
+        let has_staged = if head_before {
+            run_git(Some(data_dir), &["diff", "--cached", "--quiet"], None).is_err()
+        } else {
+            run_git(Some(data_dir), &["status", "--porcelain"], None)
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+        };
+        if has_staged {
+            let msg = format!("sync(anchor): local snapshot {}", Local::now().format("%Y-%m-%d %H:%M"));
+            run_git(Some(data_dir), &["commit", "-m", &msg], None)?;
+        }
     }
 
     // Evaluate HEAD *after* committing local files so binding a populated local folder to a
@@ -656,11 +996,22 @@ pub fn git_pull_prepare(
                 had_conflict: false,
                 local_bundle: None,
                 remote_bundle: None,
+                conflict_doc_copies: vec![],
             });
         }
     }
 
+    // 冲突前记录本地与远端共同祖先（merge-base），并备份附件、知识库与复盘报告
+    let merge_base_rev = if head_exists {
+        run_git(Some(data_dir), &["merge-base", "HEAD", &remote_ref], None)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
     let att_backup = backup_local_attachments(data_dir);
+    let docs_backup = backup_local_docs_and_reports(data_dir);
     record_all_json_self_writes(data_dir, tracker);
 
     let pull_ok = if head_exists {
@@ -684,6 +1035,9 @@ pub fn git_pull_prepare(
         if let Some(bak) = att_backup {
             restore_missing_attachments(&bak, data_dir);
         }
+        if let Some(bak) = docs_backup {
+            let _ = fs::remove_dir_all(bak);
+        }
         record_all_json_self_writes(data_dir, tracker);
         let updated = load_workspace(data_dir)?;
         return Ok(GitPullResult {
@@ -691,16 +1045,27 @@ pub fn git_pull_prepare(
             had_conflict: false,
             local_bundle: None,
             remote_bundle: Some(updated),
+            conflict_doc_copies: vec![],
         });
     }
 
-    // Rebase conflicted: cleanly abort, align to remote, union attachments, and let frontend semantic-merge!
+    // Rebase conflicted: cleanly abort, align to remote, union attachments & docs, and let frontend semantic-merge!
     let _ = run_git(Some(data_dir), &["rebase", "--abort"], None);
     let _ = run_git(Some(data_dir), &["merge", "--abort"], None);
     run_git(Some(data_dir), &["reset", "--hard", &remote_ref], None)?;
     if let Some(bak) = att_backup {
         restore_missing_attachments(&bak, data_dir);
     }
+    let conflict_doc_copies = if let Some(bak) = docs_backup {
+        restore_local_docs_and_reports_after_reset(
+            &bak,
+            data_dir,
+            merge_base_rev.as_deref(),
+            tracker,
+        )
+    } else {
+        vec![]
+    };
     let _ = ensure_data_gitignore(data_dir);
     record_all_json_self_writes(data_dir, tracker);
     let remote_bundle = load_workspace(data_dir)?;
@@ -710,6 +1075,7 @@ pub fn git_pull_prepare(
         had_conflict: true,
         local_bundle: Some(local_bundle),
         remote_bundle: Some(remote_bundle),
+        conflict_doc_copies,
     })
 }
 
@@ -741,9 +1107,13 @@ pub fn git_commit_and_push(
     }
 
     run_git(Some(data_dir), &["add", "-A"], None)?;
-    let has_staged = run_git(Some(data_dir), &["status", "--porcelain"], None)
-        .map(|s| !s.trim().is_empty())
-        .unwrap_or(false);
+    let has_staged = if head_exists {
+        run_git(Some(data_dir), &["diff", "--cached", "--quiet"], None).is_err()
+    } else {
+        run_git(Some(data_dir), &["status", "--porcelain"], None)
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+    };
 
     let mut committed = false;
     if has_staged {

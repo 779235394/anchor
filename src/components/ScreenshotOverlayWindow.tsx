@@ -616,6 +616,7 @@ export const ScreenshotOverlayWindow: React.FC = () => {
     let unlistenCleared: (() => void) | null = null;
     let unlistenPrefs: (() => void) | null = null;
     let unlistenDownload: (() => void) | null = null;
+    let unlistenPackChanged: (() => void) | null = null;
 
     storageApi.getAppConfig().then((cfg) => {
       if (!disposed) {
@@ -670,6 +671,21 @@ export const ScreenshotOverlayWindow: React.FC = () => {
         unlistenDownload = fn;
       });
 
+    // 监听设置页删除翻译语言包事件，驱逐本窗口离线翻译 Worker 缓存，防止继续复用已删除模型
+    screenshotOcrApi
+      .onLangPackChanged(() => {
+        if (!disposed) {
+          void screenshotOcrApi.evictLocalTranslationCache();
+        }
+      })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlistenPackChanged = fn;
+        }
+      });
+
     return () => {
       disposed = true;
       cancelPendingPointerRaf();
@@ -677,6 +693,7 @@ export const ScreenshotOverlayWindow: React.FC = () => {
       unlistenCleared?.();
       unlistenPrefs?.();
       unlistenDownload?.();
+      unlistenPackChanged?.();
       if (infoToastTimerRef.current) window.clearTimeout(infoToastTimerRef.current);
       if (errorToastTimerRef.current) window.clearTimeout(errorToastTimerRef.current);
     };
@@ -926,6 +943,7 @@ export const ScreenshotOverlayWindow: React.FC = () => {
     bytes: Uint8Array;
     width: number;
     height: number;
+    exportRect: LogicalRect;
   } | null> => {
     const bgCanvas = bgCanvasRef.current;
     const sourceRgba = sourceRgbaRef.current;
@@ -990,7 +1008,7 @@ export const ScreenshotOverlayWindow: React.FC = () => {
     );
     if (!blob) return null;
     const buf = await blob.arrayBuffer();
-    return { bytes: new Uint8Array(buf), width: sw, height: sh };
+    return { bytes: new Uint8Array(buf), width: sw, height: sh, exportRect };
   }, [
     selection,
     annotations,
@@ -1013,6 +1031,7 @@ export const ScreenshotOverlayWindow: React.FC = () => {
       }
     } catch (err) {
       setErrorToast(String(err));
+    } finally {
       setBusy(false);
     }
   }, [busy, selection, compositeCroppedPng]);
@@ -1027,6 +1046,7 @@ export const ScreenshotOverlayWindow: React.FC = () => {
       }
     } catch (err) {
       setErrorToast(String(err));
+    } finally {
       setBusy(false);
     }
   }, [busy, selection, compositeCroppedPng]);
@@ -1037,10 +1057,12 @@ export const ScreenshotOverlayWindow: React.FC = () => {
     try {
       const res = await compositeCroppedPng();
       if (res) {
-        await screenshotApi.pinScreenshot(res.bytes, res.width, res.height, selection);
+        // 传入包含译文扩展外框的 `res.exportRect`，避免翻译溢出选区时贴图被裁切或变形
+        await screenshotApi.pinScreenshot(res.bytes, res.width, res.height, res.exportRect);
       }
     } catch (err) {
       setErrorToast(String(err));
+    } finally {
       setBusy(false);
     }
   }, [busy, selection, compositeCroppedPng]);

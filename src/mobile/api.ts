@@ -245,6 +245,7 @@ export const mobileApi = {
     content: string;
     expectedUpdatedAt?: number;
     force?: boolean;
+    createOnly?: boolean;
   }) {
     return requestJson<DocFileContent>(
       '/api/docs/file',

@@ -265,11 +265,39 @@ interface WorkbenchState {
 }
 
 const dirtyShards = new Set<string>();
+const pendingReplaceShards = new Set<string>();
+const beforeFlushHooks = new Map<string, () => Promise<void> | void>();
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
 let autoPushTimer: ReturnType<typeof setTimeout> | null = null;
 let readyAt = 0;
 let lastExternalRefreshAt = 0;
 let externalChangeInFlight: Promise<void> | null = null;
+let persistChain: Promise<void> = Promise.resolve();
+let writesInFlight = 0;
+let deferredExternalReload = false;
+let navSeq = 0;
+
+/** 注册全局刷盘前置钩子（供知识库编辑器等模块在切视图、同步或退出前落盘内存草稿） */
+export function registerBeforeFlushHook(id: string, fn: () => Promise<void> | void): () => void {
+  beforeFlushHooks.set(id, fn);
+  return () => {
+    if (beforeFlushHooks.get(id) === fn) {
+      beforeFlushHooks.delete(id);
+    }
+  };
+}
+
+/** 依次执行所有已注册的草稿刷盘前置钩子 */
+export async function flushRegisteredBeforeHooks(): Promise<void> {
+  const hooks = [...beforeFlushHooks.values()];
+  for (const hook of hooks) {
+    try {
+      await hook();
+    } catch (err) {
+      console.error('[Anchor] Before-flush hook failed:', err);
+    }
+  }
+}
 let unlistenExternal: (() => void) | null = null;
 let unlistenQuickCapture: (() => void) | null = null;
 let unlistenStickies: (() => void) | null = null;
@@ -509,7 +537,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
 
       if (unlistenNavigateView) unlistenNavigateView();
       unlistenNavigateView = await storageApi.onNavigateView((targetView) => {
-        set({ view: targetView, inspector: null });
+        get().setView(targetView);
       });
 
       if (unlistenMobileStatus) unlistenMobileStatus();
@@ -726,6 +754,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
       if (st.status === 'downloading') return;
       const zh = get().config.lang === 'zh';
 
+      await flushRegisteredBeforeHooks();
       await get().flushPendingWrites();
 
       set({
@@ -776,6 +805,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
     },
 
     relaunchToApplyUpdate: async () => {
+      await flushRegisteredBeforeHooks();
       await get().flushPendingWrites();
       await relaunchApplication();
     },
@@ -794,13 +824,18 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
       ) {
         return;
       }
+      // 存在在途写盘或待落盘覆盖导入时推迟外部重读，防止旧磁盘内容覆盖正在编辑或刚覆盖导入的内存状态
+      if (writesInFlight > 0 || pendingReplaceShards.size > 0) {
+        deferredExternalReload = true;
+        return;
+      }
       if (externalChangeInFlight) {
         return externalChangeInFlight;
       }
       const run = (async () => {
         try {
           const loaded = await storageApi.loadWorkspace();
-          const hasDirty = dirtyShards.size > 0;
+          const hasDirty = dirtyShards.size > 0 || writesInFlight > 0;
           const nextData = hasDirty
             ? mergeWorkspaces(get().data, loaded.data)
             : loaded.data;
@@ -810,7 +845,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
           if (isTauriRuntime() && get().config.storageMode === 'git') {
             await get().refreshGitStatus();
           }
-          if (hasDirty) {
+          if (dirtyShards.size > 0) {
             void get().flushPendingWrites();
           }
         } catch (err) {
@@ -829,37 +864,81 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
         clearTimeout(flushTimer);
         flushTimer = null;
       }
-      if (dirtyShards.size === 0) return;
-
-      const batch = [...dirtyShards];
-      dirtyShards.clear();
-      const snapshot = get().data;
-
-      try {
-        for (const shard of batch) {
-          const payload = getShardPayload(snapshot, shard);
-          await storageApi.saveShard(shard, payload, snapshot);
-        }
-        set({ syncStatus: 'saved', lastError: null });
-        const gitMode = get().config.storageMode === 'git';
-        const [snapshots, gitStatus] = await Promise.all([
-          storageApi.listSnapshots(),
-          gitMode ? storageApi.gitStatus() : Promise.resolve(null),
-        ]);
-        set({ snapshots, gitStatus });
-      } catch (err) {
-        for (const shard of batch) dirtyShards.add(shard);
-        const msg = err instanceof Error ? err.message : String(err);
-        set({ syncStatus: 'error', lastError: msg });
-        get().pushToast(msg, 'err');
+      if (dirtyShards.size === 0) {
+        // 即使当前无新增脏片，也等待先前在途串行写入彻底完成
+        await persistChain;
+        return;
       }
+
+      const task = persistChain.then(async () => {
+        if (dirtyShards.size === 0) return;
+
+        const batch = [...dirtyShards];
+        dirtyShards.clear();
+        const replaceSet = new Set<string>();
+        for (const shard of batch) {
+          if (pendingReplaceShards.delete(shard)) {
+            replaceSet.add(shard);
+          }
+        }
+        const snapshot = get().data;
+        writesInFlight += 1;
+
+        try {
+          for (const shard of batch) {
+            const payload = getShardPayload(snapshot, shard);
+            await storageApi.saveShard(shard, payload, snapshot, {
+              replace: replaceSet.has(shard),
+            });
+          }
+          set({ syncStatus: 'saved', lastError: null });
+          const gitMode = get().config.storageMode === 'git';
+          const [snapshots, gitStatus] = await Promise.all([
+            storageApi.listSnapshots(),
+            gitMode ? storageApi.gitStatus() : Promise.resolve(null),
+          ]);
+          set({ snapshots, gitStatus });
+        } catch (err) {
+          for (const shard of batch) {
+            dirtyShards.add(shard);
+            if (replaceSet.has(shard)) {
+              pendingReplaceShards.add(shard);
+            }
+          }
+          const msg = err instanceof Error ? err.message : String(err);
+          set({ syncStatus: 'error', lastError: msg });
+          get().pushToast(msg, 'err');
+        } finally {
+          writesInFlight = Math.max(0, writesInFlight - 1);
+          if (writesInFlight === 0 && dirtyShards.size === 0 && deferredExternalReload) {
+            deferredExternalReload = false;
+            void get().handleExternalChange({ source: 'watcher' });
+          }
+        }
+      });
+
+      persistChain = task.catch(() => {
+        // 错误已在上方处理并写入状态，保证后续串行队列不被永久中断
+      });
+      await task;
     },
 
     retryFailedWrites: async () => {
       await get().flushPendingWrites();
     },
 
-    setView: (view) => set({ view, inspector: null }),
+    setView: (view) => {
+      const seq = ++navSeq;
+      if (get().view === 'knowledge' && view !== 'knowledge') {
+        void flushRegisteredBeforeHooks().finally(() => {
+          if (seq === navSeq) {
+            set({ view, inspector: null });
+          }
+        });
+        return;
+      }
+      set({ view, inspector: null });
+    },
     openInspector: (inspector) => set({ inspector }),
     setCommandPaletteOpen: (commandPaletteOpen) => set({ commandPaletteOpen }),
     setQuickCapturePreviewOpen: (quickCapturePreviewOpen) => set({ quickCapturePreviewOpen }),
@@ -872,7 +951,20 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
     },
     setTaskProjectFilter: (taskProjectFilter) => set({ taskProjectFilter }),
     setActiveDocPath: (activeDocPath) => set({ activeDocPath }),
-    openDoc: (relPath) => set({ view: 'knowledge', inspector: null, activeDocPath: relPath }),
+    openDoc: (relPath) => {
+      const seq = ++navSeq;
+      const currentView = get().view;
+      const currentPath = get().activeDocPath;
+      if (currentView === 'knowledge' && currentPath && currentPath !== relPath) {
+        void flushRegisteredBeforeHooks().finally(() => {
+          if (seq === navSeq) {
+            set({ view: 'knowledge', inspector: null, activeDocPath: relPath });
+          }
+        });
+        return;
+      }
+      set({ view: 'knowledge', inspector: null, activeDocPath: relPath });
+    },
     togglePinDoc: async (relPath) => {
       const current = get().config.pinnedDocs ?? [];
       const next = current.includes(relPath)
@@ -997,6 +1089,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
     },
 
     switchDataDir: async (targetDir, mode) => {
+      await flushRegisteredBeforeHooks();
       await get().flushPendingWrites();
       try {
         const loaded = await storageApi.switchDataDir(targetDir, mode);
@@ -1025,6 +1118,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
     },
 
     switchStorageMode: async (mode, migration) => {
+      await flushRegisteredBeforeHooks();
       await get().flushPendingWrites();
       if (autoPushTimer) {
         clearTimeout(autoPushTimer);
@@ -1076,6 +1170,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
     },
 
     restoreSnapshot: async (dateKey) => {
+      await flushRegisteredBeforeHooks();
       await get().flushPendingWrites();
       try {
         const loaded = await storageApi.restoreSnapshot(dateKey);
@@ -1091,6 +1186,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
     },
 
     cleanupOrphanAttachments: async () => {
+      await flushRegisteredBeforeHooks();
       await get().flushPendingWrites();
       const zh = get().config.lang === 'zh';
       try {
@@ -1125,6 +1221,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
     },
 
     bindGitRemote: async (remoteUrl, branch) => {
+      await flushRegisteredBeforeHooks();
       await get().flushPendingWrites();
       const zh = get().config.lang === 'zh';
       set({ gitSyncState: 'syncing', gitLastError: null });
@@ -1143,6 +1240,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
     },
 
     cloneGitRemote: async (remoteUrl, targetDir, branch, auth) => {
+      await flushRegisteredBeforeHooks();
       await get().flushPendingWrites();
       const zh = get().config.lang === 'zh';
       set({ gitSyncState: 'syncing', gitLastError: null });
@@ -1178,11 +1276,13 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
 
     pullGitOnly: async (silent = false) => {
       if (!isTauriRuntime() || get().config.storageMode !== 'git') return;
+      await flushRegisteredBeforeHooks();
       await get().flushPendingWrites();
       set({ gitSyncState: 'syncing', gitLastError: null });
       const zh = get().config.lang === 'zh';
       try {
         const pull = await storageApi.gitPullPrepare();
+        const conflictCopies = pull.conflictDocCopies ?? [];
         if (pull.outcome === 'semantic_merge' && pull.localBundle && pull.remoteBundle) {
           const merged = mergeWorkspaces(pull.localBundle.data, pull.remoteBundle.data);
           set({ data: merged });
@@ -1191,7 +1291,13 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
             dirtyShards.add(shard);
           }
           await get().flushPendingWrites();
-          if (!silent) {
+          if (conflictCopies.length > 0) {
+            const sample = conflictCopies[0];
+            const msg = zh
+              ? `检测到多端分叉并已合并，同时为 ${conflictCopies.length} 篇冲突文档保留了本地副本（如 ${sample}）`
+              : `Merged diverged changes and saved ${conflictCopies.length} local conflict doc copy(s) (e.g. ${sample})`;
+            get().pushToast(msg, 'info');
+          } else if (!silent) {
             get().pushToast(
               zh ? '检测到多端分叉，已按记录自动无损合并' : 'Auto-merged diverged changes',
             );
@@ -1220,6 +1326,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
         autoPushTimer = null;
       }
 
+      await flushRegisteredBeforeHooks();
       await get().flushPendingWrites();
       set({ gitSyncState: 'syncing', gitLastError: null });
       const zh = get().config.lang === 'zh';
@@ -1227,6 +1334,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
       try {
         let hadSemanticMerge = false;
         const pull = await storageApi.gitPullPrepare();
+        const conflictCopies = pull.conflictDocCopies ?? [];
 
         if (pull.outcome === 'semantic_merge' && pull.localBundle && pull.remoteBundle) {
           hadSemanticMerge = true;
@@ -1254,7 +1362,13 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
           gitLastError: null,
         });
 
-        if (!silent) {
+        if (conflictCopies.length > 0) {
+          const sample = conflictCopies[0];
+          const msg = zh
+            ? `已自动解决分叉并同步，同时为 ${conflictCopies.length} 篇冲突文档保留了本地副本（如 ${sample}）`
+            : `Synced after merge; saved ${conflictCopies.length} local conflict doc copy(s) (e.g. ${sample})`;
+          get().pushToast(msg, 'info');
+        } else if (!silent) {
           if (hadSemanticMerge) {
             get().pushToast(
               zh ? '已自动解决分叉并推送至 Git 仓库' : 'Auto-merged & synced to Git',
@@ -1797,7 +1911,14 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
           next.tasks.some((t) => isActive(t) && t.attachments.some((a) => a.relPath === removedRelPath)) ||
           next.notes.some((n) => isActive(n) && n.attachments.some((x) => x.relPath === removedRelPath));
         if (!stillReferenced) {
-          void storageApi.deleteAttachmentFile(removedRelPath);
+          // 先落盘已移除引用的分片，再由后端持统一写锁复核全盘任务/灵感/知识库引用后安全删盘
+          void get()
+            .flushPendingWrites()
+            .then(() => {
+              if (get().syncStatus !== 'error') {
+                return storageApi.deleteAttachmentFile(removedRelPath);
+              }
+            });
         }
       }
     },
@@ -1861,16 +1982,56 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
       const next = mode === 'replace' ? normalized : mergeWorkspaces(prev, normalized);
       set({ data: next, inspector: null });
       syncTrayForData(next, get().config.lang);
-      schedulePersist(allPersonalShards());
+      const shards = allPersonalShards();
+      if (mode === 'replace') {
+        for (const shard of shards) {
+          pendingReplaceShards.add(shard);
+        }
+      }
+      schedulePersist(shards);
+      if (mode === 'replace') {
+        void get().flushPendingWrites();
+      }
       get().pushToast(get().config.lang === 'zh' ? '导入完成' : 'Import complete');
     },
 
     wipeAllData: () => {
-      const empty = createEmptyWorkspace(todayStr());
-      set({ data: empty, inspector: null, taskProjectFilter: '' });
-      syncTrayForData(empty, get().config.lang);
+      // 统一软删除墓碑清空：保留 3 天墓碑防云端同步后历史复活，并自动关闭所有已打开的桌面便签窗
+      const now = Date.now();
+      const prev = get().data;
+      const markTombstone = <T extends { deletedAt?: number | null; updatedAt: number }>(
+        items: T[],
+      ): T[] =>
+        items.map((item) => {
+          if (item.deletedAt) return item;
+          return { ...item, deletedAt: now, updatedAt: now };
+        });
+
+      const emptyMeta = createEmptyWorkspace(todayStr()).meta;
+      const wiped: WorkspaceData = {
+        meta: {
+          ...prev.meta,
+          ...emptyMeta,
+          docOrder: prev.meta.docOrder,
+          docOrderUpdatedAt: prev.meta.docOrderUpdatedAt,
+        },
+        tasks: markTombstone(prev.tasks),
+        projects: markTombstone(prev.projects),
+        notes: markTombstone(prev.notes),
+        stickies: markTombstone(prev.stickies),
+      };
+      set({ data: wiped, inspector: null, taskProjectFilter: '' });
+      syncTrayForData(wiped, get().config.lang);
+      void storageApi.closeAllStickyWindows();
       schedulePersist(allPersonalShards());
-      get().pushToast(get().config.lang === 'zh' ? '已清空全部数据' : 'All data cleared');
+      // 立即将软删除墓碑刷盘，避免在 400ms 防抖窗口内退出导致清空未落盘
+      void get().flushPendingWrites();
+      const zh = get().config.lang === 'zh';
+      get().pushToast(
+        zh
+          ? '已清空全部数据（删除记录将在 3 天后自动彻底清理）'
+          : 'All data cleared (tombstones purge after 3 days)',
+      );
     },
   };
 });

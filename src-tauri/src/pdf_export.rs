@@ -97,9 +97,12 @@ pub async fn export_html_to_pdf(
     .ok();
 
     let dest_buf = dest_path.to_path_buf();
-    let export_result = run_platform_pdf_export(&window, &dest_buf).await;
+    let (export_result, destroy_deferred) = run_platform_pdf_export(&window, &dest_buf).await;
 
-    let _ = window.destroy();
+    // 当 macOS 原生打印已超时且代理仍在等迟到回调时，交由迟到回调在主线程安全销毁窗口，防止打印期间过早撕毁 NSWindow
+    if !destroy_deferred {
+        let _ = window.destroy();
+    }
 
     export_result?;
     validate_pdf_file(dest_path)
@@ -118,11 +121,20 @@ mod macos_pdf {
     use std::cell::RefCell;
     use std::ffi::c_void;
     use std::path::Path;
+    use std::sync::atomic::{AtomicU8, Ordering};
     use std::sync::mpsc::{self, Sender};
+    use std::sync::Arc;
     use std::time::Duration;
+
+    /// 打印代理生命周期状态：0=进行中，1=回调已触发（主线程等待方负责释放），2=已超时（交由迟到回调自释放）
+    const DELEGATE_STATE_PENDING: u8 = 0;
+    const DELEGATE_STATE_DONE: u8 = 1;
+    const DELEGATE_STATE_TIMED_OUT: u8 = 2;
 
     struct PrintDelegateIvars {
         tx: RefCell<Option<Sender<Result<(), String>>>>,
+        lifecycle: Arc<AtomicU8>,
+        window: RefCell<Option<tauri::WebviewWindow>>,
     }
 
     define_class!(
@@ -137,7 +149,7 @@ mod macos_pdf {
                 &self,
                 _op: &NSPrintOperation,
                 success: Bool,
-                _ctx: *mut c_void,
+                ctx: *mut c_void,
             ) {
                 if let Some(tx) = self.ivars().tx.borrow_mut().take() {
                     let res = if success.as_bool() {
@@ -147,115 +159,181 @@ mod macos_pdf {
                     };
                     let _ = tx.send(res);
                 }
+                let deferred_win = self.ivars().window.borrow_mut().take();
+                // 若等待方已经超时离开，则由迟到的回调在主线程一并安全销毁隐藏窗口并延后释放代理，避免打印中提前毁窗与 UAF
+                let prev = self.ivars().lifecycle.compare_exchange(
+                    DELEGATE_STATE_PENDING,
+                    DELEGATE_STATE_DONE,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+                if prev == Err(DELEGATE_STATE_TIMED_OUT) {
+                    if let Some(win) = deferred_win {
+                        let _ = win.destroy();
+                    }
+                    if !ctx.is_null() {
+                        unsafe {
+                            if let Some(retained) =
+                                Retained::from_raw(ctx as *mut AnchorPrintDelegate)
+                            {
+                                let _ = Retained::autorelease_ptr(retained);
+                            }
+                        }
+                    }
+                }
             }
         }
     );
 
     impl AnchorPrintDelegate {
-        fn new(mtm: MainThreadMarker, tx: Sender<Result<(), String>>) -> Retained<Self> {
+        fn new(
+            mtm: MainThreadMarker,
+            tx: Sender<Result<(), String>>,
+            lifecycle: Arc<AtomicU8>,
+            window: tauri::WebviewWindow,
+        ) -> Retained<Self> {
             let this = mtm.alloc::<Self>().set_ivars(PrintDelegateIvars {
                 tx: RefCell::new(Some(tx)),
+                lifecycle,
+                window: RefCell::new(Some(window)),
             });
             unsafe { msg_send![super(this), init] }
         }
     }
 
-    pub async fn run(window: &tauri::WebviewWindow, dest_path: &Path) -> Result<(), String> {
+    pub async fn run(window: &tauri::WebviewWindow, dest_path: &Path) -> (Result<(), String>, bool) {
         let (done_tx, done_rx) = mpsc::channel::<Result<(), String>>();
         let (ptr_tx, ptr_rx) = mpsc::channel::<Result<usize, String>>();
+        let lifecycle = Arc::new(AtomicU8::new(DELEGATE_STATE_PENDING));
+        let lifecycle_for_cb = Arc::clone(&lifecycle);
+        let win_for_cb = window.clone();
         let dest_str = dest_path.to_string_lossy().to_string();
 
-        window
-            .with_webview(move |webview| {
-                let start_res = (|| -> Result<usize, String> {
-                    let mtm = MainThreadMarker::new()
-                        .ok_or_else(|| "PDF 导出必须在 macOS 主线程执行".to_string())?;
-                    let wk_ptr = webview.inner() as *const WKWebView;
-                    let win_ptr = webview.ns_window() as *const NSWindow;
-                    if wk_ptr.is_null() || win_ptr.is_null() {
-                        return Err("无法获取 WKWebView 或 NSWindow 实例".to_string());
+        if let Err(e) = window.with_webview(move |webview| {
+            let start_res = (|| -> Result<usize, String> {
+                let mtm = MainThreadMarker::new()
+                    .ok_or_else(|| "PDF 导出必须在 macOS 主线程执行".to_string())?;
+                let wk_ptr = webview.inner() as *const WKWebView;
+                let win_ptr = webview.ns_window() as *const NSWindow;
+                if wk_ptr.is_null() || win_ptr.is_null() {
+                    return Err("无法获取 WKWebView 或 NSWindow 实例".to_string());
+                }
+                let wk_webview: &WKWebView = unsafe { &*wk_ptr };
+                let ns_window: &NSWindow = unsafe { &*win_ptr };
+
+                unsafe {
+                    // Clone sharedPrintInfo dictionary so printer/PDF defaults are properly populated
+                    let shared = NSPrintInfo::sharedPrintInfo();
+                    let shared_dict = shared.dictionary();
+                    let print_info =
+                        NSPrintInfo::initWithDictionary(NSPrintInfo::alloc(), &shared_dict);
+
+                    // Standard A4 portrait in PDF points (210mm x 297mm)
+                    let paper_size = NSSize::new(595.28, 841.89);
+                    print_info.setPaperSize(paper_size);
+                    // CSS @page controls exact page margins cleanly
+                    print_info.setLeftMargin(0.0);
+                    print_info.setRightMargin(0.0);
+                    print_info.setTopMargin(0.0);
+                    print_info.setBottomMargin(0.0);
+                    print_info.setHorizontallyCentered(false);
+                    print_info.setVerticallyCentered(false);
+                    print_info.setJobDisposition(NSPrintSaveJob);
+
+                    let dict = print_info.dictionary();
+                    let ns_path = NSString::from_str(&dest_str);
+                    let ns_url = NSURL::fileURLWithPath(&ns_path);
+                    let url_obj: &AnyObject = &*(Retained::as_ptr(&ns_url) as *const AnyObject);
+                    let key_obj: &ProtocolObject<dyn NSCopying> =
+                        ProtocolObject::from_ref(NSPrintJobSavingURL);
+                    dict.setObject_forKey(url_obj, key_obj);
+
+                    let op = wk_webview.printOperationWithPrintInfo(&print_info);
+                    // Ensure print view has full A4 frame before WKWebView starts async pagination
+                    if let Some(view) = op.view() {
+                        view.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), paper_size));
                     }
-                    let wk_webview: &WKWebView = unsafe { &*wk_ptr };
-                    let ns_window: &NSWindow = unsafe { &*win_ptr };
+                    op.setShowsPrintPanel(false);
+                    op.setShowsProgressPanel(false);
 
-                    unsafe {
-                        // Clone sharedPrintInfo dictionary so printer/PDF defaults are properly populated
-                        let shared = NSPrintInfo::sharedPrintInfo();
-                        let shared_dict = shared.dictionary();
-                        let print_info =
-                            NSPrintInfo::initWithDictionary(NSPrintInfo::alloc(), &shared_dict);
+                    let delegate =
+                        AnchorPrintDelegate::new(mtm, done_tx, lifecycle_for_cb, win_for_cb);
+                    let raw_delegate = Retained::into_raw(delegate);
+                    let delegate_obj: &AnyObject = &*(raw_delegate as *const AnyObject);
 
-                        // Standard A4 portrait in PDF points (210mm x 297mm)
-                        let paper_size = NSSize::new(595.28, 841.89);
-                        print_info.setPaperSize(paper_size);
-                        // CSS @page controls exact page margins cleanly
-                        print_info.setLeftMargin(0.0);
-                        print_info.setRightMargin(0.0);
-                        print_info.setTopMargin(0.0);
-                        print_info.setBottomMargin(0.0);
-                        print_info.setHorizontallyCentered(false);
-                        print_info.setVerticallyCentered(false);
-                        print_info.setJobDisposition(NSPrintSaveJob);
+                    // WKWebView's _WKPrintOperation requires async runOperationModalForWindow
+                    // so WebContent IPC finishes writing all PDF pages & %%EOF before callback fires.
+                    op.runOperationModalForWindow_delegate_didRunSelector_contextInfo(
+                        ns_window,
+                        Some(delegate_obj),
+                        Some(sel!(printOperationDidRun:success:contextInfo:)),
+                        raw_delegate as *mut c_void,
+                    );
 
-                        let dict = print_info.dictionary();
-                        let ns_path = NSString::from_str(&dest_str);
-                        let ns_url = NSURL::fileURLWithPath(&ns_path);
-                        let url_obj: &AnyObject =
-                            &*(Retained::as_ptr(&ns_url) as *const AnyObject);
-                        let key_obj: &ProtocolObject<dyn NSCopying> =
-                            ProtocolObject::from_ref(NSPrintJobSavingURL);
-                        dict.setObject_forKey(url_obj, key_obj);
+                    Ok(raw_delegate as usize)
+                }
+            })();
+            let _ = ptr_tx.send(start_res);
+        }) {
+            return (Err(format!("调度 macOS PDF 导出失败: {e}")), false);
+        }
 
-                        let op = wk_webview.printOperationWithPrintInfo(&print_info);
-                        // Ensure print view has full A4 frame before WKWebView starts async pagination
-                        if let Some(view) = op.view() {
-                            view.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), paper_size));
-                        }
-                        op.setShowsPrintPanel(false);
-                        op.setShowsProgressPanel(false);
-
-                        let delegate = AnchorPrintDelegate::new(mtm, done_tx);
-                        let raw_delegate = Retained::into_raw(delegate);
-                        let delegate_obj: &AnyObject = &*(raw_delegate as *const AnyObject);
-
-                        // WKWebView's _WKPrintOperation requires async runOperationModalForWindow
-                        // so WebContent IPC finishes writing all PDF pages & %%EOF before callback fires.
-                        op.runOperationModalForWindow_delegate_didRunSelector_contextInfo(
-                            ns_window,
-                            Some(delegate_obj),
-                            Some(sel!(printOperationDidRun:success:contextInfo:)),
-                            std::ptr::null_mut(),
-                        );
-
-                        Ok(raw_delegate as usize)
-                    }
-                })();
-                let _ = ptr_tx.send(start_res);
-            })
-            .map_err(|e| format!("调度 macOS PDF 导出失败: {e}"))?;
-
-        let raw_delegate = tauri::async_runtime::spawn_blocking(move || {
+        let raw_delegate = match tauri::async_runtime::spawn_blocking(move || {
             ptr_rx
                 .recv_timeout(Duration::from_secs(10))
                 .map_err(|_| "启动 macOS PDF 导出超时".to_string())?
         })
         .await
-        .map_err(|e| format!("启动 macOS PDF 导出任务失败: {e}"))??;
+        {
+            Ok(Ok(ptr)) => ptr,
+            Ok(Err(e)) => return (Err(e), false),
+            Err(e) => return (Err(format!("启动 macOS PDF 导出任务失败: {e}")), false),
+        };
 
-        let wait_res = tauri::async_runtime::spawn_blocking(move || {
+        let wait_res = match tauri::async_runtime::spawn_blocking(move || {
             done_rx
                 .recv_timeout(Duration::from_secs(25))
                 .map_err(|_| "macOS PDF 导出超时".to_string())?
         })
         .await
-        .map_err(|e| format!("等待 macOS PDF 导出任务失败: {e}"))?;
+        {
+            Ok(r) => r,
+            Err(e) => Err(format!("等待 macOS PDF 导出任务失败: {e}")),
+        };
 
-        // Release delegate cleanly on the main thread after callback finishes (or on timeout)
-        let _ = window.with_webview(move |_| unsafe {
-            let _ = Retained::from_raw(raw_delegate as *mut AnchorPrintDelegate);
-        });
+        // 通过状态机确保只有唯一一方释放代理与销毁窗口：
+        // 若仍在 Pending（即超时且回调未触发），切为 TIMED_OUT 交由迟到回调自释放并延迟销毁窗口
+        let destroy_deferred = match lifecycle.compare_exchange(
+            DELEGATE_STATE_PENDING,
+            DELEGATE_STATE_TIMED_OUT,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => true,
+            Err(DELEGATE_STATE_DONE) => false,
+            Err(_) => false,
+        };
 
-        wait_res
+        if !destroy_deferred {
+            // 等待主线程同步释放完毕后再返回销毁窗口，避免 `window.destroy()` 丢弃清理闭包造成泄漏
+            let (clean_tx, clean_rx) = mpsc::channel::<()>();
+            if window
+                .with_webview(move |_| {
+                    unsafe {
+                        let _ = Retained::from_raw(raw_delegate as *mut AnchorPrintDelegate);
+                    }
+                    let _ = clean_tx.send(());
+                })
+                .is_ok()
+            {
+                let _ = tauri::async_runtime::spawn_blocking(move || {
+                    let _ = clean_rx.recv_timeout(Duration::from_secs(3));
+                })
+                .await;
+            }
+        }
+
+        (wait_res, destroy_deferred)
     }
 }
 
@@ -263,12 +341,21 @@ mod macos_pdf {
 async fn run_platform_pdf_export(
     window: &tauri::WebviewWindow,
     dest_path: &Path,
-) -> Result<(), String> {
+) -> (Result<(), String>, bool) {
     macos_pdf::run(window, dest_path).await
 }
 
 #[cfg(target_os = "windows")]
 async fn run_platform_pdf_export(
+    window: &tauri::WebviewWindow,
+    dest_path: &Path,
+) -> (Result<(), String>, bool) {
+    let res = run_windows_pdf_export(window, dest_path).await;
+    (res, false)
+}
+
+#[cfg(target_os = "windows")]
+async fn run_windows_pdf_export(
     window: &tauri::WebviewWindow,
     dest_path: &Path,
 ) -> Result<(), String> {
@@ -352,8 +439,11 @@ async fn run_platform_pdf_export(
 async fn run_platform_pdf_export(
     _window: &tauri::WebviewWindow,
     _dest_path: &Path,
-) -> Result<(), String> {
-    Err("当前平台暂不支持静默直出 PDF，已切换系统打印预览".to_string())
+) -> (Result<(), String>, bool) {
+    (
+        Err("当前平台暂不支持静默直出 PDF，已切换系统打印预览".to_string()),
+        false,
+    )
 }
 
 #[cfg(test)]
