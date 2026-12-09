@@ -204,6 +204,8 @@ export interface GitStatus {
   isRepo: boolean;
   remoteUrl: string;
   branch: string;
+  /** 当前仓库是否处于分离头指针状态 */
+  isDetached?: boolean;
   dirtyCount: number;
   ahead: number;
   behind: number;

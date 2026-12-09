@@ -632,7 +632,16 @@ fn position_clothesline_on_cursor_monitor(win: &WebviewWindow) {
     }
 }
 
+/// 串行化非 macOS 平台晾衣绳窗口创建，防止延迟预热与全局热键并发建窗报错
+static CLOTHESLINE_WINDOW_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
+    std::sync::OnceLock::new();
+
 pub fn ensure_clothesline_window(app: &AppHandle) -> Result<WebviewWindow, String> {
+    let _create_guard = CLOTHESLINE_WINDOW_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
     if let Some(win) = app.get_webview_window(CLIPBOARD_WINDOW_LABEL) {
         return Ok(win);
     }
@@ -664,6 +673,7 @@ pub fn toggle_clothesline_window(
     let win = ensure_clothesline_window(app)?;
     if win.is_visible().unwrap_or(false) {
         let _ = win.hide();
+        let _ = app.emit_to(CLIPBOARD_WINDOW_LABEL, "clipboard://hidden", ());
         return Ok(());
     }
     on_before_show();
@@ -685,8 +695,33 @@ pub fn toggle_clothesline_window(
 pub fn hide_clothesline_window(app: &AppHandle) -> Result<(), String> {
     if let Some(win) = app.get_webview_window(CLIPBOARD_WINDOW_LABEL) {
         let _ = win.hide();
+        let _ = app.emit_to(CLIPBOARD_WINDOW_LABEL, "clipboard://hidden", ());
     }
     Ok(())
+}
+
+/// 关闭剪贴板功能开关时回到主事件循环，二次核查开关仍关闭且窗口隐藏后销毁闲置晾衣绳窗口，释放 WebView2 内存
+pub fn destroy_clothesline_window(
+    app: &AppHandle,
+    should_destroy: impl FnOnce(&AppHandle) -> bool + Send + 'static,
+) {
+    if app.get_webview_window(CLIPBOARD_WINDOW_LABEL).is_none() {
+        return;
+    }
+    let app_c = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if !should_destroy(&app_c) {
+            return;
+        }
+        if let Some(win) = app_c.get_webview_window(CLIPBOARD_WINDOW_LABEL) {
+            if win.is_visible().unwrap_or(false) {
+                return;
+            }
+            let _ = app_c.emit_to(CLIPBOARD_WINDOW_LABEL, "clipboard://hidden", ());
+            let _ = win.hide();
+            let _ = win.destroy();
+        }
+    });
 }
 
 pub fn is_clothesline_visible(app: &AppHandle) -> bool {

@@ -67,7 +67,7 @@ export const PermissionPromptModal: React.FC = () => {
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-4"
-      style={{ background: 'rgba(15, 23, 42, 0.44)', backdropFilter: 'blur(8px)' }}
+      style={{ background: 'rgba(15, 23, 42, 0.44)' }}
     >
       <div className="ap-card w-full max-w-[440px] p-5 space-y-4 shadow-2xl">
         <div className="flex items-start justify-between gap-3">

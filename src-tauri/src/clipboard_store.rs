@@ -13,6 +13,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 512 * 1024;
 pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 pub const MAX_CLIPBOARD_TITLE_CHARS: usize = 80;
+/// 剪贴板文本超过该字节阈值时外置为独立文件，避免 `index.json` 与列表 IPC 膨胀
+pub const CLIPBOARD_EXTERNAL_TEXT_THRESHOLD_BYTES: usize = 16 * 1024;
+/// 外置大文本在索引中保留的前缀预览字符数
+pub const CLIPBOARD_TEXT_PREVIEW_CHARS: usize = 2000;
 pub const THUMB_MAX_EDGE: u32 = 420;
 pub const DEFAULT_ACCENT_HEX: &str = "#64748B";
 pub const ANCHOR_SCREENSHOT_APP_ID: &str = "anchor.screenshot";
@@ -31,6 +35,8 @@ pub struct ClipboardItem {
     pub content_hash: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_rel_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub char_count: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -344,7 +350,48 @@ pub fn matches_ignored_app(ignored_apps: &[String], app_id: &str, app_name: &str
     })
 }
 
-fn generate_thumbnail_png(png_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+/// 锁外预处理完成的来源应用图标与提取主色（避免在持 `ClipboardStore` 互斥锁期间做 PNG 解码与缩放）
+#[derive(Debug, Clone, Default)]
+pub struct PreparedAppIcon {
+    pub resized_png: Option<Vec<u8>>,
+    pub extracted_color: Option<String>,
+}
+
+/// 剪贴板文本来源（内联文本或外置文本文件路径）
+#[derive(Debug, Clone)]
+pub enum ClipboardTextSource {
+    Inline(String),
+    ExternalFile(PathBuf),
+}
+
+/// 在持锁外解码并缩放来源应用图标为 64×64 PNG，同时提取代表色
+pub fn prepare_source_app_icon(source: &SourceAppMeta) -> PreparedAppIcon {
+    let Some(raw_png) = source.icon_png.as_deref() else {
+        return PreparedAppIcon::default();
+    };
+    if raw_png.is_empty() || raw_png.len() > 2 * 1024 * 1024 {
+        return PreparedAppIcon::default();
+    }
+    let Ok(decoded) = image::load_from_memory(raw_png) else {
+        return PreparedAppIcon::default();
+    };
+    let resized = decoded.resize_exact(64, 64, FilterType::Triangle);
+    let rgba = resized.to_rgba8();
+    let extracted_color = extract_dominant_accent_hex(rgba.as_raw());
+    let mut encoded = Cursor::new(Vec::new());
+    let resized_png = if resized.write_to(&mut encoded, ImageFormat::Png).is_ok() {
+        Some(encoded.into_inner())
+    } else {
+        None
+    };
+    PreparedAppIcon {
+        resized_png,
+        extracted_color,
+    }
+}
+
+/// 解码剪贴板图片并生成不超过 `THUMB_MAX_EDGE` 的 PNG 缩略图（可在锁外执行）
+pub fn generate_thumbnail_png(png_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     let img = image::load_from_memory(png_bytes)
         .map_err(|e| format!("Failed to decode clipboard image: {e}"))?;
     let (w, h) = img.dimensions();
@@ -390,6 +437,7 @@ impl ClipboardStore {
     pub fn open(cache_dir: PathBuf) -> Self {
         let _ = fs::create_dir_all(cache_dir.join("images"));
         let _ = fs::create_dir_all(cache_dir.join("app-icons"));
+        let _ = fs::create_dir_all(cache_dir.join("texts"));
         let index_path = cache_dir.join("index.json");
         let mut items = fs::read_to_string(&index_path)
             .ok()
@@ -397,7 +445,7 @@ impl ClipboardStore {
             .map(|idx| idx.items)
             .unwrap_or_default();
 
-        // Sort newest-first and drop orphaned image items whose backing files were wiped externally.
+        // 按时间倒序排列，并丢弃外部文件已被清理的孤立图片或外置大文本条目
         items.retain(|item| {
             if item.kind == "image" {
                 if let Some(rel) = item.image_rel_path.as_deref() {
@@ -406,6 +454,11 @@ impl ClipboardStore {
                         .unwrap_or(false);
                 }
                 return false;
+            }
+            if let Some(rel) = item.text_rel_path.as_deref() {
+                return resolve_safe_rel(&cache_dir, rel)
+                    .map(|p| p.is_file())
+                    .unwrap_or(false);
             }
             true
         });
@@ -435,6 +488,42 @@ impl ClipboardStore {
         resolve_safe_rel(&self.cache_dir, rel_path)
     }
 
+    /// 判断来源应用的图标与主题色是否已命中内存缓存（供调用方决定是否在锁外做图标解码）
+    pub fn has_cached_app_style(&self, source: &SourceAppMeta) -> bool {
+        if source.forced_color.is_some() && source.icon_png.is_none() {
+            return true;
+        }
+        let cache_key = Self::app_style_cache_key(source);
+        self.app_style_cache.contains_key(&cache_key)
+    }
+
+    /// 解析指定条目的完整文本来源（若为外置大文本则返回磁盘安全路径，供锁外读取）
+    pub fn resolve_item_text_source(&self, id: &str) -> Result<ClipboardTextSource, String> {
+        let item = self
+            .items
+            .iter()
+            .find(|it| it.id == id)
+            .ok_or_else(|| "剪贴板条目不存在或已被清理".to_string())?;
+        if let Some(rel) = item.text_rel_path.as_deref() {
+            let full = resolve_safe_rel(&self.cache_dir, rel)?;
+            return Ok(ClipboardTextSource::ExternalFile(full));
+        }
+        let text = item
+            .text
+            .clone()
+            .ok_or_else(|| "文本内容缺失".to_string())?;
+        Ok(ClipboardTextSource::Inline(text))
+    }
+
+    /// 生成来源应用图标与主题色内存缓存的归一化键名
+    fn app_style_cache_key(source: &SourceAppMeta) -> String {
+        if !source.app_id.trim().is_empty() {
+            source.app_id.trim().to_ascii_lowercase()
+        } else {
+            source.app_name.trim().to_ascii_lowercase()
+        }
+    }
+
     fn persist_index(&self) -> Result<(), String> {
         let payload = ClipboardHistoryIndex {
             version: 1,
@@ -445,18 +534,19 @@ impl ClipboardStore {
         atomic_write_text(&self.index_path, &(pretty + "\n"))
     }
 
-    fn resolve_app_icon_and_color(&mut self, source: &SourceAppMeta) -> (Option<String>, String) {
+    /// 解析并缓存来源应用图标路径与主题色，优先复用锁外预处理结果，未提供内存图标时回退读取磁盘缓存图标提取主色
+    fn resolve_app_icon_and_color(
+        &mut self,
+        source: &SourceAppMeta,
+        prepared_icon: Option<&PreparedAppIcon>,
+    ) -> (Option<String>, String) {
         if let Some(forced) = source.forced_color.as_ref() {
             if source.icon_png.is_none() {
                 return (None, forced.clone());
             }
         }
 
-        let cache_key = if !source.app_id.trim().is_empty() {
-            source.app_id.trim().to_ascii_lowercase()
-        } else {
-            source.app_name.trim().to_ascii_lowercase()
-        };
+        let cache_key = Self::app_style_cache_key(source);
 
         if let Some(cached) = self.app_style_cache.get(&cache_key) {
             let color = source
@@ -473,24 +563,25 @@ impl ClipboardStore {
         let mut extracted_color: Option<String> = None;
         let mut has_icon = icon_full.is_file();
 
-        if let Some(raw_png) = source.icon_png.as_deref() {
-            if !raw_png.is_empty() && raw_png.len() <= 2 * 1024 * 1024 {
-                if let Ok(decoded) = image::load_from_memory(raw_png) {
-                    let resized = decoded.resize_exact(64, 64, FilterType::Triangle);
-                    let rgba = resized.to_rgba8();
-                    extracted_color = extract_dominant_accent_hex(rgba.as_raw());
-                    if !has_icon {
-                        let mut encoded = Cursor::new(Vec::new());
-                        if resized.write_to(&mut encoded, ImageFormat::Png).is_ok() {
-                            let _ = fs::create_dir_all(self.cache_dir.join("app-icons"));
-                            if fs::write(&icon_full, encoded.into_inner()).is_ok() {
-                                has_icon = true;
-                            }
-                        }
+        let prepared_owned = if prepared_icon.is_none() && source.icon_png.is_some() {
+            Some(prepare_source_app_icon(source))
+        } else {
+            None
+        };
+        let effective_prepared = prepared_icon.or(prepared_owned.as_ref());
+
+        if let Some(prepared) = effective_prepared {
+            extracted_color = prepared.extracted_color.clone();
+            if !has_icon {
+                if let Some(resized_png) = prepared.resized_png.as_deref() {
+                    let _ = fs::create_dir_all(self.cache_dir.join("app-icons"));
+                    if fs::write(&icon_full, resized_png).is_ok() {
+                        has_icon = true;
                     }
                 }
             }
-        } else if has_icon {
+        }
+        if extracted_color.is_none() && has_icon {
             if let Ok(existing_bytes) = fs::read(&icon_full) {
                 if let Ok(decoded) = image::load_from_memory(&existing_bytes) {
                     extracted_color = extract_dominant_accent_hex(decoded.to_rgba8().as_raw());
@@ -515,31 +606,57 @@ impl ClipboardStore {
         source: &SourceAppMeta,
         now_ms: u64,
     ) -> Result<Option<ClipboardItem>, String> {
+        let content_hash = compute_sha256_hex(text.as_bytes());
+        self.upsert_text_prepared(text, content_hash, source, None, now_ms)
+    }
+
+    /// 写入或去重置顶文本条目：超过 16 KB 自动外置为 `texts/<id>.txt`，索引仅留前 2000 字符预览
+    pub fn upsert_text_prepared(
+        &mut self,
+        text: String,
+        content_hash: String,
+        source: &SourceAppMeta,
+        prepared_icon: Option<&PreparedAppIcon>,
+        now_ms: u64,
+    ) -> Result<Option<ClipboardItem>, String> {
         if text.trim().is_empty() || text.len() > MAX_CLIPBOARD_TEXT_BYTES {
             return Ok(None);
         }
 
-        let content_hash = compute_sha256_hex(text.as_bytes());
-        let (icon_rel, app_color) = self.resolve_app_icon_and_color(source);
+        let (icon_rel, app_color) = self.resolve_app_icon_and_color(source, prepared_icon);
 
         if let Some(pos) = self
             .items
             .iter()
             .position(|it| it.kind == "text" && it.content_hash == content_hash)
         {
-            let mut item = self.items.remove(pos);
-            item.updated_at = now_ms;
-            if !source.app_name.trim().is_empty() {
-                item.source_app_name = source.app_name.clone();
-                item.source_app_id = source.app_id.clone();
-                if icon_rel.is_some() {
-                    item.source_app_icon_rel_path = icon_rel;
+            let backing_ok = self.items[pos]
+                .text_rel_path
+                .as_deref()
+                .map(|rel| {
+                    resolve_safe_rel(&self.cache_dir, rel)
+                        .map(|p| p.is_file())
+                        .unwrap_or(false)
+                })
+                .unwrap_or(true);
+            if backing_ok {
+                let mut item = self.items.remove(pos);
+                item.updated_at = now_ms;
+                if !source.app_name.trim().is_empty() {
+                    item.source_app_name = source.app_name.clone();
+                    item.source_app_id = source.app_id.clone();
+                    if icon_rel.is_some() {
+                        item.source_app_icon_rel_path = icon_rel;
+                    }
+                    item.source_app_color = app_color;
                 }
-                item.source_app_color = app_color;
+                self.items.insert(0, item.clone());
+                self.persist_index()?;
+                return Ok(Some(item));
             }
-            self.items.insert(0, item.clone());
-            self.persist_index()?;
-            return Ok(Some(item));
+            // 旧条目的外置大文本文件已缺失，移除失效旧条目避免与新条目产生重复僵尸记录
+            let stale = self.items.remove(pos);
+            self.remove_item_files(&stale);
         }
 
         let id = generate_clipboard_id(now_ms);
@@ -547,12 +664,24 @@ impl ClipboardStore {
         let char_count = text.chars().count();
         let byte_size = text.len() as u64;
 
+        let (inline_text, text_rel_path) = if text.len() > CLIPBOARD_EXTERNAL_TEXT_THRESHOLD_BYTES {
+            let rel = format!("texts/{id}.txt");
+            let _ = fs::create_dir_all(self.cache_dir.join("texts"));
+            atomic_write_text(&self.cache_dir.join(&rel), &text)
+                .map_err(|e| format!("Failed to write external clipboard text: {e}"))?;
+            let preview: String = text.chars().take(CLIPBOARD_TEXT_PREVIEW_CHARS).collect();
+            (Some(preview), Some(rel))
+        } else {
+            (Some(text), None)
+        };
+
         let item = ClipboardItem {
             id,
             kind: "text".to_string(),
             sub_kind: Some(sub_kind),
             content_hash,
-            text: Some(text),
+            text: inline_text,
+            text_rel_path,
             char_count: Some(char_count),
             image_rel_path: None,
             thumb_rel_path: None,
@@ -570,61 +699,89 @@ impl ClipboardStore {
         };
 
         self.items.insert(0, item.clone());
+        if let Err(err) = self.persist_index() {
+            self.items.remove(0);
+            self.remove_item_files(&item);
+            return Err(err);
+        }
+        Ok(Some(item))
+    }
+
+    /// 检查图片哈希是否已存在且缓存文件完好，若命中则直接置顶并返回；若原图已丢失则清理失效旧条目避免残留僵尸记录
+    pub fn touch_duplicate_image(
+        &mut self,
+        content_hash: &str,
+        source: &SourceAppMeta,
+        prepared_icon: Option<&PreparedAppIcon>,
+        now_ms: u64,
+    ) -> Result<Option<ClipboardItem>, String> {
+        let Some(pos) = self
+            .items
+            .iter()
+            .position(|it| it.kind == "image" && it.content_hash == content_hash)
+        else {
+            return Ok(None);
+        };
+        let backing_exists = self.items[pos]
+            .image_rel_path
+            .as_deref()
+            .and_then(|rel| resolve_safe_rel(&self.cache_dir, rel).ok())
+            .map(|p| p.is_file())
+            .unwrap_or(false);
+        if !backing_exists {
+            let stale = self.items.remove(pos);
+            self.remove_item_files(&stale);
+            return Ok(None);
+        }
+        let (icon_rel, app_color) = self.resolve_app_icon_and_color(source, prepared_icon);
+        let mut item = self.items.remove(pos);
+        item.updated_at = now_ms;
+        if !source.app_name.trim().is_empty() {
+            item.source_app_name = source.app_name.clone();
+            item.source_app_id = source.app_id.clone();
+            if icon_rel.is_some() {
+                item.source_app_icon_rel_path = icon_rel;
+            }
+            item.source_app_color = app_color;
+        }
+        self.items.insert(0, item.clone());
         self.persist_index()?;
         Ok(Some(item))
     }
 
-    pub fn upsert_image(
+    /// 写入已在锁外完成解码与缩略图生成的图片条目，仅在落盘和更新索引期间短持锁
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_prepared_image(
         &mut self,
         png_bytes: &[u8],
+        content_hash: String,
+        width: u32,
+        height: u32,
+        thumb_bytes: &[u8],
         source: &SourceAppMeta,
+        prepared_icon: Option<&PreparedAppIcon>,
         now_ms: u64,
-    ) -> Result<Option<ClipboardItem>, String> {
-        if png_bytes.is_empty() || png_bytes.len() > MAX_CLIPBOARD_IMAGE_BYTES {
-            return Ok(None);
-        }
-
-        let content_hash = compute_sha256_hex(png_bytes);
-        let (icon_rel, app_color) = self.resolve_app_icon_and_color(source);
-
-        if let Some(pos) = self
-            .items
-            .iter()
-            .position(|it| it.kind == "image" && it.content_hash == content_hash)
+    ) -> Result<ClipboardItem, String> {
+        if let Some(existing) =
+            self.touch_duplicate_image(&content_hash, source, prepared_icon, now_ms)?
         {
-            let backing_exists = self.items[pos]
-                .image_rel_path
-                .as_deref()
-                .and_then(|rel| resolve_safe_rel(&self.cache_dir, rel).ok())
-                .map(|p| p.is_file())
-                .unwrap_or(false);
-            if backing_exists {
-                let mut item = self.items.remove(pos);
-                item.updated_at = now_ms;
-                if !source.app_name.trim().is_empty() {
-                    item.source_app_name = source.app_name.clone();
-                    item.source_app_id = source.app_id.clone();
-                    if icon_rel.is_some() {
-                        item.source_app_icon_rel_path = icon_rel;
-                    }
-                    item.source_app_color = app_color;
-                }
-                self.items.insert(0, item.clone());
-                self.persist_index()?;
-                return Ok(Some(item));
-            }
+            return Ok(existing);
         }
 
-        let (width, height, thumb_bytes) = generate_thumbnail_png(png_bytes)?;
+        let (icon_rel, app_color) = self.resolve_app_icon_and_color(source, prepared_icon);
         let id = generate_clipboard_id(now_ms);
         let image_rel = format!("images/{id}.png");
         let thumb_rel = format!("images/{id}.thumb.png");
 
         let _ = fs::create_dir_all(self.cache_dir.join("images"));
-        fs::write(self.cache_dir.join(&image_rel), png_bytes)
+        let image_full = self.cache_dir.join(&image_rel);
+        let thumb_full = self.cache_dir.join(&thumb_rel);
+        fs::write(&image_full, png_bytes)
             .map_err(|e| format!("Failed to write clipboard image: {e}"))?;
-        fs::write(self.cache_dir.join(&thumb_rel), &thumb_bytes)
-            .map_err(|e| format!("Failed to write clipboard thumbnail: {e}"))?;
+        if let Err(e) = fs::write(&thumb_full, thumb_bytes) {
+            let _ = fs::remove_file(&image_full);
+            return Err(format!("Failed to write clipboard thumbnail: {e}"));
+        }
 
         let byte_size = (png_bytes.len() + thumb_bytes.len()) as u64;
         let item = ClipboardItem {
@@ -633,6 +790,7 @@ impl ClipboardStore {
             sub_kind: None,
             content_hash,
             text: None,
+            text_rel_path: None,
             char_count: None,
             image_rel_path: Some(image_rel),
             thumb_rel_path: Some(thumb_rel),
@@ -650,7 +808,42 @@ impl ClipboardStore {
         };
 
         self.items.insert(0, item.clone());
-        self.persist_index()?;
+        if let Err(err) = self.persist_index() {
+            self.items.remove(0);
+            self.remove_item_files(&item);
+            return Err(err);
+        }
+        Ok(item)
+    }
+
+    /// 兼容封装：一步完成图片查重、缩略图解码缩放与索引落盘（供单元测试及同步调用方使用）
+    #[allow(dead_code)]
+    pub fn upsert_image(
+        &mut self,
+        png_bytes: &[u8],
+        source: &SourceAppMeta,
+        now_ms: u64,
+    ) -> Result<Option<ClipboardItem>, String> {
+        if png_bytes.is_empty() || png_bytes.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+            return Ok(None);
+        }
+
+        let content_hash = compute_sha256_hex(png_bytes);
+        if let Some(existing) = self.touch_duplicate_image(&content_hash, source, None, now_ms)? {
+            return Ok(Some(existing));
+        }
+
+        let (width, height, thumb_bytes) = generate_thumbnail_png(png_bytes)?;
+        let item = self.insert_prepared_image(
+            png_bytes,
+            content_hash,
+            width,
+            height,
+            &thumb_bytes,
+            source,
+            None,
+            now_ms,
+        )?;
         Ok(Some(item))
     }
 
@@ -821,6 +1014,11 @@ impl ClipboardStore {
                 let _ = fs::remove_file(path);
             }
         }
+        if let Some(rel) = item.text_rel_path.as_deref() {
+            if let Ok(path) = resolve_safe_rel(&self.cache_dir, rel) {
+                let _ = fs::remove_file(path);
+            }
+        }
     }
 }
 
@@ -829,7 +1027,9 @@ fn resolve_safe_rel(cache_dir: &Path, rel_path: &str) -> Result<PathBuf, String>
     if trimmed.is_empty() || trimmed.contains("..") || trimmed.starts_with('/') {
         return Err(format!("Unsafe clipboard asset path: {rel_path}"));
     }
-    let valid_prefix = trimmed.starts_with("images/") || trimmed.starts_with("app-icons/");
+    let valid_prefix = trimmed.starts_with("images/")
+        || trimmed.starts_with("app-icons/")
+        || trimmed.starts_with("texts/");
     if !valid_prefix {
         return Err(format!("Clipboard asset path outside allowed folder: {rel_path}"));
     }

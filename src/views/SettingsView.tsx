@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import {
   AlertCircle,
   ArrowUpCircle,
@@ -29,6 +30,7 @@ import type {
   AccentColor,
   GitAuth,
   GitAuthMode,
+  GitStatus,
   Lang,
   QuickCaptureDefaultMode,
   StorageMode,
@@ -85,6 +87,40 @@ function ToggleSwitch({
   );
 }
 
+/** 计算设置页 Git 状态胶囊的配色与展示文案（显式区分分离头指针与正常分支） */
+function resolveGitStatusBadge(
+  gitStatus: GitStatus,
+  zh: boolean,
+  t: ReturnType<typeof getDict>,
+): { background: string; color: string; text: string } {
+  if (!gitStatus.gitAvailable) {
+    return {
+      background: 'var(--status-red-soft)',
+      color: 'var(--status-red)',
+      text: 'Git Missing',
+    };
+  }
+  if (!gitStatus.isRepo) {
+    return {
+      background: 'var(--bg-subtle)',
+      color: 'var(--text-2)',
+      text: gitStatus.gitVersion || 'Git Ready',
+    };
+  }
+  let branchLabel = gitStatus.branch || 'main';
+  if (gitStatus.isDetached) {
+    branchLabel = zh ? 'HEAD（分离）' : 'HEAD (detached)';
+  }
+  const syncSuffix =
+    gitStatus.dirtyCount > 0 ? t.gitDirtyCount(gitStatus.dirtyCount) : t.gitSyncedClean;
+  const needsAttention = Boolean(gitStatus.isDetached) || gitStatus.dirtyCount > 0;
+  return {
+    background: needsAttention ? 'var(--status-orange-soft)' : 'var(--status-green-soft)',
+    color: needsAttention ? 'var(--status-orange)' : 'var(--status-green)',
+    text: `${branchLabel} · ${syncSuffix}`,
+  };
+}
+
 export function SettingsView() {
   const {
     config,
@@ -100,6 +136,8 @@ export function SettingsView() {
     openNewDraftSticky,
     switchDataDir,
     switchStorageMode,
+    refreshSnapshots,
+    refreshGitStatus,
     restoreSnapshot,
     cleanupOrphanAttachments,
     bindGitRemote,
@@ -114,7 +152,47 @@ export function SettingsView() {
     importBackup,
     wipeAllData,
     pushToast,
-  } = useWorkbenchStore();
+  } = useWorkbenchStore(
+    useShallow((s) => ({
+      config: s.config,
+      snapshots: s.snapshots,
+      gitStatus: s.gitStatus,
+      gitSyncState: s.gitSyncState,
+      gitLastError: s.gitLastError,
+      updateState: s.updateState,
+      updateConfig: s.updateConfig,
+      updateQuickCaptureShortcut: s.updateQuickCaptureShortcut,
+      updateStickyShortcut: s.updateStickyShortcut,
+      openQuickCapture: s.openQuickCapture,
+      openNewDraftSticky: s.openNewDraftSticky,
+      switchDataDir: s.switchDataDir,
+      switchStorageMode: s.switchStorageMode,
+      refreshSnapshots: s.refreshSnapshots,
+      refreshGitStatus: s.refreshGitStatus,
+      restoreSnapshot: s.restoreSnapshot,
+      cleanupOrphanAttachments: s.cleanupOrphanAttachments,
+      bindGitRemote: s.bindGitRemote,
+      cloneGitRemote: s.cloneGitRemote,
+      syncGitNow: s.syncGitNow,
+      checkForUpdates: s.checkForUpdates,
+      clearIgnoredUpdateVersion: s.clearIgnoredUpdateVersion,
+      downloadAndInstallUpdate: s.downloadAndInstallUpdate,
+      relaunchToApplyUpdate: s.relaunchToApplyUpdate,
+      buildExportPayload: s.buildExportPayload,
+      markExported: s.markExported,
+      importBackup: s.importBackup,
+      wipeAllData: s.wipeAllData,
+      pushToast: s.pushToast,
+    })),
+  );
+
+  // 进入设置页时按需刷新最新快照列表与完整 Git 提交历史，日常编辑期间零重复扫描
+  useEffect(() => {
+    void refreshSnapshots();
+    if (isTauriRuntime() && config.storageMode === 'git') {
+      void refreshGitStatus(true);
+    }
+  }, [config.storageMode, refreshSnapshots, refreshGitStatus]);
 
   const t = getDict(config.lang);
   const zh = config.lang === 'zh';
@@ -144,7 +222,9 @@ export function SettingsView() {
 
   useEffect(() => {
     setGitRemoteUrl(config.gitRemoteUrl || gitStatus?.remoteUrl || '');
-    setGitBranch(config.gitBranch || gitStatus?.branch || 'main');
+    const safeStatusBranch =
+      gitStatus && !gitStatus.isDetached && gitStatus.branch ? gitStatus.branch : '';
+    setGitBranch(config.gitBranch || safeStatusBranch || 'main');
     setGitAuthMode(config.gitAuthMode || 'system');
     setGitUsername(config.gitUsername || '');
     setGitToken(config.gitToken || '');
@@ -156,6 +236,7 @@ export function SettingsView() {
     config.gitToken,
     gitStatus?.remoteUrl,
     gitStatus?.branch,
+    gitStatus?.isDetached,
   ]);
 
   useEffect(() => {
@@ -784,37 +865,20 @@ export function SettingsView() {
                   </div>
                 </div>
 
-                {desktop && gitStatus && (
-                  <div
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11.5px] font-medium shrink-0 self-end"
-                    style={{
-                      background: !gitStatus.gitAvailable
-                        ? 'var(--status-red-soft)'
-                        : gitStatus.isRepo
-                          ? gitStatus.dirtyCount > 0
-                            ? 'var(--status-orange-soft)'
-                            : 'var(--status-green-soft)'
-                          : 'var(--bg-subtle)',
-                      color: !gitStatus.gitAvailable
-                        ? 'var(--status-red)'
-                        : gitStatus.isRepo
-                          ? gitStatus.dirtyCount > 0
-                            ? 'var(--status-orange)'
-                            : 'var(--status-green)'
-                          : 'var(--text-2)',
-                    }}
-                  >
-                    {gitStatus.isRepo
-                      ? `${gitStatus.branch || 'main'} · ${
-                          gitStatus.dirtyCount > 0
-                            ? t.gitDirtyCount(gitStatus.dirtyCount)
-                            : t.gitSyncedClean
-                        }`
-                      : gitStatus.gitAvailable
-                        ? gitStatus.gitVersion || 'Git Ready'
-                        : 'Git Missing'}
-                  </div>
-                )}
+                {desktop && gitStatus && (() => {
+                  const badge = resolveGitStatusBadge(gitStatus, zh, t);
+                  return (
+                    <div
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11.5px] font-medium shrink-0 self-end"
+                      style={{
+                        background: badge.background,
+                        color: badge.color,
+                      }}
+                    >
+                      {badge.text}
+                    </div>
+                  );
+                })()}
               </div>
 
           {desktop && gitStatus && !gitStatus.gitAvailable && (

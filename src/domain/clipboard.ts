@@ -10,6 +10,8 @@ export interface ClipboardItem {
   subKind?: ClipboardTextSubKind;
   contentHash: string;
   text?: string;
+  /** 超过 16 KB 的大文本外置相对路径（`texts/<id>.txt`），预览弹窗按需读取完整原文 */
+  textRelPath?: string;
   charCount?: number;
   imageRelPath?: string;
   thumbRelPath?: string;

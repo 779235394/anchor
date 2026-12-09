@@ -1,4 +1,5 @@
 import { useMemo, useState, type DragEvent } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import {
   ArrowRight,
   Calendar,
@@ -43,8 +44,9 @@ function nextStatus(st: TaskStatus): TaskStatus | null {
 
 export function KanbanView() {
   const {
-    config,
-    data,
+    lang,
+    tasks,
+    projects,
     inspector,
     openInspector,
     taskProjectFilter,
@@ -52,9 +54,22 @@ export function KanbanView() {
     addTask,
     moveTaskStatus,
     toggleTask,
-  } = useWorkbenchStore();
+  } = useWorkbenchStore(
+    useShallow((s) => ({
+      lang: s.config.lang,
+      tasks: s.data.tasks,
+      projects: s.data.projects,
+      inspector: s.inspector,
+      openInspector: s.openInspector,
+      taskProjectFilter: s.taskProjectFilter,
+      setTaskProjectFilter: s.setTaskProjectFilter,
+      addTask: s.addTask,
+      moveTaskStatus: s.moveTaskStatus,
+      toggleTask: s.toggleTask,
+    })),
+  );
 
-  const t = getDict(config.lang);
+  const t = getDict(lang);
   const today = todayStr();
 
   const [query, setQuery] = useState('');
@@ -69,8 +84,8 @@ export function KanbanView() {
   const [hoverCol, setHoverCol] = useState<TaskStatus | null>(null);
   const [hoverCardId, setHoverCardId] = useState<string | null>(null);
 
-  const activeTasks = useMemo(() => data.tasks.filter(isActive), [data.tasks]);
-  const activeProjects = useMemo(() => data.projects.filter(isActive), [data.projects]);
+  const activeTasks = useMemo(() => tasks.filter(isActive), [tasks]);
+  const activeProjects = useMemo(() => projects.filter(isActive), [projects]);
   const projectMap = useMemo(
     () => new Map(activeProjects.map((p) => [p.id, p])),
     [activeProjects],
@@ -322,7 +337,7 @@ export function KanbanView() {
                 className="text-[12px] font-medium px-2 py-1 rounded-[8px] hover:bg-[var(--bg-subtle-hover)]"
                 style={{ color: 'var(--accent)' }}
               >
-                {config.lang === 'zh' ? '重置筛选' : 'Reset'}
+                {lang === 'zh' ? '重置筛选' : 'Reset'}
               </button>
             )}
           </div>
@@ -385,7 +400,7 @@ export function KanbanView() {
                         }}
                       />
                       <span className="text-[14px] font-semibold truncate">
-                        {taskStatusLabel(colStatus, config.lang)}
+                        {taskStatusLabel(colStatus, lang)}
                       </span>
                       <span
                         className="text-[11px] font-semibold px-1.5 py-[1px] rounded-full min-w-[20px] text-center"
@@ -529,7 +544,7 @@ export function KanbanView() {
                               {next && (
                                 <button
                                   type="button"
-                                  title={`${taskStatusLabel(next, config.lang)}`}
+                                  title={`${taskStatusLabel(next, lang)}`}
                                   onClick={(e) => {
                                     e.stopPropagation();
                                     moveTaskStatus(task.id, next);
@@ -563,7 +578,7 @@ export function KanbanView() {
                                   <Calendar className="w-2.5 h-2.5" />
                                   {task.startDate && task.due && task.startDate !== task.due
                                     ? `${task.startDate.slice(5).replace('-', '/')}→${task.due.slice(5).replace('-', '/')}`
-                                    : humanDate(task.due || task.startDate || '', config.lang, today)}
+                                    : humanDate(task.due || task.startDate || '', lang, today)}
                                   {task.startTime
                                     ? ` ${formatTimeRange(task.startTime, task.endTime)}`
                                     : ''}

@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import {
   BookOpen,
   CheckCircle2,
@@ -26,16 +27,25 @@ type PaletteHit = SearchHit | {
 
 export function CommandPalette() {
   const {
-    config,
+    lang,
     data,
     commandPaletteOpen,
     setCommandPaletteOpen,
     setView,
-    openInspector,
     openDoc,
     openStickyWindow,
-  } = useWorkbenchStore();
-  const t = getDict(config.lang);
+  } = useWorkbenchStore(
+    useShallow((s) => ({
+      lang: s.config.lang,
+      data: s.data,
+      commandPaletteOpen: s.commandPaletteOpen,
+      setCommandPaletteOpen: s.setCommandPaletteOpen,
+      setView: s.setView,
+      openDoc: s.openDoc,
+      openStickyWindow: s.openStickyWindow,
+    })),
+  );
+  const t = getDict(lang);
 
   const [query, setQuery] = useState('');
   const [cursor, setCursor] = useState(0);
@@ -102,10 +112,11 @@ export function CommandPalette() {
         setView('stickies');
       }
     } else {
-      setView(hit.view);
-      if (hit.kind !== 'note') {
-        openInspector({ kind: hit.kind, id: hit.entityId });
+      let targetInspector: { kind: 'task' | 'project'; id: string } | null = null;
+      if (hit.kind === 'task' || hit.kind === 'project') {
+        targetInspector = { kind: hit.kind, id: hit.entityId };
       }
+      setView(hit.view, targetInspector);
     }
     setCommandPaletteOpen(false);
   };
@@ -143,7 +154,7 @@ export function CommandPalette() {
   return (
     <div
       className="fixed inset-0 z-50 flex items-start justify-center pt-[12vh] px-4"
-      style={{ background: 'var(--backdrop-mask)', backdropFilter: 'blur(8px)' }}
+      style={{ background: 'var(--backdrop-mask)' }}
       onClick={() => setCommandPaletteOpen(false)}
     >
       <div

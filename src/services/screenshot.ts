@@ -8,16 +8,6 @@ import type {
 import type { AppConfig } from '@/domain/types';
 import { isTauriRuntime } from './storage';
 
-export function uint8ArrayToBase64(bytes: Uint8Array): string {
-  const chunkSize = 0x8000;
-  let binary = '';
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
-    binary += String.fromCharCode(...slice);
-  }
-  return btoa(binary);
-}
-
 export const screenshotApi = {
   async startScreenshot(): Promise<ScreenshotMonitorSession | null> {
     if (!isTauriRuntime()) return null;
@@ -46,13 +36,10 @@ export const screenshotApi = {
     await invoke('cancel_screenshot_cmd');
   },
 
-  async completeCopy(pngBytes: Uint8Array, width: number, height: number): Promise<void> {
+  /** 通过原生二进制 IPC 将截图 PNG 写入系统剪贴板与历史记录 */
+  async completeCopy(pngBytes: Uint8Array, _width?: number, _height?: number): Promise<void> {
     if (!isTauriRuntime()) return;
-    await invoke('complete_screenshot_copy_cmd', {
-      pngBase64: uint8ArrayToBase64(pngBytes),
-      width,
-      height,
-    });
+    await invoke('complete_screenshot_copy_cmd', pngBytes);
   },
 
   async copyColor(hexColor: string): Promise<void> {
@@ -60,24 +47,25 @@ export const screenshotApi = {
     await invoke('copy_screenshot_color_cmd', { hexColor });
   },
 
+  /** 通过原生二进制 IPC 保存截图 PNG 至磁盘 */
   async saveFile(pngBytes: Uint8Array): Promise<string | null> {
     if (!isTauriRuntime()) return null;
-    return invoke<string | null>('save_screenshot_file_cmd', {
-      pngBase64: uint8ArrayToBase64(pngBytes),
-    });
+    return invoke<string | null>('save_screenshot_file_cmd', pngBytes);
   },
 
+  /** 通过原生二进制 IPC 创建置顶屏幕贴图窗口 */
   async pinScreenshot(
     pngBytes: Uint8Array,
     width: number,
     height: number,
     rect: LogicalRect,
   ): Promise<ScreenPinMeta> {
-    return invoke<ScreenPinMeta>('pin_screenshot_cmd', {
-      pngBase64: uint8ArrayToBase64(pngBytes),
-      width,
-      height,
-      rect,
+    return invoke<ScreenPinMeta>('pin_screenshot_cmd', pngBytes, {
+      headers: {
+        'x-width': String(width),
+        'x-height': String(height),
+        'x-rect': encodeURIComponent(JSON.stringify(rect)),
+      },
     });
   },
 

@@ -18,8 +18,9 @@ export function DocMarkdownViewer({
   onToggleTask,
   className = '',
 }: DocMarkdownViewerProps) {
-  const { config, pushToast } = useWorkbenchStore();
-  const t = getDict(config.lang);
+  const lang = useWorkbenchStore((s) => s.config.lang);
+  const pushToast = useWorkbenchStore((s) => s.pushToast);
+  const t = getDict(lang);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [lightboxSrc, setLightboxSrc] = useState<string | null>(null);
 
@@ -153,7 +154,7 @@ export function DocMarkdownViewer({
       {lightboxSrc && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center p-6"
-          style={{ background: 'rgba(0,0,0,0.72)', backdropFilter: 'blur(4px)' }}
+          style={{ background: 'rgba(0,0,0,0.78)' }}
           onClick={() => setLightboxSrc(null)}
         >
           <button

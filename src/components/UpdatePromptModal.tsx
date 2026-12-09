@@ -8,6 +8,7 @@ import {
   RotateCcw,
   X,
 } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { getDict } from '@/i18n';
 import { isTauriRuntime, storageApi } from '@/services/storage';
 import { APP_VERSION, formatBytesMb } from '@/services/updater';
@@ -16,7 +17,7 @@ import { RichTextView } from '@/components/RichTextView';
 
 export function UpdatePromptModal() {
   const {
-    config,
+    lang,
     updateState,
     updateModalOpen,
     setUpdateModalOpen,
@@ -25,10 +26,22 @@ export function UpdatePromptModal() {
     downloadAndInstallUpdate,
     relaunchToApplyUpdate,
     checkForUpdates,
-  } = useWorkbenchStore();
+  } = useWorkbenchStore(
+    useShallow((s) => ({
+      lang: s.config.lang,
+      updateState: s.updateState,
+      updateModalOpen: s.updateModalOpen,
+      setUpdateModalOpen: s.setUpdateModalOpen,
+      snoozeUpdateModal: s.snoozeUpdateModal,
+      skipUpdateVersion: s.skipUpdateVersion,
+      downloadAndInstallUpdate: s.downloadAndInstallUpdate,
+      relaunchToApplyUpdate: s.relaunchToApplyUpdate,
+      checkForUpdates: s.checkForUpdates,
+    })),
+  );
 
-  const t = getDict(config.lang);
-  const zh = config.lang === 'zh';
+  const t = getDict(lang);
+  const zh = lang === 'zh';
   const desktop = isTauriRuntime();
 
   const visible =
@@ -57,7 +70,6 @@ export function UpdatePromptModal() {
       className="fixed inset-0 z-50 flex items-center justify-center p-4"
       style={{
         background: 'var(--backdrop-mask)',
-        backdropFilter: 'blur(8px)',
       }}
       onClick={handleClose}
     >

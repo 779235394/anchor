@@ -16,7 +16,10 @@ import {
   type Task,
   type TaskStatus,
 } from '@/domain/types';
-import { attachmentRelPathToMobileUrl } from '@/domain/mobileSync';
+import {
+  attachmentRelPathToMobileThumbUrl,
+  attachmentRelPathToMobileUrl,
+} from '@/domain/mobileSync';
 import { buildTaskFieldsFromContent, getTaskEditorContent } from '@/domain/taskContent';
 import { getProjectColorMeta } from '@/domain/projectColor';
 import { shiftDate, todayStr } from '@/domain/date';
@@ -156,7 +159,7 @@ export function MobileTaskEditor({
   return (
     <div
       className="fixed inset-0 z-50 flex flex-col justify-end"
-      style={{ background: 'var(--backdrop-mask)', backdropFilter: 'blur(8px)' }}
+      style={{ background: 'var(--backdrop-mask)' }}
       onClick={onClose}
     >
       <div
@@ -442,6 +445,10 @@ export function MobileTaskEditor({
                     att.kind === 'image' && att.relPath
                       ? attachmentRelPathToMobileUrl(att.relPath)
                       : null;
+                  const thumbUrl =
+                    att.kind === 'image' && att.relPath
+                      ? attachmentRelPathToMobileThumbUrl(att.relPath)
+                      : null;
                   return (
                     <div
                       key={att.id}
@@ -453,8 +460,10 @@ export function MobileTaskEditor({
                     >
                       {imgUrl ? (
                         <img
-                          src={imgUrl}
+                          src={thumbUrl || imgUrl}
                           alt={att.name}
+                          loading="lazy"
+                          decoding="async"
                           onClick={() => onPreviewImage(imgUrl)}
                           className="w-full h-full object-cover cursor-pointer"
                         />

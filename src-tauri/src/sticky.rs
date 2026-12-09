@@ -4,9 +4,9 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 #[cfg(not(target_os = "windows"))]
 use tauri::LogicalPosition;
 #[cfg(target_os = "windows")]
@@ -62,9 +62,14 @@ impl Default for StickyBounds {
     }
 }
 
+const STICKY_BOUNDS_DEBOUNCE_MS: u64 = 400;
+
 pub struct StickyState {
     bounds_path: PathBuf,
-    bounds: Mutex<HashMap<String, StickyBounds>>,
+    bounds: Arc<Mutex<HashMap<String, StickyBounds>>>,
+    bounds_seq: Arc<AtomicU64>,
+    bounds_dirty: Arc<AtomicBool>,
+    bounds_flush_lock: Arc<Mutex<()>>,
     open_ids: Mutex<HashSet<String>>,
     /// 与 `AppRuntime.shard_lock` 共享同一进程级分片写锁，消除便签与主窗/移动端并发写盘隔离
     pub shard_lock: Arc<Mutex<()>>,
@@ -77,7 +82,10 @@ impl StickyState {
         let loaded = load_bounds_map(&bounds_path);
         Self {
             bounds_path,
-            bounds: Mutex::new(loaded),
+            bounds: Arc::new(Mutex::new(loaded)),
+            bounds_seq: Arc::new(AtomicU64::new(0)),
+            bounds_dirty: Arc::new(AtomicBool::new(false)),
+            bounds_flush_lock: Arc::new(Mutex::new(())),
             open_ids: Mutex::new(HashSet::new()),
             shard_lock,
         }
@@ -91,22 +99,93 @@ impl StickyState {
             .unwrap_or_default()
     }
 
+    /// 立即更新并同步落盘便签几何/透明度配置（用于开窗定位、透明度设置等低频显式操作）
     pub fn update_bounds(&self, sticky_id: &str, update_fn: impl FnOnce(&mut StickyBounds)) -> StickyBounds {
-        let mut map = self.bounds.lock().unwrap();
-        let entry = map.entry(sticky_id.to_string()).or_default();
-        update_fn(entry);
-        entry.width = entry.width.max(MIN_STICKY_WIDTH);
-        entry.height = entry.height.max(MIN_STICKY_HEIGHT);
-        entry.opacity = clamp_opacity(entry.opacity);
-        let cloned = entry.clone();
-        let _ = save_bounds_map(&self.bounds_path, &map);
+        let _flush_guard = self.bounds_flush_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (cloned, snapshot) = {
+            let mut map = self.bounds.lock().unwrap();
+            let entry = map.entry(sticky_id.to_string()).or_default();
+            update_fn(entry);
+            entry.width = entry.width.max(MIN_STICKY_WIDTH);
+            entry.height = entry.height.max(MIN_STICKY_HEIGHT);
+            entry.opacity = clamp_opacity(entry.opacity);
+            // 持内存锁期间同步推进序号并清除脏标记，防止并发防抖拖动坐标被旧状态覆盖丢写
+            self.bounds_seq.fetch_add(1, Ordering::SeqCst);
+            self.bounds_dirty.store(false, Ordering::SeqCst);
+            (entry.clone(), map.clone())
+        };
+        if save_bounds_map(&self.bounds_path, &snapshot).is_err() {
+            self.bounds_dirty.store(true, Ordering::SeqCst);
+        }
         cloned
     }
 
+    /// 高频拖拽/缩放专用：仅更新内存几何并预约 400ms 尾缘防抖异步落盘，避免主事件循环被同步写盘阻塞
+    pub fn update_bounds_debounced(
+        &self,
+        sticky_id: &str,
+        update_fn: impl FnOnce(&mut StickyBounds),
+    ) -> StickyBounds {
+        let (cloned, seq) = {
+            let mut map = self.bounds.lock().unwrap();
+            let entry = map.entry(sticky_id.to_string()).or_default();
+            update_fn(entry);
+            entry.width = entry.width.max(MIN_STICKY_WIDTH);
+            entry.height = entry.height.max(MIN_STICKY_HEIGHT);
+            entry.opacity = clamp_opacity(entry.opacity);
+            // 持内存锁期间原子置脏并递增序号，与同步落盘保持严格全序
+            self.bounds_dirty.store(true, Ordering::SeqCst);
+            let next_seq = self.bounds_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            (entry.clone(), next_seq)
+        };
+
+        let path = self.bounds_path.clone();
+        let bounds = self.bounds.clone();
+        let bounds_seq = self.bounds_seq.clone();
+        let bounds_dirty = self.bounds_dirty.clone();
+        let flush_lock = self.bounds_flush_lock.clone();
+
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(STICKY_BOUNDS_DEBOUNCE_MS)).await;
+            if bounds_seq.load(Ordering::SeqCst) != seq || !bounds_dirty.load(Ordering::SeqCst) {
+                return;
+            }
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                flush_bounds_inner(&path, &bounds, &bounds_dirty, &flush_lock);
+            })
+            .await;
+        });
+
+        cloned
+    }
+
+    /// 立即同步将内存中未落盘的便签几何刷入 `sticky-bounds.json`（用于关窗或退出前同步刷盘）
+    pub fn flush_bounds_now(&self) {
+        flush_bounds_inner(
+            &self.bounds_path,
+            &self.bounds,
+            &self.bounds_dirty,
+            &self.bounds_flush_lock,
+        );
+    }
+
+    /// 删除指定便签的几何记录并同步落盘（用于空便签自动清理场景）
     pub fn remove_bounds(&self, sticky_id: &str) {
-        if let Ok(mut map) = self.bounds.lock() {
+        let _flush_guard = self.bounds_flush_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let snapshot = if let Ok(mut map) = self.bounds.lock() {
             if map.remove(sticky_id).is_some() {
-                let _ = save_bounds_map(&self.bounds_path, &map);
+                self.bounds_seq.fetch_add(1, Ordering::SeqCst);
+                self.bounds_dirty.store(false, Ordering::SeqCst);
+                Some(map.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(snap) = snapshot {
+            if save_bounds_map(&self.bounds_path, &snap).is_err() {
+                self.bounds_dirty.store(true, Ordering::SeqCst);
             }
         }
     }
@@ -139,6 +218,26 @@ impl StickyState {
             .lock()
             .map(|set| set.contains(sticky_id))
             .unwrap_or(false)
+    }
+}
+
+/// 持序列化刷盘锁将便签几何快照原子写入磁盘，在内存锁内原子清脏，写失败时恢复脏标等待下次刷盘
+fn flush_bounds_inner(
+    path: &Path,
+    bounds: &Mutex<HashMap<String, StickyBounds>>,
+    bounds_dirty: &AtomicBool,
+    flush_lock: &Mutex<()>,
+) {
+    let _guard = flush_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let snapshot = {
+        let map = bounds.lock().unwrap();
+        if !bounds_dirty.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        map.clone()
+    };
+    if save_bounds_map(path, &snapshot).is_err() {
+        bounds_dirty.store(true, Ordering::SeqCst);
     }
 }
 
@@ -663,7 +762,7 @@ pub fn capture_window_bounds(app: &AppHandle, win: &WebviewWindow, sticky_id: &s
     if pos.is_none() && size.is_none() {
         return;
     }
-    state.update_bounds(sticky_id, |b| {
+    state.update_bounds_debounced(sticky_id, |b| {
         if let Some(p) = pos {
             b.x = Some((p.x as f64 / pos_sf).round());
             b.y = Some((p.y as f64 / pos_sf).round());
@@ -874,6 +973,8 @@ pub fn close_sticky_window(
         if discarded_empty {
             state.remove_bounds(sticky_id);
             let _ = app.emit("workspace://sticky-removed", sticky_id.to_string());
+        } else {
+            state.flush_bounds_now();
         }
         let open_ids = state.mark_closed(sticky_id);
         emit_open_ids(app, &open_ids);
@@ -952,6 +1053,9 @@ pub fn close_all_sticky_windows(
         .unwrap_or_default();
     for id in ids {
         let _ = close_sticky_window(app, &id, data_dir, tracker);
+    }
+    if let Some(state) = app.try_state::<StickyState>() {
+        state.flush_bounds_now();
     }
 }
 

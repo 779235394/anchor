@@ -1,6 +1,7 @@
 use crate::clipboard_store::{
-    compute_sha256_hex, matches_ignored_app, now_millis, ClipboardItem, ClipboardStats,
-    ClipboardStore, SourceAppMeta,
+    compute_sha256_hex, generate_thumbnail_png, matches_ignored_app, now_millis,
+    prepare_source_app_icon, ClipboardItem, ClipboardStats, ClipboardStore, ClipboardTextSource,
+    SourceAppMeta, MAX_CLIPBOARD_IMAGE_BYTES,
 };
 use crate::permissions;
 use serde::{Deserialize, Serialize};
@@ -135,6 +136,16 @@ impl ClipboardRuntime {
         fs::read(&path).map_err(|e| format!("Failed to read clipboard asset: {e}"))
     }
 
+    /// 按需读取剪贴板条目的完整文本（内联文本直接返回，外置大文本释放锁后读取 `.txt` 原文）
+    pub fn read_item_full_text(&self, id: &str) -> Result<String, String> {
+        let src = self.store.lock().unwrap().resolve_item_text_source(id)?;
+        match src {
+            ClipboardTextSource::Inline(text) => Ok(text),
+            ClipboardTextSource::ExternalFile(path) => fs::read_to_string(&path)
+                .map_err(|e| format!("Failed to read external clipboard text: {e}")),
+        }
+    }
+
     pub fn cache_dir(&self) -> PathBuf {
         self.store.lock().unwrap().cache_dir().to_path_buf()
     }
@@ -261,14 +272,30 @@ impl ClipboardRuntime {
                 if self.is_self_write(&hash) {
                     return;
                 }
+                let needs_icon_decode = source.icon_png.is_some()
+                    && !self.store.lock().unwrap().has_cached_app_style(&source);
+                let prepared_icon = if needs_icon_decode {
+                    Some(prepare_source_app_icon(&source))
+                } else {
+                    None
+                };
+                if self.is_paused() || !self.policy.lock().unwrap().enabled {
+                    return;
+                }
                 let mut store = self.store.lock().unwrap();
-                let res = store.upsert_text(text, &source, now).ok().flatten();
+                let res = store
+                    .upsert_text_prepared(text, hash, &source, prepared_icon.as_ref(), now)
+                    .ok()
+                    .flatten();
                 if res.is_some() {
                     let _ = store.enforce_policy(&policy.retention, policy.max_size_mb, now);
                 }
                 res
             }
             ClipboardPayload::Image { png_bytes, source } => {
+                if png_bytes.is_empty() || png_bytes.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+                    return;
+                }
                 if matches_ignored_app(&policy.ignored_apps, &source.app_id, &source.app_name) {
                     return;
                 }
@@ -276,12 +303,72 @@ impl ClipboardRuntime {
                 if self.is_self_write(&hash) {
                     return;
                 }
-                let mut store = self.store.lock().unwrap();
-                let res = store.upsert_image(&png_bytes, &source, now).ok().flatten();
-                if res.is_some() {
-                    let _ = store.enforce_policy(&policy.retention, policy.max_size_mb, now);
+                // 先短持锁查重并判断应用图标是否需锁外解码，未命中则释放锁在锁外执行图片与图标编解码
+                let (dup_hit, needs_icon_decode) = {
+                    let mut store = self.store.lock().unwrap();
+                    let needs_icon = source.icon_png.is_some() && !store.has_cached_app_style(&source);
+                    if !needs_icon {
+                        let dup = store
+                            .touch_duplicate_image(&hash, &source, None, now)
+                            .ok()
+                            .flatten();
+                        (dup, false)
+                    } else {
+                        (None, true)
+                    }
+                };
+                if dup_hit.is_some() {
+                    dup_hit
+                } else {
+                    let prepared_icon = if needs_icon_decode {
+                        Some(prepare_source_app_icon(&source))
+                    } else {
+                        None
+                    };
+                    let dup_after_icon = if needs_icon_decode {
+                        if self.is_paused() || !self.policy.lock().unwrap().enabled {
+                            return;
+                        }
+                        self.store
+                            .lock()
+                            .unwrap()
+                            .touch_duplicate_image(&hash, &source, prepared_icon.as_ref(), now)
+                            .ok()
+                            .flatten()
+                    } else {
+                        None
+                    };
+                    if dup_after_icon.is_some() {
+                        dup_after_icon
+                    } else {
+                        let Ok((width, height, thumb_bytes)) = generate_thumbnail_png(&png_bytes)
+                        else {
+                            return;
+                        };
+                        // 锁外大图编解码耗时期间若用户已暂停或关闭采集，跳过本次迟到落盘
+                        if self.is_paused() || !self.policy.lock().unwrap().enabled {
+                            return;
+                        }
+                        let mut store = self.store.lock().unwrap();
+                        let res = store
+                            .insert_prepared_image(
+                                &png_bytes,
+                                hash,
+                                width,
+                                height,
+                                &thumb_bytes,
+                                &source,
+                                prepared_icon.as_ref(),
+                                now,
+                            )
+                            .ok();
+                        if res.is_some() {
+                            let _ =
+                                store.enforce_policy(&policy.retention, policy.max_size_mb, now);
+                        }
+                        res
+                    }
                 }
-                res
             }
         };
 
@@ -298,8 +385,15 @@ impl ClipboardRuntime {
         app: &AppHandle,
         png_bytes: &[u8],
     ) -> Result<Option<ClipboardItem>, String> {
+        if png_bytes.is_empty() {
+            return Err("截图图片内容为空".to_string());
+        }
+        if png_bytes.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+            return Err("截图图片超过 20 MB 上限".to_string());
+        }
+
         let hash = compute_sha256_hex(png_bytes);
-        self.record_self_write_hash(hash);
+        self.record_self_write_hash(hash.clone());
         write_png_to_os_clipboard(png_bytes)?;
 
         let policy = self.policy.lock().unwrap().clone();
@@ -308,13 +402,29 @@ impl ClipboardRuntime {
         }
 
         let now = now_millis();
-        let item = {
+        let source = SourceAppMeta::anchor_screenshot();
+        let dup_item = {
             let mut store = self.store.lock().unwrap();
-            let res = store.upsert_image(png_bytes, &SourceAppMeta::anchor_screenshot(), now)?;
-            if res.is_some() {
-                let _ = store.enforce_policy(&policy.retention, policy.max_size_mb, now);
-            }
-            res
+            store.touch_duplicate_image(&hash, &source, None, now)?
+        };
+        let item = if dup_item.is_some() {
+            dup_item
+        } else {
+            // 在锁外完成截图缩略图解码与缩放，避免阻塞晾衣绳主读路径
+            let (width, height, thumb_bytes) = generate_thumbnail_png(png_bytes)?;
+            let mut store = self.store.lock().unwrap();
+            let inserted = store.insert_prepared_image(
+                png_bytes,
+                hash,
+                width,
+                height,
+                &thumb_bytes,
+                &source,
+                None,
+                now,
+            )?;
+            let _ = store.enforce_policy(&policy.retention, policy.max_size_mb, now);
+            Some(inserted)
         };
         if item.is_some() {
             let stats = self.stats();
@@ -375,6 +485,7 @@ impl ClipboardRuntime {
         Ok(touched)
     }
 
+    /// 将指定剪贴板条目写入系统剪贴板；外置大文本文件缺失时明确返回错误，绝不静默粘贴截断预览
     fn write_item_to_os(&self, item: &ClipboardItem) -> Result<(), String> {
         if item.kind == "image" {
             let rel = item
@@ -385,12 +496,17 @@ impl ClipboardRuntime {
             self.record_self_write_hash(item.content_hash.clone());
             write_png_to_os_clipboard(&bytes)?;
         } else {
-            let text = item
-                .text
-                .as_deref()
-                .ok_or_else(|| "文本内容缺失".to_string())?;
+            let text = if let Some(rel) = item.text_rel_path.as_deref() {
+                let bytes = self.read_asset_bytes(rel)?;
+                String::from_utf8(bytes)
+                    .map_err(|e| format!("外置剪贴板文本编码异常：{e}"))?
+            } else {
+                item.text
+                    .clone()
+                    .ok_or_else(|| "文本内容缺失".to_string())?
+            };
             self.record_self_write_hash(item.content_hash.clone());
-            write_text_to_os_clipboard(text)?;
+            write_text_to_os_clipboard(&text)?;
         }
         Ok(())
     }
@@ -591,6 +707,21 @@ pub fn hide_clothesline_window(app: &AppHandle) -> Result<(), String> {
     }
 }
 
+/// 安全销毁闲置晾衣绳隐藏窗以回收 WebView 内存（由主线程销毁闭包二次核查开关与可见性）
+pub fn destroy_clothesline_window(
+    app: &AppHandle,
+    should_destroy: impl FnOnce(&AppHandle) -> bool + Send + 'static,
+) {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        platform::destroy_clothesline_window(app, should_destroy);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (app, should_destroy);
+    }
+}
+
 pub fn is_clothesline_visible(app: &AppHandle) -> bool {
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
@@ -615,6 +746,14 @@ pub fn start_clipboard_background_tasks(app: AppHandle, runtime: Arc<ClipboardRu
             // are not suddenly imported as brand-new copies.
             let mut last_count = objc2::rc::autoreleasepool(|_| platform::current_change_count());
             loop {
+                if !rt_c.is_capturing() {
+                    // 暂停采集或关闭总开关时退避至 1s 轮询，仅同步 changeCount 避免重开后追录旧内容
+                    std::thread::sleep(Duration::from_millis(1000));
+                    objc2::rc::autoreleasepool(|_| {
+                        last_count = platform::current_change_count();
+                    });
+                    continue;
+                }
                 std::thread::sleep(Duration::from_millis(350));
                 objc2::rc::autoreleasepool(|_| {
                     let cur = platform::current_change_count();

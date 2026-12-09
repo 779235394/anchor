@@ -97,6 +97,13 @@ export function attachmentRelPathToMobileUrl(rawPath: string): string | null {
   return `/api/attachments/${encodeURIComponent(filename)}`;
 }
 
+/** 构造移动端列表/缩略图专用的 480px 缩略图访问路径（点击放大灯箱仍请求原图地址） */
+export function attachmentRelPathToMobileThumbUrl(rawPath: string): string | null {
+  const fullUrl = attachmentRelPathToMobileUrl(rawPath);
+  if (!fullUrl) return null;
+  return `${fullUrl}?thumb=1`;
+}
+
 /**
  * Rewrites `src` attributes on `<img>` tags in rendered HTML so local workspace attachments
  * load smoothly on mobile browsers via `/api/attachments/<filename>`.

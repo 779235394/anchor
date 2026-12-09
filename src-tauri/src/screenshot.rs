@@ -279,6 +279,7 @@ pub fn clamp_pin_dimensions_to_screen(
 }
 
 /// Zero-dependency RFC 4648 base64 decoder for IPC PNG transfer.
+#[allow(dead_code)]
 pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity((input.len() * 3) / 4);
     let mut buf: u32 = 0;
@@ -945,9 +946,18 @@ fn monitor_geometry(mon: &Monitor, phys_w: u32, phys_h: u32) -> ScreenshotMonito
 
 // ==================== SCREENSHOT OVERLAY FLOW ====================
 
+/// 串行化截图遮罩窗口创建，避免延迟预热与截图热键并发建窗冲突
+static SCREENSHOT_OVERLAY_WINDOW_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
+    std::sync::OnceLock::new();
+
 /// Pre-warms the hidden fullscreen screenshot overlay window on startup so triggering
 /// screenshot later has zero WebView cold-start flicker or viewport-resize zoom jump.
 pub fn ensure_screenshot_overlay_window(app: &AppHandle) -> Result<tauri::WebviewWindow, String> {
+    let _create_guard = SCREENSHOT_OVERLAY_WINDOW_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
     if let Some(existing) = app.get_webview_window(SCREENSHOT_OVERLAY_LABEL) {
         return Ok(existing);
     }
@@ -1163,11 +1173,11 @@ pub fn start_screenshot_blocking(
     // Emit ready event so frontend paints the frozen bitmap onto canvas and invokes `reveal_screenshot_overlay_cmd`.
     let _ = app.emit_to(SCREENSHOT_OVERLAY_LABEL, "screenshot://ready", &session);
 
-    // Safety fallback: if pre-warmed WebView was still initializing, ensure reveal happens within 250ms.
+    // 兜底保护：若预热渲染进程仍在冷启动初始化阶段，确保最多 600ms 后自动揭幕显示截图遮罩
     let app_fallback = app.clone();
     let sid_fallback = session.session_id.clone();
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(250));
+        std::thread::sleep(Duration::from_millis(600));
         let _ = reveal_screenshot_overlay(&app_fallback, &sid_fallback);
     });
 
@@ -1196,6 +1206,51 @@ pub fn hide_screenshot_overlay(app: &AppHandle, clear_capture: bool) {
     if clear_capture {
         let _ = app.emit_to(SCREENSHOT_OVERLAY_LABEL, "screenshot://cleared", ());
     }
+}
+
+/// 关闭区域截图功能开关时，在主线程二次核查开关仍关闭且遮罩不可见（且无进行中会话）后安全销毁，释放 WebView 内存
+pub fn destroy_screenshot_overlay_window(
+    app: &AppHandle,
+    should_destroy: impl FnOnce(&AppHandle) -> bool + Send + 'static,
+) {
+    if app.get_webview_window(SCREENSHOT_OVERLAY_LABEL).is_none() {
+        return;
+    }
+    let app_c = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if !should_destroy(&app_c) {
+            return;
+        }
+        if let Some(ss_rt) = app_c.try_state::<Arc<ScreenshotRuntime>>() {
+            if ss_rt.active_capture.lock().map(|g| g.is_some()).unwrap_or(false) {
+                return;
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use tauri_nspanel::ManagerExt;
+            if let Ok(panel) = app_c.get_webview_panel(SCREENSHOT_OVERLAY_LABEL) {
+                if panel.is_visible() {
+                    return;
+                }
+            } else if let Some(win) = app_c.get_webview_window(SCREENSHOT_OVERLAY_LABEL) {
+                if win.is_visible().unwrap_or(false) {
+                    return;
+                }
+            }
+            macos_capture::destroy_pin_panel_on_main(&app_c, SCREENSHOT_OVERLAY_LABEL);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            if let Some(win) = app_c.get_webview_window(SCREENSHOT_OVERLAY_LABEL) {
+                if win.is_visible().unwrap_or(false) {
+                    return;
+                }
+                let _ = win.hide();
+                let _ = win.destroy();
+            }
+        }
+    });
 }
 
 pub fn complete_screenshot_copy(app: &AppHandle, png_bytes: &[u8]) -> Result<(), String> {

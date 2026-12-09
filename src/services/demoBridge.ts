@@ -1,13 +1,11 @@
 import { shiftDate, todayStr } from '@/domain/date';
 import type { DocEntry, DocFileContent, DocSearchHit } from '@/domain/docs';
 import { getBaseName, normalizeDocRelPath } from '@/domain/docs';
+import { getDemoQueryParams } from '@/services/demoMode';
 import type {
-  AccentColor,
   AppConfig,
   Lang,
   MobileServerStatus,
-  ThemeMode,
-  ViewKey,
   WorkspaceData,
   WorkspaceLoadResult,
 } from '@/domain/types';
@@ -15,53 +13,6 @@ import type {
 export interface DemoDocsStore {
   folders: Record<string, number>;
   files: Record<string, { content: string; updatedAt: number }>;
-}
-
-/**
- * Strictly gated website interactive showcase mode.
- * NEVER active inside Tauri desktop runtime and NEVER touches localStorage.
- */
-export function isWebsiteDemoMode(): boolean {
-  if (typeof window === 'undefined' || '__TAURI_INTERNALS__' in window) return false;
-  try {
-    return new URLSearchParams(window.location.search).get('demo') === '1';
-  } catch {
-    return false;
-  }
-}
-
-export function getDemoQueryParams(): {
-  theme: ThemeMode;
-  accent: AccentColor;
-  lang: Lang;
-  view: ViewKey | null;
-} {
-  if (typeof window === 'undefined') {
-    return { theme: 'dark', accent: 'blue', lang: 'zh', view: null };
-  }
-  const params = new URLSearchParams(window.location.search);
-  const rawTheme = params.get('theme');
-  const theme: ThemeMode = rawTheme === 'light' || rawTheme === 'dark' ? rawTheme : 'dark';
-  const rawAccent = params.get('accent');
-  const accent: AccentColor =
-    rawAccent === 'blue' || rawAccent === 'indigo' || rawAccent === 'teal' || rawAccent === 'graphite'
-      ? rawAccent
-      : 'blue';
-  const lang: Lang = params.get('lang') === 'en' ? 'en' : 'zh';
-  const rawView = params.get('view') as ViewKey | null;
-  const validViews: ViewKey[] = [
-    'tasks',
-    'kanban',
-    'schedule',
-    'projects',
-    'knowledge',
-    'notes',
-    'stickies',
-    'review',
-    'settings',
-  ];
-  const view = rawView && validViews.includes(rawView) ? rawView : null;
-  return { theme, accent, lang, view };
 }
 
 function buildDemoWorkspace(lang: Lang): WorkspaceData {

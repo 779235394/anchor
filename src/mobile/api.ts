@@ -12,6 +12,21 @@ import type {
   ThemeMode,
 } from '@/domain/types';
 import type { DocEntry, DocFileContent, DocSearchHit } from '@/domain/docs';
+import { compressImageBeforeUpload } from './imageCompress';
+
+export type MobileShardKey = 'tasks' | 'projects' | 'notes' | 'meta' | 'docsTree';
+
+export interface MobileShardPayload<T = unknown> {
+  shard: MobileShardKey;
+  data: T;
+  serverTime: number;
+}
+
+/** 当前移动端标签页实例唯一标识，用于随写请求回传给服务端并在 SSE 广播中跳过自写回环 */
+export const MOBILE_TAB_CLIENT_ID: string =
+  typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `tab-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 
 export interface MobileBootstrapPayload {
   prefs: {
@@ -46,6 +61,7 @@ async function requestJson<T>(
   const headers = new Headers(init.headers);
   if (includeCsrf) {
     headers.set('X-Anchor-Client', 'mobile');
+    headers.set('X-Anchor-Client-Id', MOBILE_TAB_CLIENT_ID);
   }
   if (init.body && !(init.body instanceof FormData) && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
@@ -121,6 +137,11 @@ export const mobileApi = {
 
   bootstrap() {
     return requestJson<MobileBootstrapPayload>('/api/bootstrap');
+  },
+
+  /** 按需增量拉取单个数据分片（避免 SSE 广播后全量重拉工作区） */
+  getShard<T = unknown>(shard: MobileShardKey) {
+    return requestJson<MobileShardPayload<T>>(`/api/shard/${encodeURIComponent(shard)}`);
   },
 
   // Tasks
@@ -278,10 +299,11 @@ export const mobileApi = {
     );
   },
 
-  // Image attachment upload
-  uploadImage(file: File) {
+  // 图片附件上传（超过 500 KB 的静态大图先在客户端自动等比压缩再上传）
+  async uploadImage(file: File) {
+    const prepared = await compressImageBeforeUpload(file);
     const fd = new FormData();
-    fd.append('file', file, file.name || 'photo.jpg');
+    fd.append('file', prepared, prepared.name || 'photo.jpg');
     return requestJson<Attachment>(
       '/api/attachments/upload',
       { method: 'POST', body: fd },

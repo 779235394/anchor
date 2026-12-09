@@ -45,6 +45,10 @@ import {
   storageApi,
 } from '@/services/storage';
 import {
+  clearWorkspaceImageCache,
+  clearWorkspaceImageFailedKeys,
+} from '@/services/boundedImageCache';
+import {
   AUTO_UPDATE_INTERVAL_MS,
   checkForAppUpdate,
   downloadAndInstallPendingUpdate,
@@ -124,7 +128,7 @@ interface WorkbenchState {
   dismissWarning: (idx: number) => void;
 
   // Navigation & UI
-  setView: (view: ViewKey) => void;
+  setView: (view: ViewKey, nextInspector?: InspectorTarget | null) => void;
   openInspector: (target: InspectorTarget | null) => void;
   setCommandPaletteOpen: (open: boolean) => void;
   setQuickCapturePreviewOpen: (open: boolean) => void;
@@ -162,7 +166,7 @@ interface WorkbenchState {
   cleanupOrphanAttachments: () => Promise<void>;
 
   // Git Sync Actions
-  refreshGitStatus: () => Promise<void>;
+  refreshGitStatus: (includeCommits?: boolean) => Promise<void>;
   bindGitRemote: (remoteUrl: string, branch: string) => Promise<void>;
   cloneGitRemote: (remoteUrl: string, targetDir: string, branch: string, auth: GitAuth) => Promise<void>;
   pullGitOnly: (silent?: boolean) => Promise<void>;
@@ -269,6 +273,8 @@ const pendingReplaceShards = new Set<string>();
 const beforeFlushHooks = new Map<string, () => Promise<void> | void>();
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
 let autoPushTimer: ReturnType<typeof setTimeout> | null = null;
+let gitStatusThrottleTimer: ReturnType<typeof setTimeout> | null = null;
+let lastGitStatusRefreshAt = 0;
 let readyAt = 0;
 let lastExternalRefreshAt = 0;
 let externalChangeInFlight: Promise<void> | null = null;
@@ -287,15 +293,47 @@ export function registerBeforeFlushHook(id: string, fn: () => Promise<void> | vo
   };
 }
 
-/** 依次执行所有已注册的草稿刷盘前置钩子 */
-export async function flushRegisteredBeforeHooks(): Promise<void> {
+/** 判断返回值是否为异步 Promise 对象 */
+function isPromiseLike(val: unknown): val is PromiseLike<unknown> {
+  return (
+    val !== null &&
+    (typeof val === 'object' || typeof val === 'function') &&
+    typeof (val as { then?: unknown }).then === 'function'
+  );
+}
+
+/** 依次执行所有已注册的草稿刷盘前置钩子（全为同步钩子或无钩子时返回 null 避免多余微任务延迟） */
+function runBeforeFlushHooksSmart(): Promise<void> | null {
+  if (beforeFlushHooks.size === 0) {
+    return null;
+  }
   const hooks = [...beforeFlushHooks.values()];
+  const pending: Promise<void>[] = [];
   for (const hook of hooks) {
     try {
-      await hook();
+      const res = hook();
+      if (isPromiseLike(res)) {
+        pending.push(
+          Promise.resolve(res).catch((err) => {
+            console.error('[Anchor] Before-flush hook failed:', err);
+          }),
+        );
+      }
     } catch (err) {
       console.error('[Anchor] Before-flush hook failed:', err);
     }
+  }
+  if (pending.length === 0) {
+    return null;
+  }
+  return Promise.all(pending).then(() => undefined);
+}
+
+/** 依次执行所有已注册的草稿刷盘前置钩子 */
+export async function flushRegisteredBeforeHooks(): Promise<void> {
+  const pending = runBeforeFlushHooksSmart();
+  if (pending) {
+    await pending;
   }
 }
 let unlistenExternal: (() => void) | null = null;
@@ -329,15 +367,80 @@ function allPersonalShards(): string[] {
   return ['meta', 'tasks', 'projects', 'notes', 'stickies'];
 }
 
-function syncTrayForData(data: WorkspaceData, lang: Lang): void {
+let lastTraySignature = '';
+let traySyncTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingTrayArgs: { openToday: number; overdue: number; lang: Lang } | null = null;
+
+/**
+ * 差量并节流同步系统托盘统计：仅当今日待办、逾期数或界面语言实际变化时才发起跨进程更新，
+ * 彻底消除每次编辑任务正文引发的托盘菜单重建开销。
+ */
+function syncTrayForData(data: WorkspaceData, lang: Lang, immediate = false): void {
   const t = todayStr();
-  const active = data.tasks.filter((k) => isActive(k) && !k.done && k.status !== 'done');
-  const openToday = active.filter((k) => !k.due || k.due <= t).length;
-  const overdue = active.filter((k) => !!k.due && k.due < t).length;
-  void storageApi.updateTrayBadge(openToday, overdue, lang);
+  let openToday = 0;
+  let overdue = 0;
+  for (const k of data.tasks) {
+    if (!isActive(k) || k.done || k.status === 'done') continue;
+    if (!k.due || k.due <= t) {
+      openToday += 1;
+    }
+    if (k.due && k.due < t) {
+      overdue += 1;
+    }
+  }
+  const sig = `${openToday}|${overdue}|${lang}`;
+  if (sig === lastTraySignature && !pendingTrayArgs) {
+    return;
+  }
+  pendingTrayArgs = { openToday, overdue, lang };
+
+  const dispatch = () => {
+    traySyncTimer = null;
+    const args = pendingTrayArgs;
+    pendingTrayArgs = null;
+    if (!args) return;
+    const nextSig = `${args.openToday}|${args.overdue}|${args.lang}`;
+    if (nextSig === lastTraySignature) return;
+    lastTraySignature = nextSig;
+    void storageApi.updateTrayBadge(args.openToday, args.overdue, args.lang);
+  };
+
+  if (immediate) {
+    if (traySyncTimer) {
+      clearTimeout(traySyncTimer);
+      traySyncTimer = null;
+    }
+    dispatch();
+    return;
+  }
+
+  if (!traySyncTimer) {
+    traySyncTimer = setTimeout(dispatch, 200);
+  }
 }
 
 export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
+  /** 节流合并 Git 状态刷新（写盘后最多每 4 秒拉一次轻状态，跳过冗余 git log 子进程） */
+  const scheduleGitStatusRefresh = () => {
+    if (!isTauriRuntime() || get().config.storageMode !== 'git') return;
+    const now = Date.now();
+    const elapsed = now - lastGitStatusRefreshAt;
+    if (elapsed >= 4000 && !gitStatusThrottleTimer) {
+      lastGitStatusRefreshAt = now;
+      void get().refreshGitStatus(false);
+      return;
+    }
+    if (gitStatusThrottleTimer) return;
+    const waitMs = Math.max(250, 4000 - elapsed);
+    gitStatusThrottleTimer = setTimeout(() => {
+      gitStatusThrottleTimer = null;
+      lastGitStatusRefreshAt = Date.now();
+      if (get().config.storageMode === 'git') {
+        void get().refreshGitStatus(false);
+      }
+    }, waitMs);
+  };
+
   const scheduleAutoPushIfEnabled = () => {
     const { config, gitStatus } = get();
     if (!isTauriRuntime() || config.storageMode !== 'git' || !config.gitAutoPush) return;
@@ -453,10 +556,11 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
 
       let effectiveConfig = config;
       if (gitMode && gitStatus?.isRepo && gitStatus.remoteUrl && !config.gitRemoteUrl) {
+        const detectedBranch = !gitStatus.isDetached && gitStatus.branch ? gitStatus.branch : '';
         effectiveConfig = {
           ...config,
           gitRemoteUrl: gitStatus.remoteUrl,
-          gitBranch: gitStatus.branch || config.gitBranch || 'main',
+          gitBranch: detectedBranch || config.gitBranch || 'main',
         };
       }
 
@@ -476,7 +580,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
         syncStatus: 'saved',
       });
 
-      syncTrayForData(next, effectiveConfig.lang);
+      syncTrayForData(next, effectiveConfig.lang, true);
 
       if (touchedShards.length > 0) {
         schedulePersist(touchedShards);
@@ -841,9 +945,10 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
             : loaded.data;
 
           set({ data: nextData });
+          clearWorkspaceImageFailedKeys();
           syncTrayForData(nextData, get().config.lang);
           if (isTauriRuntime() && get().config.storageMode === 'git') {
-            await get().refreshGitStatus();
+            scheduleGitStatusRefresh();
           }
           if (dirtyShards.size > 0) {
             void get().flushPendingWrites();
@@ -885,19 +990,23 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
         writesInFlight += 1;
 
         try {
+          let anySnapshotCreated = false;
           for (const shard of batch) {
             const payload = getShardPayload(snapshot, shard);
-            await storageApi.saveShard(shard, payload, snapshot, {
+            const saveRes = await storageApi.saveShard(shard, payload, snapshot, {
               replace: replaceSet.has(shard),
             });
+            if (saveRes.snapshotCreated) {
+              anySnapshotCreated = true;
+            }
           }
           set({ syncStatus: 'saved', lastError: null });
-          const gitMode = get().config.storageMode === 'git';
-          const [snapshots, gitStatus] = await Promise.all([
-            storageApi.listSnapshots(),
-            gitMode ? storageApi.gitStatus() : Promise.resolve(null),
-          ]);
-          set({ snapshots, gitStatus });
+          if (anySnapshotCreated) {
+            void get().refreshSnapshots();
+          }
+          if (get().config.storageMode === 'git') {
+            scheduleGitStatusRefresh();
+          }
         } catch (err) {
           for (const shard of batch) {
             dirtyShards.add(shard);
@@ -927,17 +1036,20 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
       await get().flushPendingWrites();
     },
 
-    setView: (view) => {
+    setView: (view, nextInspector = null) => {
       const seq = ++navSeq;
-      if (get().view === 'knowledge' && view !== 'knowledge') {
-        void flushRegisteredBeforeHooks().finally(() => {
-          if (seq === navSeq) {
-            set({ view, inspector: null });
-          }
-        });
-        return;
+      if (get().view !== view) {
+        const pending = runBeforeFlushHooksSmart();
+        if (pending) {
+          void pending.finally(() => {
+            if (seq === navSeq) {
+              set({ view, inspector: nextInspector });
+            }
+          });
+          return;
+        }
       }
-      set({ view, inspector: null });
+      set({ view, inspector: nextInspector });
     },
     openInspector: (inspector) => set({ inspector }),
     setCommandPaletteOpen: (commandPaletteOpen) => set({ commandPaletteOpen }),
@@ -955,13 +1067,17 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
       const seq = ++navSeq;
       const currentView = get().view;
       const currentPath = get().activeDocPath;
-      if (currentView === 'knowledge' && currentPath && currentPath !== relPath) {
-        void flushRegisteredBeforeHooks().finally(() => {
-          if (seq === navSeq) {
-            set({ view: 'knowledge', inspector: null, activeDocPath: relPath });
-          }
-        });
-        return;
+      const needsFlush = currentView !== 'knowledge' || (!!currentPath && currentPath !== relPath);
+      if (needsFlush) {
+        const pending = runBeforeFlushHooksSmart();
+        if (pending) {
+          void pending.finally(() => {
+            if (seq === navSeq) {
+              set({ view: 'knowledge', inspector: null, activeDocPath: relPath });
+            }
+          });
+          return;
+        }
       }
       set({ view: 'knowledge', inspector: null, activeDocPath: relPath });
     },
@@ -1091,8 +1207,13 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
     switchDataDir: async (targetDir, mode) => {
       await flushRegisteredBeforeHooks();
       await get().flushPendingWrites();
+      if (gitStatusThrottleTimer) {
+        clearTimeout(gitStatusThrottleTimer);
+        gitStatusThrottleTimer = null;
+      }
       try {
         const loaded = await storageApi.switchDataDir(targetDir, mode);
+        clearWorkspaceImageCache();
         const config = await storageApi.getAppConfig();
         const gitMode = config.storageMode === 'git';
         const [snapshots, gitStatus] = await Promise.all([
@@ -1124,9 +1245,14 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
         clearTimeout(autoPushTimer);
         autoPushTimer = null;
       }
+      if (gitStatusThrottleTimer) {
+        clearTimeout(gitStatusThrottleTimer);
+        gitStatusThrottleTimer = null;
+      }
       const zh = get().config.lang === 'zh';
       try {
         const { config, workspace } = await storageApi.switchStorageMode(mode, migration);
+        clearWorkspaceImageCache();
         const gitMode = config.storageMode === 'git';
         const [snapshots, gitStatus] = await Promise.all([
           storageApi.listSnapshots(),
@@ -1174,6 +1300,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
       await get().flushPendingWrites();
       try {
         const loaded = await storageApi.restoreSnapshot(dateKey);
+        clearWorkspaceImageCache();
         const snapshots = await storageApi.listSnapshots();
         set({ data: loaded.data, snapshots, inspector: null, warnings: loaded.warnings });
         syncTrayForData(loaded.data, get().config.lang);
@@ -1211,13 +1338,29 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
     },
 
     // ================= GIT SYNC =================
-    refreshGitStatus: async () => {
+    /** 刷新当前工作区 Git 状态，支持跳过最近提交记录查询并在异步返回后复核存储模式防止污染本地模式 */
+    refreshGitStatus: async (includeCommits = true) => {
       if (get().config.storageMode !== 'git') {
         set({ gitStatus: null, gitSyncState: 'idle', gitLastError: null });
         return;
       }
-      const gitStatus = await storageApi.gitStatus();
-      set({ gitStatus });
+      const nextStatus = await storageApi.gitStatus(includeCommits);
+      // 二次核查当前仍处于 Git 模式，防止在途响应覆盖已切换回本地模式的空状态
+      if (get().config.storageMode !== 'git') {
+        return;
+      }
+      lastGitStatusRefreshAt = Date.now();
+      set((s) => {
+        if (!includeCommits && nextStatus.recentCommits.length === 0 && s.gitStatus?.recentCommits.length) {
+          return {
+            gitStatus: {
+              ...nextStatus,
+              recentCommits: s.gitStatus.recentCommits,
+            },
+          };
+        }
+        return { gitStatus: nextStatus };
+      });
     },
 
     bindGitRemote: async (remoteUrl, branch) => {
@@ -1246,6 +1389,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
       set({ gitSyncState: 'syncing', gitLastError: null });
       try {
         const loaded = await storageApi.gitCloneIntoDir(remoteUrl, targetDir, branch, auth);
+        clearWorkspaceImageCache();
         const [config, snapshots, gitStatus] = await Promise.all([
           storageApi.getAppConfig(),
           storageApi.listSnapshots(),
@@ -1309,6 +1453,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
             get().pushToast(zh ? '已拉取远端 Git 最新数据' : 'Pulled latest changes from Git');
           }
         }
+        if (pull.outcome === 'updated' || pull.outcome === 'semantic_merge') {
+          clearWorkspaceImageFailedKeys();
+        }
         const gitStatus = await storageApi.gitStatus();
         set({ gitStatus, gitSyncState: 'idle' });
       } catch (err) {
@@ -1348,6 +1495,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
         } else if (pull.outcome === 'updated' && pull.remoteBundle) {
           set({ data: pull.remoteBundle.data });
           syncTrayForData(pull.remoteBundle.data, get().config.lang);
+        }
+        if (pull.outcome === 'updated' || pull.outcome === 'semantic_merge') {
+          clearWorkspaceImageFailedKeys();
         }
 
         const pushMsg = hadSemanticMerge

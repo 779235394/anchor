@@ -15,10 +15,8 @@ import { createId, type Attachment } from '@/domain/types';
 import { extractLocalFilePaths } from '@/domain/markdown';
 import { getDict } from '@/i18n';
 import { isTauriRuntime, storageApi } from '@/services/storage';
+import { workspaceImageCache } from '@/services/boundedImageCache';
 import { useWorkbenchStore } from '@/store/workbenchStore';
-
-// Module-level cache for resolved local image data URLs so thumbnails never flicker
-const imageUrlCache = new Map<string, string>();
 
 function formatBytes(bytes?: number): string {
   if (!bytes || bytes <= 0) return '';
@@ -54,11 +52,12 @@ function shortHostLabel(url: string): string {
   }
 }
 
+/** 按需异步解析工作区附件图片地址，优先命中全局有界 LRU 缓存并跳过已登记坏图避免重复读盘 */
 function useAttachmentSrc(att: Attachment): string {
   const [src, setSrc] = useState<string>(() => {
     if (att.dataUrl) return att.dataUrl;
-    if (att.relPath && imageUrlCache.has(att.relPath)) {
-      return imageUrlCache.get(att.relPath)!;
+    if (att.relPath) {
+      return workspaceImageCache.get(att.relPath) ?? '';
     }
     return '';
   });
@@ -69,19 +68,30 @@ function useAttachmentSrc(att: Attachment): string {
       return;
     }
     if (!att.relPath || att.kind !== 'image') return;
-    if (imageUrlCache.has(att.relPath)) {
-      setSrc(imageUrlCache.get(att.relPath)!);
+    const cached = workspaceImageCache.get(att.relPath);
+    if (cached) {
+      setSrc(cached);
+      return;
+    }
+    if (workspaceImageCache.hasFailed(att.relPath)) {
       return;
     }
     let alive = true;
+    const relPath = att.relPath;
     void storageApi
-      .readAttachmentDataUrl(att.relPath)
+      .readAttachmentDataUrl(relPath)
       .then((url) => {
-        if (!alive || !url) return;
-        imageUrlCache.set(att.relPath!, url);
+        if (!alive) return;
+        if (!url) {
+          workspaceImageCache.markFailed(relPath);
+          return;
+        }
+        workspaceImageCache.set(relPath, url);
         setSrc(url);
       })
-      .catch(() => {});
+      .catch(() => {
+        workspaceImageCache.markFailed(relPath);
+      });
     return () => {
       alive = false;
     };
@@ -119,6 +129,8 @@ function ImageThumb({
         <img
           src={src}
           alt={att.name}
+          loading="lazy"
+          decoding="async"
           className="w-full h-full object-cover transition-transform duration-200 group-hover:scale-105"
         />
       ) : (
@@ -349,8 +361,9 @@ export function AttachmentPanel({
   compact = false,
   embedded = false,
 }: AttachmentPanelProps) {
-  const { config, pushToast } = useWorkbenchStore();
-  const t = getDict(config.lang);
+  const lang = useWorkbenchStore((s) => s.config.lang);
+  const pushToast = useWorkbenchStore((s) => s.pushToast);
+  const t = getDict(lang);
 
   const [addingLink, setAddingLink] = useState(false);
   const [linkUrl, setLinkUrl] = useState('');
@@ -485,7 +498,7 @@ export function AttachmentPanel({
     createPortal(
       <div
         className="fixed inset-0 z-50 flex flex-col items-center justify-center p-6 gap-3"
-        style={{ background: 'rgba(10, 12, 18, 0.82)', backdropFilter: 'blur(8px)' }}
+        style={{ background: 'rgba(10, 12, 18, 0.84)' }}
         onClick={() => setLightbox(null)}
       >
         <div
@@ -731,13 +744,14 @@ export function AttachmentPanel({
             style={{ color: 'var(--text-3)' }}
             title={t.attDropHint}
           >
-            {attachments.length > 0
-              ? config.lang === 'zh'
-                ? `${attachments.length} 个附件`
-                : `${attachments.length} attached`
-              : config.lang === 'zh'
-                ? '支持粘贴截图 / 拖入文件'
-                : 'Paste or drop files'}
+            {(() => {
+              if (attachments.length > 0) {
+                return lang === 'zh'
+                  ? `${attachments.length} 个附件`
+                  : `${attachments.length} attached`;
+              }
+              return lang === 'zh' ? '支持粘贴截图 / 拖入文件' : 'Paste or drop files';
+            })()}
           </span>
         </div>
 

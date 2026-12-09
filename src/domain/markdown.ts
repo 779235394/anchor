@@ -71,7 +71,7 @@ function renderInlineMarkdown(raw: string, opts?: MarkdownRenderOptions): string
     const resolved = opts?.resolveImageSrc ? opts.resolveImageSrc(safe) : safe;
     const idx = imgPlaceholders.length;
     imgPlaceholders.push(
-      `<img src="${escapeHtml(resolved)}" alt="${escapeHtml(alt)}" data-md-src="${escapeHtml(safe)}">`,
+      `<img src="${escapeHtml(resolved)}" alt="${escapeHtml(alt)}" data-md-src="${escapeHtml(safe)}" loading="lazy" decoding="async">`,
     );
     return `\u0000IMG${idx}\u0000`;
   });
@@ -368,7 +368,7 @@ export function markdownToHtml(md: string, opts?: MarkdownRenderOptions): string
       if (safe) {
         const resolved = opts?.resolveImageSrc ? opts.resolveImageSrc(safe) : safe;
         out.push(
-          `<img src="${escapeHtml(resolved)}" alt="${escapeHtml(imgOnlyMatch[1])}" data-md-src="${escapeHtml(safe)}">`,
+          `<img src="${escapeHtml(resolved)}" alt="${escapeHtml(imgOnlyMatch[1])}" data-md-src="${escapeHtml(safe)}" loading="lazy" decoding="async">`,
         );
         i += 1;
         continue;

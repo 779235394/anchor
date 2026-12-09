@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
-use std::io::Read;
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -326,11 +326,49 @@ fn select_direction_records<'a>(
     out
 }
 
+/// 异步等待取消监听通道变为 `true`（返回前立即释放 `watch::Ref` 守卫，保证异步状态机严格满足 `Send`）
+async fn wait_until_cancelled(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    let _ = rx.wait_for(|&cancelled| cancelled).await;
+}
+
+/// 语言包临时目录作用域清理守卫：在任何错误或取消早退分支自动删除 `<lang>.tmp`，仅落盘重命名成功后解除
+struct TempDirCleanupGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempDirCleanupGuard {
+    /// 创建绑定临时目录路径的自动清理守卫
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    /// 在目录成功原子落盘后解除清理守卫
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempDirCleanupGuard {
+    /// 离开作用域时若守卫尚未解除，自动清理未落盘的临时语言包目录
+    fn drop(&mut self) {
+        if let Some(dir) = self.path.take() {
+            if dir.exists() {
+                let _ = fs::remove_dir_all(dir);
+            }
+        }
+    }
+}
+
 pub struct TranslateRuntime {
     cache_dir: PathBuf,
     manifest: Mutex<LocalTranslateManifest>,
     remote_cache: Mutex<Option<RemoteCatalogCache>>,
-    active_downloads: Mutex<HashMap<String, (Arc<AtomicBool>, u8)>>,
+    /// 进行中的下载状态表：保存取消标志、带状态广播通道（永不丢唤醒）与当前进度百分比
+    active_downloads: Mutex<HashMap<String, (Arc<AtomicBool>, tokio::sync::watch::Sender<bool>, u8)>>,
+    /// 语种级异步互斥锁：串行化同一语种的下载与删除操作，杜绝下载中删包竞争
+    pack_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// 共享 WASM 运行时下载互斥锁：防止并发下载多个语种时同时踩踏临时 WASM 文件
+    wasm_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl TranslateRuntime {
@@ -342,7 +380,18 @@ impl TranslateRuntime {
             manifest: Mutex::new(manifest),
             remote_cache: Mutex::new(None),
             active_downloads: Mutex::new(HashMap::new()),
+            pack_locks: Mutex::new(HashMap::new()),
+            wasm_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
+    }
+
+    /// 获取或创建指定语种对应的异步互斥锁
+    fn lang_lock(&self, lang: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.pack_locks.lock().unwrap();
+        locks
+            .entry(lang.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
     fn manifest_path(cache_dir: &Path) -> PathBuf {
@@ -501,7 +550,7 @@ impl TranslateRuntime {
                     download_bytes: Some(approx_dl),
                     disk_bytes: Some(installed_pack.map(|p| p.disk_bytes).unwrap_or(approx_disk)),
                     downloading: Some(dl_state.is_some()),
-                    progress: dl_state.map(|(_, pct)| *pct),
+                    progress: dl_state.map(|(_, _, pct)| *pct),
                 }
             })
             .collect()
@@ -742,12 +791,14 @@ impl TranslateRuntime {
 
     pub fn cancel_download(&self, lang: &str) {
         let guard = self.active_downloads.lock().unwrap();
-        if let Some((flag, _)) = guard.get(lang) {
+        if let Some((flag, tx, _)) = guard.get(lang) {
             flag.store(true, Ordering::SeqCst);
+            let _ = tx.send(true);
         }
     }
 
-    pub fn delete_lang_pack(&self, lang: &str) -> Result<(), String> {
+    /// 删除指定离线语言包：先通知正在进行的下载取消并等待语种异步互斥锁释放，再安全移除目录与清单记录
+    pub async fn delete_lang_pack(&self, lang: &str) -> Result<(), String> {
         if lang == "en" {
             return Err("英语为内置中转枢纽，无需删除".to_string());
         }
@@ -756,21 +807,33 @@ impl TranslateRuntime {
         }
         self.cancel_download(lang);
 
-        let dir = self.cache_dir.join(lang);
-        if dir.exists() {
-            fs::remove_dir_all(&dir).map_err(|e| format!("删除语言包目录失败：{e}"))?;
-        }
-        let tmp_dir = self.cache_dir.join(format!("{lang}.tmp"));
-        if tmp_dir.exists() {
-            let _ = fs::remove_dir_all(&tmp_dir);
-        }
+        let lock = self.lang_lock(lang);
+        let _guard = lock.lock().await;
 
+        let dir = self.cache_dir.join(lang);
+        let tmp_dir = self.cache_dir.join(format!("{lang}.tmp"));
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            if dir.exists() {
+                fs::remove_dir_all(&dir).map_err(|e| format!("删除语言包目录失败：{e}"))?;
+            }
+            if tmp_dir.exists() {
+                let _ = fs::remove_dir_all(&tmp_dir);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("调度删除语言包任务失败：{e}"))??;
+
+        // 先在副本上移除语种并写盘成功后再提交内存态，与安装路径保持事务风格一致
         let mut manifest = self.manifest.lock().unwrap();
-        manifest.packs.remove(lang);
-        self.save_manifest(&manifest)?;
+        let mut next_manifest = manifest.clone();
+        next_manifest.packs.remove(lang);
+        self.save_manifest(&next_manifest)?;
+        *manifest = next_manifest;
         Ok(())
     }
 
+    /// 下载并安装指定语种的双向离线翻译语言包（语种级异步互斥串行，支持即时取消）
     pub async fn download_lang_pack(
         &self,
         app: &AppHandle,
@@ -792,17 +855,24 @@ impl TranslateRuntime {
         }
 
         let cancel_flag = Arc::new(AtomicBool::new(false));
+        let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
         {
             let mut active = self.active_downloads.lock().unwrap();
             if active.contains_key(&lang) {
                 return Err(format!("语言包 {lang} 正在下载中，请稍候"));
             }
-            active.insert(lang.clone(), (cancel_flag.clone(), 0));
+            active.insert(lang.clone(), (cancel_flag.clone(), cancel_tx, 0));
         }
 
-        let result = self
-            .download_lang_pack_inner(app, &lang, &cancel_flag)
-            .await;
+        let lock = self.lang_lock(&lang);
+        let _pack_guard = lock.lock().await;
+
+        let result = if cancel_flag.load(Ordering::SeqCst) || *cancel_rx.borrow() {
+            Err("已取消语言包下载".to_string())
+        } else {
+            self.download_lang_pack_inner(app, &lang, &cancel_flag, &mut cancel_rx)
+                .await
+        };
 
         {
             let mut active = self.active_downloads.lock().unwrap();
@@ -838,7 +908,7 @@ impl TranslateRuntime {
     ) {
         if let Ok(mut active) = self.active_downloads.lock() {
             if let Some(entry) = active.get_mut(lang) {
-                entry.1 = percent;
+                entry.2 = percent;
             }
         }
         let _ = app.emit(
@@ -854,11 +924,13 @@ impl TranslateRuntime {
         );
     }
 
+    /// 执行单语种离线语言包的清单拉取、共享 WASM 运行时安装、流式下载校验、后台 Zstd 流式解压与原子落盘
     async fn download_lang_pack_inner(
         &self,
         app: &AppHandle,
         lang: &str,
         cancel_flag: &Arc<AtomicBool>,
+        cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
     ) -> Result<TranslationLangPackStatus, String> {
         self.emit_progress(app, lang, "fetching_manifest", 0, 0, 0, None);
 
@@ -869,7 +941,16 @@ impl TranslateRuntime {
             .build()
             .map_err(|e| format!("初始化下载客户端失败：{e}"))?;
 
-        let catalog = self.fetch_remote_catalog(&client).await?;
+        let catalog = tokio::select! {
+            biased;
+            _ = wait_until_cancelled(cancel_rx) => {
+                return Err("已取消语言包下载".to_string());
+            }
+            res = self.fetch_remote_catalog(&client) => res?,
+        };
+        if cancel_flag.load(Ordering::SeqCst) {
+            return Err("已取消语言包下载".to_string());
+        }
         let en_to_lang = select_direction_records(&catalog.models, "en", lang);
         let lang_to_en = select_direction_records(&catalog.models, lang, "en");
         if en_to_lang.is_empty() || lang_to_en.is_empty() {
@@ -897,53 +978,95 @@ impl TranslateRuntime {
         let mut downloaded_bytes: u64 = 0;
         let mut last_emit = Instant::now() - Duration::from_secs(1);
 
-        // 1. Ensure Bergamot WASM v3.0 runtime is cached locally
+        // 1. 串行确保 Bergamot WASM v3.0 运行时已流式落盘缓存（加独立互斥锁并按语种隔离临时文件，杜绝并发踩踏）
         if need_wasm {
-            let runtime_dir = self.cache_dir.join("runtime");
-            fs::create_dir_all(&runtime_dir)
-                .map_err(|e| format!("创建翻译运行时目录失败：{e}"))?;
-            let wasm_url = format!("{MOZILLA_ATTACHMENT_BASE_URL}{}", catalog.wasm.attachment.location);
-            let raw_wasm = self
-                .stream_download_verified(
+            let _wasm_guard = tokio::select! {
+                biased;
+                _ = wait_until_cancelled(cancel_rx) => {
+                    return Err("已取消语言包下载".to_string());
+                }
+                guard = self.wasm_lock.lock() => guard,
+            };
+            if cancel_flag.load(Ordering::SeqCst) {
+                return Err("已取消语言包下载".to_string());
+            }
+            let still_need_wasm = {
+                let m = self.manifest.lock().unwrap();
+                let wasm_ok = m
+                    .wasm_rel_path
+                    .as_ref()
+                    .map(|rel| self.cache_dir.join(rel).is_file())
+                    .unwrap_or(false)
+                    && m.wasm_hash.as_deref() == Some(catalog.wasm.attachment.hash.as_str());
+                !wasm_ok
+            };
+            if still_need_wasm {
+                let runtime_dir = self.cache_dir.join("runtime");
+                fs::create_dir_all(&runtime_dir)
+                    .map_err(|e| format!("创建翻译运行时目录失败：{e}"))?;
+                let wasm_url =
+                    format!("{MOZILLA_ATTACHMENT_BASE_URL}{}", catalog.wasm.attachment.location);
+                let tmp_wasm = runtime_dir.join(format!("bergamot-translator.wasm.{lang}.tmp"));
+                let final_wasm = runtime_dir.join("bergamot-translator.wasm");
+                self.stream_download_verified_to_file(
                     &client,
                     &wasm_url,
+                    &tmp_wasm,
                     &catalog.wasm.attachment.hash,
                     cancel_flag,
+                    cancel_rx,
                     |delta| {
                         downloaded_bytes += delta;
                         if last_emit.elapsed() >= Duration::from_millis(120) {
                             let pct = ((downloaded_bytes * 92) / total_bytes.max(1)).min(92) as u8;
-                            self.emit_progress(app, lang, "downloading", downloaded_bytes, total_bytes, pct, None);
+                            self.emit_progress(
+                                app,
+                                lang,
+                                "downloading",
+                                downloaded_bytes,
+                                total_bytes,
+                                pct,
+                                None,
+                            );
                             last_emit = Instant::now();
                         }
                     },
                 )
-                .await?;
+                .await
+                .inspect_err(|_| {
+                    let _ = fs::remove_file(&tmp_wasm);
+                })?;
 
-            let tmp_wasm = runtime_dir.join("bergamot-translator.wasm.tmp");
-            let final_wasm = runtime_dir.join("bergamot-translator.wasm");
-            fs::write(&tmp_wasm, &raw_wasm)
-                .map_err(|e| format!("写入 Bergamot WASM 运行时失败：{e}"))?;
-            if final_wasm.exists() {
-                let _ = fs::remove_file(&final_wasm);
+                if final_wasm.exists() {
+                    let _ = fs::remove_file(&final_wasm);
+                }
+                fs::rename(&tmp_wasm, &final_wasm)
+                    .inspect_err(|_| {
+                        let _ = fs::remove_file(&tmp_wasm);
+                    })
+                    .map_err(|e| format!("落盘 Bergamot WASM 运行时失败：{e}"))?;
+
+                // 先在副本上更新清单并原子写盘成功后再提交内存态，避免写盘失败导致内存与磁盘分叉
+                let mut m = self.manifest.lock().unwrap();
+                let mut next_manifest = m.clone();
+                next_manifest.version = 1;
+                next_manifest.wasm_rel_path = Some("runtime/bergamot-translator.wasm".to_string());
+                next_manifest.wasm_hash = Some(catalog.wasm.attachment.hash.clone());
+                self.save_manifest(&next_manifest)?;
+                *m = next_manifest;
+            } else {
+                downloaded_bytes += catalog.wasm.attachment.size;
             }
-            fs::rename(&tmp_wasm, &final_wasm)
-                .map_err(|e| format!("落盘 Bergamot WASM 运行时失败：{e}"))?;
-
-            let mut m = self.manifest.lock().unwrap();
-            m.version = 1;
-            m.wasm_rel_path = Some("runtime/bergamot-translator.wasm".to_string());
-            m.wasm_hash = Some(catalog.wasm.attachment.hash.clone());
-            self.save_manifest(&m)?;
         }
 
-        // 2. Download & decompress both directions into `<cache_dir>/<lang>.tmp/`
+        // 2. 下载并流式解压双向模型文件至临时目录 `<cache_dir>/<lang>.tmp/`（由守卫确保任意错误路径自动清理）
         let tmp_pack_dir = self.cache_dir.join(format!("{lang}.tmp"));
         if tmp_pack_dir.exists() {
             let _ = fs::remove_dir_all(&tmp_pack_dir);
         }
         fs::create_dir_all(&tmp_pack_dir)
             .map_err(|e| format!("创建临时语言包目录失败：{e}"))?;
+        let mut tmp_pack_guard = TempDirCleanupGuard::new(tmp_pack_dir.clone());
 
         let mut directions: Vec<LocalModelDirectionFiles> = Vec::with_capacity(2);
         let mut total_disk_bytes: u64 = 0;
@@ -969,13 +1092,29 @@ impl TranslateRuntime {
                     let _ = fs::remove_dir_all(&tmp_pack_dir);
                     return Err("已取消语言包下载".to_string());
                 }
+                let ext = match rec.file_type.as_str() {
+                    "vocab" | "srcvocab" | "trgvocab" => "spm",
+                    _ => "bin",
+                };
+                let file_name = format!("{}.{ext}", rec.file_type);
+                let disk_path = tmp_sub.join(&file_name);
+                let is_zstd = rec.attachment.mimetype == "application/zstd"
+                    || rec.attachment.filename.ends_with(".zst");
+                let download_path = if is_zstd {
+                    tmp_sub.join(format!("{file_name}.zst.dl"))
+                } else {
+                    disk_path.clone()
+                };
+
                 let url = format!("{MOZILLA_ATTACHMENT_BASE_URL}{}", rec.attachment.location);
-                let compressed = self
-                    .stream_download_verified(
+                let written_dl_bytes = self
+                    .stream_download_verified_to_file(
                         &client,
                         &url,
+                        &download_path,
                         &rec.attachment.hash,
                         cancel_flag,
+                        cancel_rx,
                         |delta| {
                             downloaded_bytes += delta;
                             if last_emit.elapsed() >= Duration::from_millis(120) {
@@ -998,45 +1137,46 @@ impl TranslateRuntime {
                         let _ = fs::remove_dir_all(&tmp_pack_dir);
                     })?;
 
-                self.emit_progress(
-                    app,
-                    lang,
-                    "decompressing",
-                    downloaded_bytes,
-                    total_bytes,
-                    95,
-                    None,
-                );
-
-                let is_zstd = rec.attachment.mimetype == "application/zstd"
-                    || rec.attachment.filename.ends_with(".zst");
-                let final_bytes = if is_zstd {
-                    let dec = decompress_zstd_bytes(&compressed).inspect_err(|_| {
+                let written_final_bytes = if is_zstd {
+                    self.emit_progress(
+                        app,
+                        lang,
+                        "decompressing",
+                        downloaded_bytes,
+                        total_bytes,
+                        95,
+                        None,
+                    );
+                    let src_dl = download_path.clone();
+                    let dst_final = disk_path.clone();
+                    let expected_dec_hash = rec.decompressed_hash.clone();
+                    let rec_name = rec.name.clone();
+                    let cancel_bg = cancel_flag.clone();
+                    let dec_bytes = tokio::task::spawn_blocking(move || {
+                        let res = decompress_zstd_file_verified(
+                            &src_dl,
+                            &dst_final,
+                            expected_dec_hash.as_deref(),
+                            &rec_name,
+                            &cancel_bg,
+                        );
+                        let _ = fs::remove_file(&src_dl);
+                        res
+                    })
+                    .await
+                    .map_err(|e| {
+                        let _ = fs::remove_dir_all(&tmp_pack_dir);
+                        format!("调度模型解压任务失败：{e}")
+                    })?
+                    .inspect_err(|_| {
                         let _ = fs::remove_dir_all(&tmp_pack_dir);
                     })?;
-                    if let Some(expected_dec_hash) = rec.decompressed_hash.as_deref() {
-                        let actual_hash = sha256_hex(&dec);
-                        if actual_hash != expected_dec_hash {
-                            let _ = fs::remove_dir_all(&tmp_pack_dir);
-                            return Err(format!("模型文件 {} 解压校验失败", rec.name));
-                        }
-                    }
-                    dec
+                    dec_bytes
                 } else {
-                    compressed
+                    written_dl_bytes
                 };
 
-                let ext = match rec.file_type.as_str() {
-                    "vocab" | "srcvocab" | "trgvocab" => "spm",
-                    _ => "bin",
-                };
-                let file_name = format!("{}.{ext}", rec.file_type);
-                let disk_path = tmp_sub.join(&file_name);
-                fs::write(&disk_path, &final_bytes).map_err(|e| {
-                    let _ = fs::remove_dir_all(&tmp_pack_dir);
-                    format!("写入解压后模型文件失败：{e}")
-                })?;
-                total_disk_bytes += final_bytes.len() as u64;
+                total_disk_bytes += written_final_bytes;
 
                 let rel_path = format!("{lang}/{dir_folder}/{file_name}");
                 match rec.file_type.as_str() {
@@ -1077,6 +1217,7 @@ impl TranslateRuntime {
         }
         fs::rename(&tmp_pack_dir, &final_pack_dir)
             .map_err(|e| format!("原子落盘语言包目录失败：{e}"))?;
+        tmp_pack_guard.disarm();
 
         let installed = InstalledLangPack {
             lang: lang.to_string(),
@@ -1084,10 +1225,13 @@ impl TranslateRuntime {
             directions,
         };
         {
+            // 先克隆写盘成功后再更新内存清单，防止磁盘异常时内存滞留未持久化语言包记录
             let mut m = self.manifest.lock().unwrap();
-            m.version = 1;
-            m.packs.insert(lang.to_string(), installed);
-            self.save_manifest(&m)?;
+            let mut next_manifest = m.clone();
+            next_manifest.version = 1;
+            next_manifest.packs.insert(lang.to_string(), installed);
+            self.save_manifest(&next_manifest)?;
+            *m = next_manifest;
         }
 
         let (approx_dl, _) = approx_pack_bytes(lang);
@@ -1102,44 +1246,105 @@ impl TranslateRuntime {
         })
     }
 
-    async fn stream_download_verified<F>(
+    /// 边流式接收网络块边计算 SHA-256 并通过有界通道异步写盘，基于 watch 通道实现无丢信号即时取消与断流句柄安全回收
+    async fn stream_download_verified_to_file<F>(
         &self,
         client: &reqwest::Client,
         url: &str,
+        target_path: &Path,
         expected_sha256: &str,
         cancel_flag: &Arc<AtomicBool>,
+        cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
         mut on_chunk: F,
-    ) -> Result<Vec<u8>, String>
+    ) -> Result<u64, String>
     where
         F: FnMut(u64),
     {
-        let resp = client
-            .get(url)
-            .send()
-            .await
-            .map_err(|e| format!("下载离线语言包失败：{e}"))?
-            .error_for_status()
-            .map_err(|e| format!("语言包文件响应异常：{e}"))?;
-
-        let mut buf: Vec<u8> = Vec::new();
-        let mut hasher = Sha256::new();
-        let mut stream = resp.bytes_stream();
-
-        while let Some(chunk_res) = stream.next().await {
-            if cancel_flag.load(Ordering::SeqCst) {
+        if cancel_flag.load(Ordering::SeqCst) || *cancel_rx.borrow() {
+            return Err("已取消语言包下载".to_string());
+        }
+        let resp = tokio::select! {
+            biased;
+            _ = wait_until_cancelled(cancel_rx) => {
                 return Err("已取消语言包下载".to_string());
             }
-            let chunk = chunk_res.map_err(|e| format!("下载数据流中断：{e}"))?;
-            hasher.update(&chunk);
-            buf.extend_from_slice(&chunk);
-            on_chunk(chunk.len() as u64);
-        }
+            sent = client.get(url).send() => {
+                sent.map_err(|e| format!("下载离线语言包失败：{e}"))?
+                    .error_for_status()
+                    .map_err(|e| format!("语言包文件响应异常：{e}"))?
+            }
+        };
 
-        let actual = format!("{:x}", hasher.finalize());
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+        let dst = target_path.to_path_buf();
+        let writer_handle = tokio::task::spawn_blocking(move || -> Result<(u64, String), String> {
+            let file = fs::File::create(&dst)
+                .map_err(|e| format!("创建临时下载文件失败：{e}"))?;
+            let mut writer = BufWriter::with_capacity(64 * 1024, file);
+            let mut hasher = Sha256::new();
+            let mut written: u64 = 0;
+
+            while let Some(chunk) = rx.blocking_recv() {
+                hasher.update(&chunk);
+                writer
+                    .write_all(&chunk)
+                    .map_err(|e| format!("流式写入模型文件失败：{e}"))?;
+                written += chunk.len() as u64;
+            }
+            writer
+                .flush()
+                .map_err(|e| format!("刷新模型文件缓冲失败：{e}"))?;
+            Ok((written, format!("{:x}", hasher.finalize())))
+        });
+
+        let mut stream = resp.bytes_stream();
+        loop {
+            if cancel_flag.load(Ordering::SeqCst) || *cancel_rx.borrow() {
+                drop(tx);
+                let _ = writer_handle.await;
+                let _ = fs::remove_file(target_path);
+                return Err("已取消语言包下载".to_string());
+            }
+            let next_item = tokio::select! {
+                biased;
+                _ = wait_until_cancelled(cancel_rx) => {
+                    drop(tx);
+                    let _ = writer_handle.await;
+                    let _ = fs::remove_file(target_path);
+                    return Err("已取消语言包下载".to_string());
+                }
+                item = stream.next() => item,
+            };
+            let Some(chunk_res) = next_item else {
+                break;
+            };
+            let chunk = match chunk_res {
+                Ok(c) => c,
+                Err(e) => {
+                    // 网络断流时先关闭发送通道并等待写盘线程完全退出释放文件句柄，再删除临时文件（防 Windows 句柄占用残留）
+                    drop(tx);
+                    let _ = writer_handle.await;
+                    let _ = fs::remove_file(target_path);
+                    return Err(format!("下载数据流中断：{e}"));
+                }
+            };
+            let len = chunk.len() as u64;
+            if tx.send(chunk.to_vec()).await.is_err() {
+                break;
+            }
+            on_chunk(len);
+        }
+        drop(tx);
+
+        let (written, actual) = writer_handle
+            .await
+            .map_err(|e| format!("等待流式写盘任务失败：{e}"))??;
+
         if !expected_sha256.is_empty() && actual != expected_sha256 {
+            let _ = fs::remove_file(target_path);
             return Err("下载文件 SHA-256 校验不匹配，请重试".to_string());
         }
-        Ok(buf)
+        Ok(written)
     }
 
     /// Reads an offline translation asset (`.wasm`, `.bin`, `.spm`) strictly inside `cache_dir`.
@@ -1194,20 +1399,55 @@ pub fn validate_translate_asset_rel_path(rel_path: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    format!("{:x}", hasher.finalize())
-}
+/// 流式从磁盘 `.zst` 解压到目标文件并边解压边校验 SHA-256（固定 64 KB 内存缓冲，支持取消）
+fn decompress_zstd_file_verified(
+    src_path: &Path,
+    dst_path: &Path,
+    expected_sha256: Option<&str>,
+    rec_name: &str,
+    cancel_flag: &AtomicBool,
+) -> Result<u64, String> {
+    let src_file = fs::File::open(src_path).map_err(|e| format!("打开压缩模型文件失败：{e}"))?;
+    let reader = BufReader::with_capacity(64 * 1024, src_file);
+    let mut decoder =
+        ruzstd::StreamingDecoder::new(reader).map_err(|e| format!("初始化 Zstd 解压器失败：{e}"))?;
 
-pub fn decompress_zstd_bytes(input: &[u8]) -> Result<Vec<u8>, String> {
-    let mut decoder = ruzstd::StreamingDecoder::new(input)
-        .map_err(|e| format!("初始化 Zstd 解压器失败：{e}"))?;
-    let mut out = Vec::new();
-    decoder
-        .read_to_end(&mut out)
-        .map_err(|e| format!("解压 Zstd 模型文件失败：{e}"))?;
-    Ok(out)
+    let dst_file =
+        fs::File::create(dst_path).map_err(|e| format!("创建解压输出模型文件失败：{e}"))?;
+    let mut writer = BufWriter::with_capacity(64 * 1024, dst_file);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total_written: u64 = 0;
+
+    loop {
+        if cancel_flag.load(Ordering::SeqCst) {
+            return Err("已取消语言包下载".to_string());
+        }
+        let n = decoder
+            .read(&mut buf)
+            .map_err(|e| format!("解压 Zstd 模型文件失败：{e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        writer
+            .write_all(&buf[..n])
+            .map_err(|e| format!("写入解压后模型文件失败：{e}"))?;
+        total_written += n as u64;
+    }
+
+    writer
+        .flush()
+        .map_err(|e| format!("刷新解压输出文件失败：{e}"))?;
+
+    if let Some(expected) = expected_sha256 {
+        let actual = format!("{:x}", hasher.finalize());
+        if actual != expected {
+            let _ = fs::remove_file(dst_path);
+            return Err(format!("模型文件 {rec_name} 解压校验失败"));
+        }
+    }
+    Ok(total_written)
 }
 
 pub fn open_os_language_settings(kind: &str) -> Result<(), String> {

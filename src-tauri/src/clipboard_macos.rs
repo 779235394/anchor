@@ -97,6 +97,7 @@ pub fn hide_and_reactivate_target(app: &AppHandle, pid: isize) {
         } else if let Some(win) = app_c.get_webview_window(CLIPBOARD_WINDOW_LABEL) {
             let _ = win.hide();
         }
+        let _ = app_c.emit_to(CLIPBOARD_WINDOW_LABEL, "clipboard://hidden", ());
         reactivate_target(pid);
         let _ = done_tx.send(());
     });
@@ -368,7 +369,16 @@ fn ensure_panel_on_main(app: &AppHandle, win: &WebviewWindow) -> Option<PanelHan
     }
 }
 
+/// 串行化 macOS 晾衣绳窗口创建，防止延迟预热与全局热键并发建窗报错
+static CLOTHESLINE_WINDOW_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
+    std::sync::OnceLock::new();
+
 pub fn ensure_clothesline_window(app: &AppHandle) -> Result<WebviewWindow, String> {
+    let _create_guard = CLOTHESLINE_WINDOW_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
     if let Some(win) = app.get_webview_window(CLIPBOARD_WINDOW_LABEL) {
         let app_c = app.clone();
         let win_c = win.clone();
@@ -419,6 +429,7 @@ pub fn toggle_clothesline_window(
         };
         if panel.is_visible() {
             panel.hide();
+            let _ = app_c.emit_to(CLIPBOARD_WINDOW_LABEL, "clipboard://hidden", ());
             return;
         }
         on_before_show();
@@ -444,9 +455,48 @@ pub fn hide_clothesline_window(app: &AppHandle) -> Result<(), String> {
             } else if let Some(win) = app_c.get_webview_window(CLIPBOARD_WINDOW_LABEL) {
                 let _ = win.hide();
             }
+            let _ = app_c.emit_to(CLIPBOARD_WINDOW_LABEL, "clipboard://hidden", ());
         });
     }
     Ok(())
+}
+
+/// 关闭剪贴板功能开关时，在主线程二次核查开关关闭且面板不可见后安全销毁闲置晾衣绳 NSPanel，释放渲染进程内存
+pub fn destroy_clothesline_window(
+    app: &AppHandle,
+    should_destroy: impl FnOnce(&AppHandle) -> bool + Send + 'static,
+) {
+    if app.get_webview_window(CLIPBOARD_WINDOW_LABEL).is_none() {
+        return;
+    }
+    let app_c = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if !should_destroy(&app_c) {
+            return;
+        }
+        let win_to_destroy = if let Ok(panel) = app_c.get_webview_panel(CLIPBOARD_WINDOW_LABEL) {
+            if panel.is_visible() {
+                return;
+            }
+            let _ = app_c.emit_to(CLIPBOARD_WINDOW_LABEL, "clipboard://hidden", ());
+            panel.hide();
+            let converted = panel.to_window();
+            drop(panel);
+            converted
+        } else if let Some(win) = app_c.get_webview_window(CLIPBOARD_WINDOW_LABEL) {
+            if win.is_visible().unwrap_or(false) {
+                return;
+            }
+            let _ = app_c.emit_to(CLIPBOARD_WINDOW_LABEL, "clipboard://hidden", ());
+            Some(win)
+        } else {
+            None
+        };
+        if let Some(win) = win_to_destroy {
+            let _ = win.hide();
+            let _ = win.destroy();
+        }
+    });
 }
 
 pub fn is_clothesline_visible(app: &AppHandle) -> bool {

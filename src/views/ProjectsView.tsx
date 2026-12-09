@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import {
   CheckSquare,
   FolderKanban,
@@ -50,8 +51,9 @@ function readInitialViewMode(): ProjectViewMode {
 
 export function ProjectsView() {
   const {
-    config,
-    data,
+    lang,
+    tasks,
+    projects,
     inspector,
     openInspector,
     setView,
@@ -62,9 +64,25 @@ export function ProjectsView() {
     addTask,
     updateTask,
     toggleTask,
-  } = useWorkbenchStore();
+  } = useWorkbenchStore(
+    useShallow((s) => ({
+      lang: s.config.lang,
+      tasks: s.data.tasks,
+      projects: s.data.projects,
+      inspector: s.inspector,
+      openInspector: s.openInspector,
+      setView: s.setView,
+      setTaskProjectFilter: s.setTaskProjectFilter,
+      addProject: s.addProject,
+      updateProject: s.updateProject,
+      deleteProject: s.deleteProject,
+      addTask: s.addTask,
+      updateTask: s.updateTask,
+      toggleTask: s.toggleTask,
+    })),
+  );
 
-  const t = getDict(config.lang);
+  const t = getDict(lang);
   const today = todayStr();
 
   const [viewMode, setViewModeState] = useState<ProjectViewMode>(readInitialViewMode);
@@ -97,8 +115,8 @@ export function ProjectsView() {
     }
   };
 
-  const activeProjects = useMemo(() => data.projects.filter(isActive), [data.projects]);
-  const activeTasks = useMemo(() => data.tasks.filter(isActive), [data.tasks]);
+  const activeProjects = useMemo(() => projects.filter(isActive), [projects]);
+  const activeTasks = useMemo(() => tasks.filter(isActive), [tasks]);
 
   const linkedTasksCount = useMemo(
     () => activeTasks.filter((k) => !!k.projectId).length,
@@ -264,7 +282,7 @@ export function ProjectsView() {
                   className="w-1.5 h-1.5 rounded-full"
                   style={{ background: STATUS_COLORS[task.status].dot }}
                 />
-                {taskStatusLabel(task.status, config.lang)}
+                {taskStatusLabel(task.status, lang)}
               </span>
             )}
             {task.due && (
@@ -275,7 +293,7 @@ export function ProjectsView() {
                   color: overdue ? 'var(--status-red)' : 'var(--text-3)',
                 }}
               >
-                {humanDate(task.due, config.lang, today)}
+                {humanDate(task.due, lang, today)}
               </span>
             )}
             <AttachmentBadges attachments={task.attachments} />
@@ -414,7 +432,7 @@ export function ProjectsView() {
                     <button
                       key={c.key}
                       type="button"
-                      title={config.lang === 'zh' ? c.labelZh : c.labelEn}
+                      title={lang === 'zh' ? c.labelZh : c.labelEn}
                       onClick={() => setNewColor(c.key)}
                       className="w-5 h-5 rounded-full transition-transform hover:scale-110"
                       style={{
@@ -805,7 +823,7 @@ export function ProjectsView() {
                                   className="text-[11px] shrink-0"
                                   style={{ color: k.due < today ? 'var(--status-red)' : 'var(--text-3)' }}
                                 >
-                                  {humanDate(k.due, config.lang, today)}
+                                  {humanDate(k.due, lang, today)}
                                 </span>
                               )}
                             </div>
@@ -940,7 +958,7 @@ export function ProjectsView() {
                     }}
                   >
                     <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ background: c.dot }} />
-                    <span className="truncate">{config.lang === 'zh' ? c.labelZh : c.labelEn}</span>
+                    <span className="truncate">{lang === 'zh' ? c.labelZh : c.labelEn}</span>
                   </button>
                 );
               })}
@@ -998,7 +1016,7 @@ export function ProjectsView() {
           open
           title={t.projDelChoiceTitle}
           body={
-            config.lang === 'zh'
+            lang === 'zh'
               ? `确定删除项目「${deleteTarget.project.name}」？`
               : `Delete project "${deleteTarget.project.name}"?`
           }

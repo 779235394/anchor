@@ -1,4 +1,5 @@
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import {
   AlertTriangle,
   ArrowUpDown,
@@ -67,6 +68,10 @@ import {
   storageApi,
   type NativeDropPoint,
 } from '@/services/storage';
+import {
+  clearWorkspaceImageFailedKeys,
+  workspaceImageCache,
+} from '@/services/boundedImageCache';
 import { registerBeforeFlushHook, useWorkbenchStore } from '@/store/workbenchStore';
 
 type DocDisplayMode = 'view' | 'edit' | 'source' | 'split';
@@ -105,23 +110,54 @@ type TreeDropIntent =
 
 const SORT_CYCLE: readonly DocSortBy[] = ['manual', 'name', 'updated'] as const;
 
+/** 生成包含存储模式、工作区目录与文档路径的复合归属键，隔离切库后同名同内容文档的图片解析状态 */
+function buildDocScopeKey(
+  storageMode: string,
+  dataDir: string,
+  relPath: string | null,
+): string | null {
+  if (!relPath) return null;
+  return `${storageMode}:${dataDir}:${relPath}`;
+}
+
 export function KnowledgeView() {
   const {
-    config,
-    data,
+    lang,
+    pinnedDocsRaw,
+    docsSortBy,
+    docsSidebarWidth,
+    dataDir,
+    storageMode,
+    docOrderRaw,
     activeDocPath,
     setActiveDocPath,
     togglePinDoc,
     setDocOrder,
     updateConfig,
     pushToast,
-  } = useWorkbenchStore();
-  const t = getDict(config.lang);
-  const pinnedDocs = config.pinnedDocs ?? [];
+  } = useWorkbenchStore(
+    useShallow((s) => ({
+      lang: s.config.lang,
+      pinnedDocsRaw: s.config.pinnedDocs,
+      docsSortBy: s.config.docsSortBy,
+      docsSidebarWidth: s.config.docsSidebarWidth,
+      dataDir: s.config.dataDir,
+      storageMode: s.config.storageMode,
+      docOrderRaw: s.data.meta.docOrder,
+      activeDocPath: s.activeDocPath,
+      setActiveDocPath: s.setActiveDocPath,
+      togglePinDoc: s.togglePinDoc,
+      setDocOrder: s.setDocOrder,
+      updateConfig: s.updateConfig,
+      pushToast: s.pushToast,
+    })),
+  );
+  const t = getDict(lang);
+  const pinnedDocs = pinnedDocsRaw ?? [];
   const pinnedDocsRef = useRef<string[]>(pinnedDocs);
   pinnedDocsRef.current = pinnedDocs;
-  const docOrder: DocOrderMap = useMemo(() => data.meta.docOrder ?? {}, [data.meta.docOrder]);
-  const sortBy: DocSortBy = config.docsSortBy ?? 'manual';
+  const docOrder: DocOrderMap = useMemo(() => docOrderRaw ?? {}, [docOrderRaw]);
+  const sortBy: DocSortBy = docsSortBy ?? 'manual';
 
   const [entries, setEntries] = useState<DocEntry[]>([]);
   const [loadingTree, setLoadingTree] = useState(true);
@@ -130,13 +166,18 @@ export function KnowledgeView() {
 
   const [sidebarWidth, setSidebarWidth] = useState<number>(() =>
     clampDocsSidebarWidth(
-      config.docsSidebarWidth,
+      docsSidebarWidth,
       typeof window !== 'undefined' ? window.innerWidth : undefined,
     ),
   );
   const [resizingSidebar, setResizingSidebar] = useState(false);
 
   const [content, setContent] = useState('');
+  /** 标识当前 `content` 状态归属的「工作区 + 文档路径」复合键，防止切文档或切库期间图片解析错配或漏刷新 */
+  const [contentDocKey, setContentDocKey] = useState<string | null>(null);
+  const activeDocScopeKey = buildDocScopeKey(storageMode, dataDir, activeDocPath);
+  const workspaceScopeRef = useRef({ storageMode, dataDir });
+  workspaceScopeRef.current = { storageMode, dataDir };
   const [diskContent, setDiskContent] = useState('');
   const [saveState, setSaveState] = useState<SaveIndicator>('saved');
   const [externalConflict, setExternalConflict] = useState(false);
@@ -215,18 +256,18 @@ export function KnowledgeView() {
     return () => {
       mounted = false;
     };
-  }, [config.dataDir, config.storageMode, refreshTree, setActiveDocPath]);
+  }, [dataDir, storageMode, refreshTree, setActiveDocPath]);
 
   // Sync persisted sidebar width & clamp on viewport resize
   useEffect(() => {
     if (resizingSidebar) return;
     setSidebarWidth(
       clampDocsSidebarWidth(
-        config.docsSidebarWidth,
+        docsSidebarWidth,
         typeof window !== 'undefined' ? window.innerWidth : undefined,
       ),
     );
-  }, [config.docsSidebarWidth, resizingSidebar]);
+  }, [docsSidebarWidth, resizingSidebar]);
 
   useEffect(() => {
     const onResize = () => {
@@ -327,6 +368,7 @@ export function KnowledgeView() {
   useEffect(() => {
     setExternalConflict(false);
     docDirtyRef.current = false;
+    setContentDocKey(null);
     if (!activeDocPath) {
       setContent('');
       setDiskContent('');
@@ -334,6 +376,8 @@ export function KnowledgeView() {
       setSaveState('saved');
       return;
     }
+
+    const targetScopeKey = buildDocScopeKey(storageMode, dataDir, activeDocPath);
 
     // Auto-expand ancestor directories of activeDocPath
     const parent = getParentRelPath(activeDocPath);
@@ -356,6 +400,7 @@ export function KnowledgeView() {
         if (cancelled) return;
         docDirtyRef.current = false;
         setContent(file.content);
+        setContentDocKey(targetScopeKey);
         setDiskContent(file.content);
         setSaveState('saved');
       })
@@ -363,6 +408,7 @@ export function KnowledgeView() {
         if (!cancelled) {
           docDirtyRef.current = false;
           setContent('');
+          setContentDocKey(targetScopeKey);
           setDiskContent('');
         }
       });
@@ -370,7 +416,7 @@ export function KnowledgeView() {
     return () => {
       cancelled = true;
     };
-  }, [activeDocPath]);
+  }, [activeDocPath, dataDir, storageMode]);
 
   const printHtmlFallback = useCallback((html: string) => {
     const iframe = document.createElement('iframe');
@@ -441,11 +487,22 @@ export function KnowledgeView() {
           if (attRel) missing.push({ mdSrc, attRel });
         }
         for (const item of missing) {
+          const cached = workspaceImageCache.get(item.attRel);
+          if (cached) {
+            resolvedImages[item.mdSrc] = cached;
+            continue;
+          }
+          if (workspaceImageCache.hasFailed(item.attRel)) continue;
           try {
             const url = await storageApi.readAttachmentDataUrl(item.attRel);
-            if (url) resolvedImages[item.mdSrc] = url;
+            if (url) {
+              workspaceImageCache.set(item.attRel, url);
+              resolvedImages[item.mdSrc] = url;
+            } else {
+              workspaceImageCache.markFailed(item.attRel);
+            }
           } catch {
-            // ignore missing image
+            workspaceImageCache.markFailed(item.attRel);
           }
         }
       }
@@ -478,6 +535,7 @@ export function KnowledgeView() {
     let unlisten: (() => void) | null = null;
     void storageApi
       .onDocsExternalChange(() => {
+        clearWorkspaceImageFailedKeys();
         void refreshTree().then(async (list) => {
           const cur = activePathRef.current;
           if (!cur) return;
@@ -488,13 +546,29 @@ export function KnowledgeView() {
             return;
           }
           try {
+            const expectedScope = workspaceScopeRef.current;
+            const expectedKey = buildDocScopeKey(
+              expectedScope.storageMode,
+              expectedScope.dataDir,
+              cur,
+            );
             const latest = await storageApi.readDocFile(cur);
+            // 二次核查异步读盘返回时仍停留在同一工作区与同一文档，防止切库或切文档重叠写串内容
+            if (
+              cur !== activePathRef.current ||
+              workspaceScopeRef.current.dataDir !== expectedScope.dataDir ||
+              workspaceScopeRef.current.storageMode !== expectedScope.storageMode
+            ) {
+              return;
+            }
             if (latest.content === contentRef.current) {
               setDiskContent(latest.content);
+              setContentDocKey(expectedKey);
               return;
             }
             if (contentRef.current === diskContentRef.current) {
               setContent(latest.content);
+              setContentDocKey(expectedKey);
               setDiskContent(latest.content);
               setSaveState('saved');
             } else {
@@ -513,29 +587,73 @@ export function KnowledgeView() {
     };
   }, [refreshTree, setActiveDocPath]);
 
-  // Resolve workspace attachment images referenced in current Markdown document (debounced)
+  // 切换文档或工作区时释放上一篇文档的局部图片映射并清理失败标记，防止旧图常驻内存
   useEffect(() => {
-    if (!isTauriRuntime() || !content || !content.includes('![')) return;
+    setImageDataMap({});
+    clearWorkspaceImageFailedKeys();
+  }, [activeDocPath, dataDir, storageMode]);
+
+  // 解析当前 Markdown 文档引用的工作区附件图片：仅在 `content` 归属当前「工作区 + 文档」时解析，避免切文档或切库后图片错配或漏刷
+  useEffect(() => {
+    if (!isTauriRuntime() || !activeDocScopeKey || contentDocKey !== activeDocScopeKey) return;
+    if (!content || !content.includes('![')) {
+      setImageDataMap((prev) => (Object.keys(prev).length > 0 ? {} : prev));
+      return;
+    }
     let cancelled = false;
-    const timer = setTimeout(() => {
-      const regex = /!\[[^\]]*\]\(([^)\s]+)\)/g;
-      const needed: Array<{ mdSrc: string; attRel: string }> = [];
-      let match: RegExpExecArray | null;
-      while ((match = regex.exec(content)) !== null) {
-        const mdSrc = match[1];
-        const attRel = extractWorkspaceAttachmentRelPath(mdSrc);
-        if (attRel && !imageDataMap[mdSrc]) {
-          needed.push({ mdSrc, attRel });
+    const regex = /!\[[^\]]*\]\(([^)\s]+)\)/g;
+    const needed: Array<{ mdSrc: string; attRel: string }> = [];
+    const currentCachedMap: Record<string, string> = {};
+    const seenSrc = new Set<string>();
+    let match: RegExpExecArray | null;
+    while ((match = regex.exec(content)) !== null) {
+      const mdSrc = match[1];
+      if (seenSrc.has(mdSrc)) continue;
+      seenSrc.add(mdSrc);
+      const attRel = extractWorkspaceAttachmentRelPath(mdSrc);
+      if (!attRel) continue;
+      const hit = workspaceImageCache.get(attRel);
+      if (hit) {
+        currentCachedMap[mdSrc] = hit;
+        continue;
+      }
+      if (workspaceImageCache.hasFailed(attRel)) continue;
+      needed.push({ mdSrc, attRel });
+    }
+
+    // 按当前文档实际引用的键值同步裁剪并填充已命中缓存项，彻底丢弃上一篇文档的残留图片引用
+    setImageDataMap((prev) => {
+      const next: Record<string, string> = {};
+      for (const src of seenSrc) {
+        if (currentCachedMap[src]) {
+          next[src] = currentCachedMap[src];
+        } else if (prev[src]) {
+          next[src] = prev[src];
         }
       }
-      if (needed.length === 0) return;
+      const prevKeys = Object.keys(prev);
+      const nextKeys = Object.keys(next);
+      if (prevKeys.length === nextKeys.length && nextKeys.every((k) => prev[k] === next[k])) {
+        return prev;
+      }
+      return next;
+    });
 
+    if (needed.length === 0) return;
+
+    const timer = setTimeout(() => {
       void Promise.all(
         needed.map(async ({ mdSrc, attRel }) => {
           try {
             const dataUrl = await storageApi.readAttachmentDataUrl(attRel);
+            if (!dataUrl) {
+              workspaceImageCache.markFailed(attRel);
+              return null;
+            }
+            workspaceImageCache.set(attRel, dataUrl);
             return [mdSrc, dataUrl] as const;
           } catch {
+            workspaceImageCache.markFailed(attRel);
             return null;
           }
         }),
@@ -555,7 +673,7 @@ export function KnowledgeView() {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [content, imageDataMap]);
+  }, [activeDocScopeKey, contentDocKey, content]);
 
   // Close popovers on outside click
   useEffect(() => {
@@ -597,7 +715,7 @@ export function KnowledgeView() {
   };
 
   const openNewDocPrompt = (parentDir: string, tplKind: DocTemplateKind) => {
-    const tpl = buildDocTemplate(tplKind, todayStr(), config.lang);
+    const tpl = buildDocTemplate(tplKind, todayStr(), lang);
     setPromptModal({
       mode: 'new-doc',
       parentDir,
@@ -2396,7 +2514,7 @@ export function KnowledgeView() {
       {promptModal && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center p-4"
-          style={{ background: 'var(--backdrop-mask)', backdropFilter: 'blur(8px)' }}
+          style={{ background: 'var(--backdrop-mask)' }}
           onClick={() => setPromptModal(null)}
         >
           <div
@@ -2462,7 +2580,7 @@ export function KnowledgeView() {
       {assetNotice && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center p-4"
-          style={{ background: 'var(--backdrop-mask)', backdropFilter: 'blur(8px)' }}
+          style={{ background: 'var(--backdrop-mask)' }}
           onClick={() => setAssetNotice(null)}
         >
           <div

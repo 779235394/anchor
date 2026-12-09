@@ -1,7 +1,6 @@
 import React from 'react';
 import ReactDOM from 'react-dom/client';
-import '../styles/tokens.css';
-import '../styles/global.css';
+import '../styles/base-shared.css';
 import './mobile.css';
 import { MobileApp } from './MobileApp';
 

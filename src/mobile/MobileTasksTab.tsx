@@ -677,7 +677,7 @@ export function MobileTasksTab({
       {projModal.open && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center p-4"
-          style={{ background: 'var(--backdrop-mask)', backdropFilter: 'blur(8px)' }}
+          style={{ background: 'var(--backdrop-mask)' }}
           onClick={() => setProjModal((s) => ({ ...s, open: false }))}
         >
           <div

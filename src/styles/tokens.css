@@ -10,11 +10,11 @@
     linear-gradient(180deg, rgba(255, 255, 255, 0.35) 0%, rgba(226, 234, 246, 0.25) 100%);
 
   /* Shell & Structural Glass Layers */
-  --bg-shell: rgba(255, 255, 255, 0.62);
-  --bg-shell-border: rgba(255, 255, 255, 0.82);
-  --bg-header-glass: rgba(248, 250, 254, 0.72);
-  --bg-sidebar: rgba(242, 246, 252, 0.52);
-  --bg-column: rgba(225, 233, 245, 0.56);
+  --bg-shell: rgba(248, 250, 254, 0.80);
+  --bg-shell-border: rgba(255, 255, 255, 0.85);
+  --bg-header-glass: rgba(248, 250, 254, 0.78);
+  --bg-sidebar: rgba(242, 246, 252, 0.76);
+  --bg-column: rgba(226, 234, 246, 0.72);
 
   /* L2 Crisp Porcelain Card Surfaces (high luminance contrast against L0/shell) */
   --bg-card: rgba(255, 255, 255, 0.94);
@@ -28,8 +28,8 @@
   --hairline: rgba(15, 23, 42, 0.09);
   --hairline-soft: rgba(15, 23, 42, 0.055);
   --glass-specular: inset 0 1px 0 rgba(255, 255, 255, 0.96);
-  --glass-blur-md: blur(22px) saturate(175%);
-  --glass-blur-lg: blur(28px) saturate(190%);
+  --glass-blur-md: blur(16px) saturate(165%);
+  --glass-blur-lg: blur(20px) saturate(175%);
 
   /* Typography & High-Contrast Toast */
   --text-1: #11151E;
@@ -128,11 +128,11 @@
     radial-gradient(56% 46% at 50% 100%, rgba(14, 165, 233, 0.10), transparent 62%);
 
   /* Shell & Structural Obsidian Glass */
-  --bg-shell: rgba(18, 22, 32, 0.68);
+  --bg-shell: rgba(18, 22, 32, 0.84);
   --bg-shell-border: rgba(255, 255, 255, 0.095);
-  --bg-header-glass: rgba(18, 22, 32, 0.74);
-  --bg-sidebar: rgba(18, 22, 32, 0.52);
-  --bg-column: rgba(255, 255, 255, 0.042);
+  --bg-header-glass: rgba(18, 22, 32, 0.78);
+  --bg-sidebar: rgba(18, 22, 32, 0.74);
+  --bg-column: rgba(255, 255, 255, 0.052);
 
   /* L2 Obsidian Card Surfaces */
   --bg-card: rgba(30, 36, 49, 0.86);
@@ -146,8 +146,8 @@
   --hairline: rgba(255, 255, 255, 0.105);
   --hairline-soft: rgba(255, 255, 255, 0.06);
   --glass-specular: inset 0 1px 0 rgba(255, 255, 255, 0.12);
-  --glass-blur-md: blur(22px) saturate(160%);
-  --glass-blur-lg: blur(28px) saturate(175%);
+  --glass-blur-md: blur(16px) saturate(155%);
+  --glass-blur-lg: blur(20px) saturate(168%);
 
   /* Typography & High-Contrast Toast */
   --text-1: #F3F6FB;

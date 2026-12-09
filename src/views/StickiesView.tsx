@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import {
   Check,
   CheckSquare,
@@ -43,8 +44,10 @@ function formatStickyTime(ts: number, lang: 'zh' | 'en'): string {
 
 export function StickiesView() {
   const {
-    config,
-    data,
+    lang,
+    stickyShortcutEnabled,
+    stickyShortcut,
+    stickies,
     openStickyIds,
     openNewDraftSticky,
     addSticky,
@@ -55,9 +58,26 @@ export function StickiesView() {
     closeAllStickyWindows,
     toggleStickyPinned,
     toggleStickyAutoOpen,
-  } = useWorkbenchStore();
+  } = useWorkbenchStore(
+    useShallow((s) => ({
+      lang: s.config.lang,
+      stickyShortcutEnabled: s.config.stickyShortcutEnabled,
+      stickyShortcut: s.config.stickyShortcut,
+      stickies: s.data.stickies,
+      openStickyIds: s.openStickyIds,
+      openNewDraftSticky: s.openNewDraftSticky,
+      addSticky: s.addSticky,
+      updateSticky: s.updateSticky,
+      deleteSticky: s.deleteSticky,
+      openStickyWindow: s.openStickyWindow,
+      closeStickyWindow: s.closeStickyWindow,
+      closeAllStickyWindows: s.closeAllStickyWindows,
+      toggleStickyPinned: s.toggleStickyPinned,
+      toggleStickyAutoOpen: s.toggleStickyAutoOpen,
+    })),
+  );
 
-  const t = getDict(config.lang);
+  const t = getDict(lang);
   const desktop = isTauriRuntime();
 
   const [query, setQuery] = useState('');
@@ -69,8 +89,8 @@ export function StickiesView() {
 
   const openIdSet = useMemo(() => new Set(openStickyIds), [openStickyIds]);
   const activeStickies = useMemo(
-    () => (data.stickies || []).filter((s) => isActive(s) && !isStickyEmpty(s)),
-    [data.stickies],
+    () => (stickies || []).filter((s) => isActive(s) && !isStickyEmpty(s)),
+    [stickies],
   );
   const openActiveCount = useMemo(
     () => activeStickies.filter((s) => openIdSet.has(s.id)).length,
@@ -137,8 +157,8 @@ export function StickiesView() {
             type="button"
             onClick={() => void handleCreateSticky()}
             title={
-              config.stickyShortcutEnabled && config.stickyShortcut
-                ? `${t.stickiesNewBtn} (${config.stickyShortcut})`
+              stickyShortcutEnabled && stickyShortcut
+                ? `${t.stickiesNewBtn} (${stickyShortcut})`
                 : t.stickiesNewBtn
             }
             className="ap-btn ap-btn-primary ap-btn-sm"
@@ -260,7 +280,7 @@ export function StickiesView() {
                 sticky={sticky}
                 isOpen={openIdSet.has(sticky.id)}
                 desktop={desktop}
-                lang={config.lang}
+                lang={lang}
                 onOpen={() => {
                   if (desktop) {
                     void openStickyWindow(sticky.id);
@@ -285,7 +305,7 @@ export function StickiesView() {
         <StickyInlineEditModal
           sticky={editingSticky}
           desktop={desktop}
-          lang={config.lang}
+          lang={lang}
           onUpdate={(patch) => {
             if (draftSticky) {
               setDraftSticky({ ...draftSticky, ...patch });
@@ -648,7 +668,7 @@ function StickyInlineEditModal({
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-4"
-      style={{ background: 'var(--backdrop-mask)', backdropFilter: 'blur(8px)' }}
+      style={{ background: 'var(--backdrop-mask)' }}
       onClick={handleSaveAndClose}
     >
       <div

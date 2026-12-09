@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import {
   CalendarPlus,
   Check,
@@ -62,8 +63,10 @@ const MINI_HEADERS_EN = ['S', 'M', 'T', 'W', 'T', 'F', 'S'];
 
 export function ScheduleView() {
   const {
-    config,
-    data,
+    lang,
+    tasks,
+    projects,
+    notes,
     inspector,
     openInspector,
     setView,
@@ -71,10 +74,24 @@ export function ScheduleView() {
     toggleTask,
     scheduleTask,
     pushToast,
-  } = useWorkbenchStore();
+  } = useWorkbenchStore(
+    useShallow((s) => ({
+      lang: s.config.lang,
+      tasks: s.data.tasks,
+      projects: s.data.projects,
+      notes: s.data.notes,
+      inspector: s.inspector,
+      openInspector: s.openInspector,
+      setView: s.setView,
+      addTask: s.addTask,
+      toggleTask: s.toggleTask,
+      scheduleTask: s.scheduleTask,
+      pushToast: s.pushToast,
+    })),
+  );
 
-  const t = getDict(config.lang);
-  const zh = config.lang === 'zh';
+  const t = getDict(lang);
+  const zh = lang === 'zh';
   const today = todayStr();
 
   const [mode, setMode] = useState<CalendarMode>('month');
@@ -116,9 +133,9 @@ export function ScheduleView() {
     }
   }, [mode]);
 
-  const activeTasks = useMemo(() => data.tasks.filter(isActive), [data.tasks]);
-  const activeProjects = useMemo(() => data.projects.filter(isActive), [data.projects]);
-  const activeNotes = useMemo(() => data.notes.filter(isActive), [data.notes]);
+  const activeTasks = useMemo(() => tasks.filter(isActive), [tasks]);
+  const activeProjects = useMemo(() => projects.filter(isActive), [projects]);
+  const activeNotes = useMemo(() => notes.filter(isActive), [notes]);
 
   const projectIndexMap = useMemo(() => {
     const map = new Map<string, { name: string; color: string }>();
@@ -133,7 +150,7 @@ export function ScheduleView() {
       ? activeTasks.find((k) => k.id === inspector.id) || null
       : null;
 
-  const cursorObj = parseLocalDate(cursorDate);
+  const cursorObj = useMemo(() => parseLocalDate(cursorDate), [cursorDate]);
   const cursorYear = cursorObj.getFullYear();
   const cursorMonth = cursorObj.getMonth();
 
@@ -228,6 +245,26 @@ export function ScheduleView() {
     }
     return map;
   }, [visibleTasks, showDoneLayer]);
+
+  // 记忆化月视图每周排布与隐藏计数，避免拖拽悬停高亮切换日期时整月重复计算
+  const monthWeekLayouts = useMemo(() => {
+    const MAX_LANES = 3;
+    return monthWeeks.map((weekDays) => {
+      const bars = layoutMonthWeekBars(weekDays, scheduledTasks);
+      const visibleBars = bars.filter((b) => b.lane < MAX_LANES);
+      const hiddenCountByCol = Array(7).fill(0) as number[];
+      const barTaskIdsByCol: Array<Set<string>> = Array.from({ length: 7 }, () => new Set<string>());
+      for (const b of bars) {
+        for (let c = b.colStart; c < b.colStart + b.colSpan; c++) {
+          barTaskIdsByCol[c].add(b.task.id);
+          if (b.lane >= MAX_LANES) {
+            hiddenCountByCol[c] += 1;
+          }
+        }
+      }
+      return { weekDays, bars, visibleBars, hiddenCountByCol, barTaskIdsByCol };
+    });
+  }, [monthWeeks, scheduledTasks]);
 
   // Dates that have any scheduled task for mini-calendar dots
   const busyDates = useMemo(() => {
@@ -345,11 +382,11 @@ export function ScheduleView() {
         : `${isoWeekKey(cursorDate)} · ${s} – ${e}`;
     }
     const lunar = showLunar ? getLunarDate(cursorDate) : null;
-    const wd = weekdayLabel(cursorDate, config.lang);
+    const wd = weekdayLabel(cursorDate, lang);
     return zh
       ? `${cursorYear}年${cursorMonth + 1}月${cursorObj.getDate()}日 ${wd}${lunar ? ` · ${lunar.fullLabel}` : ''}`
       : `${cursorDate} · ${wd}`;
-  }, [mode, zh, cursorYear, cursorMonth, cursorObj, weekDates, cursorDate, showLunar, config.lang]);
+  }, [mode, zh, cursorYear, cursorMonth, cursorObj, weekDates, cursorDate, showLunar, lang]);
 
   const nowDate = new Date();
   const nowMinutes = nowDate.getHours() * 60 + nowDate.getMinutes();
@@ -773,18 +810,7 @@ export function ScheduleView() {
 
             {/* Week Rows */}
             <div className="flex-1 min-h-0 flex flex-col overflow-y-auto">
-              {monthWeeks.map((weekDays, wIdx) => {
-                const bars = layoutMonthWeekBars(weekDays, scheduledTasks);
-                const MAX_LANES = 3;
-                const visibleBars = bars.filter((b) => b.lane < MAX_LANES);
-                const hiddenCountByCol = Array(7).fill(0) as number[];
-                for (const b of bars) {
-                  if (b.lane >= MAX_LANES) {
-                    for (let c = b.colStart; c < b.colStart + b.colSpan; c++) {
-                      hiddenCountByCol[c] += 1;
-                    }
-                  }
-                }
+              {monthWeekLayouts.map(({ weekDays, visibleBars, hiddenCountByCol, barTaskIdsByCol }, wIdx) => {
 
                 return (
                   <div
@@ -811,8 +837,9 @@ export function ScheduleView() {
                           : String(dayNum);
 
                       const dayNotes = notesByDate.get(ymd) || [];
+                      const barIds = barTaskIdsByCol[cIdx];
                       const dayDoneExtra = (doneByDate.get(ymd) || []).filter(
-                        (k) => !bars.some((b) => b.task.id === k.id && cIdx >= b.colStart && cIdx < b.colStart + b.colSpan),
+                        (k) => !barIds.has(k.id),
                       );
                       const hiddenMore = hiddenCountByCol[cIdx];
 
@@ -1032,7 +1059,7 @@ export function ScheduleView() {
                     style={{ borderLeft: '1px solid var(--hairline-soft)' }}
                   >
                     <div className="text-[11.5px]" style={{ color: isToday ? 'var(--accent)' : 'var(--text-3)' }}>
-                      {weekdayLabel(ymd, config.lang)}
+                      {weekdayLabel(ymd, lang)}
                     </div>
                     <div className="mt-1 flex items-center justify-center gap-1">
                       <span
@@ -1485,7 +1512,7 @@ export function ScheduleView() {
                           </div>
                           {k.doneAt && (
                             <div className="text-[11px] mt-0.5" style={{ color: 'var(--text-3)' }}>
-                              {formatClock(k.doneAt, config.lang, today)}
+                              {formatClock(k.doneAt, lang, today)}
                             </div>
                           )}
                         </div>
@@ -1552,7 +1579,7 @@ export function ScheduleView() {
         return (
           <div
             className="fixed inset-0 z-50 flex items-center justify-center p-4"
-            style={{ background: 'var(--backdrop-mask)', backdropFilter: 'blur(8px)' }}
+            style={{ background: 'var(--backdrop-mask)' }}
             onClick={() => setOverflowDay(null)}
           >
             <div
@@ -1562,7 +1589,7 @@ export function ScheduleView() {
               <div className="flex items-center justify-between">
                 <div>
                   <h3 className="text-[15.5px] font-semibold">
-                    {overflowDay} · {weekdayLabel(overflowDay, config.lang)}
+                    {overflowDay} · {weekdayLabel(overflowDay, lang)}
                   </h3>
                   {lunar && (
                     <p className="text-[12px]" style={{ color: 'var(--text-3)' }}>
@@ -1638,7 +1665,7 @@ export function ScheduleView() {
                           color: STATUS_COLORS[st].color,
                         }}
                       >
-                        {taskStatusLabel(st, config.lang)}
+                        {taskStatusLabel(st, lang)}
                       </span>
                     </div>
                   );
@@ -1683,7 +1710,7 @@ export function ScheduleView() {
       {createDraft && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center p-4"
-          style={{ background: 'var(--backdrop-mask)', backdropFilter: 'blur(8px)' }}
+          style={{ background: 'var(--backdrop-mask)' }}
           onClick={() => setCreateDraft(null)}
         >
           <div
@@ -1795,7 +1822,7 @@ export function ScheduleView() {
                 >
                   {TASK_STATUS_ORDER.map((st) => (
                     <option key={st} value={st}>
-                      {taskStatusLabel(st, config.lang)}
+                      {taskStatusLabel(st, lang)}
                     </option>
                   ))}
                 </select>

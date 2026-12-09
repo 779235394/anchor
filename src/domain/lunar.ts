@@ -45,7 +45,21 @@ const LUNAR_DAYS: readonly string[] = [
 ];
 
 let formatter: Intl.DateTimeFormat | null | undefined;
+const MAX_LUNAR_CACHE_SIZE = 1024;
 const cache = new Map<string, LunarDateInfo | null>();
+
+/**
+ * 写入有界农历缓存，超过上限时淘汰最早插入的记录，防止极端跨世纪翻阅无限增长。
+ */
+function setBoundedLunarCache(key: string, value: LunarDateInfo | null): void {
+  if (cache.size >= MAX_LUNAR_CACHE_SIZE) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) {
+      cache.delete(oldest);
+    }
+  }
+  cache.set(key, value);
+}
 
 function getFormatter(): Intl.DateTimeFormat | null {
   if (formatter !== undefined) return formatter;
@@ -70,7 +84,7 @@ export function getLunarDate(ymd: string): LunarDateInfo | null {
 
   const fmt = getFormatter();
   if (!fmt) {
-    cache.set(ymd, null);
+    setBoundedLunarCache(ymd, null);
     return null;
   }
 
@@ -82,7 +96,7 @@ export function getLunarDate(ymd: string): LunarDateInfo | null {
     const dayRaw = parts.find((p) => p.type === 'day')?.value || '';
     const dayNum = Number.parseInt(dayRaw, 10);
     if (!month || !Number.isFinite(dayNum) || dayNum < 1 || dayNum > 30) {
-      cache.set(ymd, null);
+      setBoundedLunarCache(ymd, null);
       return null;
     }
     const dayLabel = LUNAR_DAYS[dayNum] || `${dayNum}`;
@@ -95,10 +109,10 @@ export function getLunarDate(ymd: string): LunarDateInfo | null {
       fullLabel: `${month}${dayLabel}`,
       isFirstDay,
     };
-    cache.set(ymd, info);
+    setBoundedLunarCache(ymd, info);
     return info;
   } catch {
-    cache.set(ymd, null);
+    setBoundedLunarCache(ymd, null);
     return null;
   }
 }

@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import { Calendar, ChevronUp, Clock, Folder, Plus, Trash2, X } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import {
   isActive,
   TASK_STATUS_ORDER,
@@ -56,22 +57,32 @@ export function TaskDetailContent({
   showDeleteButton?: boolean;
 }) {
   const {
-    config,
-    data,
+    lang,
+    projects,
     updateTask,
     moveTaskStatus,
     deleteTask,
     addAttachment,
     removeAttachment,
-  } = useWorkbenchStore();
+  } = useWorkbenchStore(
+    useShallow((s) => ({
+      lang: s.config.lang,
+      projects: s.data.projects,
+      updateTask: s.updateTask,
+      moveTaskStatus: s.moveTaskStatus,
+      deleteTask: s.deleteTask,
+      addAttachment: s.addAttachment,
+      removeAttachment: s.removeAttachment,
+    })),
+  );
 
-  const t = getDict(config.lang);
+  const t = getDict(lang);
   const today = todayStr();
   const tomorrow = shiftDate(today, 1);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [expandedScheduleTaskId, setExpandedScheduleTaskId] = useState<string | null>(null);
 
-  const activeProjects = useMemo(() => data.projects.filter(isActive), [data.projects]);
+  const activeProjects = useMemo(() => projects.filter(isActive), [projects]);
   const selectedProj = useMemo(
     () => activeProjects.find((p) => p.id === task.projectId) || null,
     [activeProjects, task.projectId],
@@ -90,7 +101,7 @@ export function TaskDetailContent({
   };
 
   const editorContent = getTaskEditorContent(task);
-  const displayTitle = getTaskDisplayTitle(task, config.lang);
+  const displayTitle = getTaskDisplayTitle(task, lang);
 
   return (
     <>
@@ -107,12 +118,12 @@ export function TaskDetailContent({
           <div
             role="group"
             aria-label={t.taskStatusLabel}
-            className={config.lang === 'zh' ? 'grid grid-cols-4 gap-1' : 'flex items-center gap-1'}
+            className={lang === 'zh' ? 'grid grid-cols-4 gap-1' : 'flex items-center gap-1'}
           >
             {TASK_STATUS_ORDER.map((st) => {
               const active = status === st;
               const style = STATUS_COLORS[st];
-              const label = taskStatusLabel(st, config.lang);
+              const label = taskStatusLabel(st, lang);
               return (
                 <button
                   key={st}
@@ -120,7 +131,7 @@ export function TaskDetailContent({
                   title={`${t.taskStatusLabel}: ${label}`}
                   onClick={() => moveTaskStatus(task.id, st)}
                   className={`${
-                    config.lang === 'zh' ? '' : 'flex-auto'
+                    lang === 'zh' ? '' : 'flex-auto'
                   } h-[28px] px-1.5 rounded-[7px] text-[11.5px] font-medium inline-flex items-center justify-center gap-1.5 ap-ease whitespace-nowrap`}
                   style={{
                     background: active ? style.soft : 'var(--bg-card-solid)',
@@ -180,12 +191,12 @@ export function TaskDetailContent({
         >
           <span
             className={`${
-              config.lang === 'zh' ? 'w-[50px]' : 'w-[58px]'
+              lang === 'zh' ? 'w-[50px]' : 'w-[58px]'
             } shrink-0 inline-flex items-center gap-1.5 text-[11.5px] font-medium select-none`}
             style={{ color: 'var(--text-3)' }}
           >
             <Folder className="w-3.5 h-3.5 shrink-0" />
-            {config.lang === 'zh' ? '项目' : 'Project'}
+            {lang === 'zh' ? '项目' : 'Project'}
           </span>
 
           <div className="relative flex-1 min-w-0">
@@ -233,7 +244,7 @@ export function TaskDetailContent({
               className="px-1.5 text-[11px] shrink-0 select-none"
               style={{ color: 'var(--text-3)' }}
             >
-              {config.lang === 'zh' ? '准时' : 'On track'}
+              {lang === 'zh' ? '准时' : 'On track'}
             </span>
           )}
         </div>
@@ -245,12 +256,12 @@ export function TaskDetailContent({
         >
           <span
             className={`${
-              config.lang === 'zh' ? 'w-[50px]' : 'w-[58px]'
+              lang === 'zh' ? 'w-[50px]' : 'w-[58px]'
             } shrink-0 inline-flex items-center gap-1.5 text-[11.5px] font-medium select-none`}
             style={{ color: 'var(--text-3)' }}
           >
             <Calendar className="w-3.5 h-3.5 shrink-0" />
-            {config.lang === 'zh' ? '截止' : 'Due'}
+            {lang === 'zh' ? '截止' : 'Due'}
           </span>
 
           <div className="flex-1 min-w-0 flex items-center gap-1.5">
@@ -294,7 +305,7 @@ export function TaskDetailContent({
                   color: task.due === tomorrow ? 'var(--accent)' : 'var(--text-2)',
                 }}
               >
-                {config.lang === 'zh' ? '明天' : 'Tmrw'}
+                {lang === 'zh' ? '明天' : 'Tmrw'}
               </button>
             </div>
 
@@ -329,15 +340,15 @@ export function TaskDetailContent({
             >
               <span
                 className={`${
-                  config.lang === 'zh' ? 'w-[50px]' : 'w-[58px]'
+                  lang === 'zh' ? 'w-[50px]' : 'w-[58px]'
                 } shrink-0 inline-flex items-center gap-1.5 text-[11.5px] font-medium`}
                 style={{ color: 'var(--text-3)' }}
               >
                 <Clock className="w-3.5 h-3.5 shrink-0" />
-                {config.lang === 'zh' ? '时段' : 'Time'}
+                {lang === 'zh' ? '时段' : 'Time'}
               </span>
               <span className="flex-1 text-[11.5px] truncate" style={{ color: 'var(--text-3)' }}>
-                {config.lang === 'zh'
+                {lang === 'zh'
                   ? '添加开始日期或具体时间段…'
                   : 'Add start date or time slot…'}
               </span>
@@ -348,12 +359,12 @@ export function TaskDetailContent({
               <div className="flex items-center gap-2">
                 <span
                   className={`${
-                    config.lang === 'zh' ? 'w-[50px]' : 'w-[58px]'
+                    lang === 'zh' ? 'w-[50px]' : 'w-[58px]'
                   } shrink-0 inline-flex items-center gap-1.5 text-[11.5px] font-medium select-none`}
                   style={{ color: 'var(--text-3)' }}
                 >
                   <Calendar className="w-3.5 h-3.5 shrink-0 opacity-70" />
-                  {config.lang === 'zh' ? '开始' : 'Start'}
+                  {lang === 'zh' ? '开始' : 'Start'}
                 </span>
                 <input
                   type="date"
@@ -373,7 +384,7 @@ export function TaskDetailContent({
                 {!hasExtendedSchedule && (
                   <button
                     type="button"
-                    title={config.lang === 'zh' ? '收起' : 'Collapse'}
+                    title={lang === 'zh' ? '收起' : 'Collapse'}
                     onClick={() => setExpandedScheduleTaskId(null)}
                     className="w-[24px] h-[30px] rounded-[7px] shrink-0 inline-flex items-center justify-center ap-ease hover:bg-[var(--bg-subtle-hover)]"
                     style={{ color: 'var(--text-3)' }}
@@ -386,12 +397,12 @@ export function TaskDetailContent({
               <div className="flex items-center gap-2">
                 <span
                   className={`${
-                    config.lang === 'zh' ? 'w-[50px]' : 'w-[58px]'
+                    lang === 'zh' ? 'w-[50px]' : 'w-[58px]'
                   } shrink-0 inline-flex items-center gap-1.5 text-[11.5px] font-medium select-none`}
                   style={{ color: 'var(--text-3)' }}
                 >
                   <Clock className="w-3.5 h-3.5 shrink-0" />
-                  {config.lang === 'zh' ? '时段' : 'Time'}
+                  {lang === 'zh' ? '时段' : 'Time'}
                 </span>
                 <div className="flex-1 flex items-center gap-1.5 min-w-0">
                   <input
@@ -448,6 +459,7 @@ export function TaskDetailContent({
           variant="plain"
           showToolbar
           fillHeight
+          debounceMs={150}
           value={editorContent}
           onChange={(nextContent) =>
             updateTask(task.id, buildTaskFieldsFromContent(nextContent, task.attachments, false))
@@ -486,7 +498,7 @@ export function TaskDetailContent({
         open={confirmDelete}
         title={t.delete}
         body={
-          config.lang === 'zh'
+          lang === 'zh'
             ? `确定删除任务「${displayTitle}」？`
             : `Delete task "${displayTitle}"?`
         }
@@ -510,15 +522,24 @@ interface TaskInspectorProps {
 
 export function TaskInspector({ task, overlay = false }: TaskInspectorProps) {
   const {
-    config,
+    lang,
     openInspector,
     toggleTask,
     postponeTask,
     addAttachment,
     pushToast,
-  } = useWorkbenchStore();
+  } = useWorkbenchStore(
+    useShallow((s) => ({
+      lang: s.config.lang,
+      openInspector: s.openInspector,
+      toggleTask: s.toggleTask,
+      postponeTask: s.postponeTask,
+      addAttachment: s.addAttachment,
+      pushToast: s.pushToast,
+    })),
+  );
 
-  const t = getDict(config.lang);
+  const t = getDict(lang);
 
   if (!task) return null;
 
@@ -551,7 +572,7 @@ export function TaskInspector({ task, overlay = false }: TaskInspectorProps) {
             className="w-1.5 h-1.5 rounded-full"
             style={{ background: stStyle.dot }}
           />
-          {taskStatusLabel(status, config.lang)}
+          {taskStatusLabel(status, lang)}
         </span>
       }
       onClose={() => openInspector(null)}

@@ -92,8 +92,9 @@ export function DocMarkdownEditor({
   onPastedPlainText,
   controlRef,
 }: DocMarkdownEditorProps) {
-  const { config, pushToast } = useWorkbenchStore();
-  const t = getDict(config.lang);
+  const lang = useWorkbenchStore((s) => s.config.lang);
+  const pushToast = useWorkbenchStore((s) => s.pushToast);
+  const t = getDict(lang);
 
   const lastEmittedRef = useRef<string>(value);
   const hasPendingUserEditRef = useRef(false);

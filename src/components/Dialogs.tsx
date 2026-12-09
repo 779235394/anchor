@@ -26,7 +26,7 @@ export function ConfirmDialog({
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-4"
-      style={{ background: 'var(--backdrop-mask)', backdropFilter: 'blur(8px)' }}
+      style={{ background: 'var(--backdrop-mask)' }}
       onClick={onCancel}
     >
       <div
@@ -86,7 +86,7 @@ export function ChoiceDialog<T extends string>({
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-4"
-      style={{ background: 'var(--backdrop-mask)', backdropFilter: 'blur(8px)' }}
+      style={{ background: 'var(--backdrop-mask)' }}
       onClick={onCancel}
     >
       <div
@@ -122,7 +122,8 @@ export function ChoiceDialog<T extends string>({
 }
 
 export function ToastHost() {
-  const { toasts, dismissToast } = useWorkbenchStore();
+  const toasts = useWorkbenchStore((s) => s.toasts);
+  const dismissToast = useWorkbenchStore((s) => s.dismissToast);
   if (!toasts.length) return null;
 
   return (

@@ -1,33 +1,54 @@
-import { useEffect } from 'react';
+import { lazy, Suspense, useEffect, type ReactNode } from 'react';
 import { AlertTriangle, X } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import type { ViewKey } from '@/domain/types';
 import { flushRegisteredBeforeHooks, useWorkbenchStore } from '@/store/workbenchStore';
 import { Sidebar } from '@/components/Sidebar';
-import { CommandPalette } from '@/components/CommandPalette';
-import { QuickCaptureWindow } from '@/components/QuickCaptureWindow';
-import { UpdatePromptModal } from '@/components/UpdatePromptModal';
-import { MobileAccessModal } from '@/components/MobileAccessModal';
 import { PermissionPromptModal } from '@/components/PermissionPromptModal';
 import { ToastHost } from '@/components/Dialogs';
 import { AUTO_UPDATE_INTERVAL_MS } from '@/services/updater';
 import { isTauriRuntime, storageApi } from '@/services/storage';
-import {
-  getDemoFlagshipDocPath,
-  getDemoMobileServerStatus,
-  getDemoQueryParams,
-  isWebsiteDemoMode,
-  resetDemoLanguage,
-  saveDemoConfig,
-} from '@/services/demoBridge';
+import { getDemoQueryParams, isWebsiteDemoMode } from '@/services/demoMode';
 import { TasksView } from '@/views/TasksView';
-import { KanbanView } from '@/views/KanbanView';
-import { ScheduleView } from '@/views/ScheduleView';
-import { KnowledgeView } from '@/views/KnowledgeView';
-import { NotesView } from '@/views/NotesView';
-import { StickiesView } from '@/views/StickiesView';
-import { ProjectsView } from '@/views/ProjectsView';
-import { ReviewView } from '@/views/ReviewView';
-import { SettingsView } from '@/views/SettingsView';
+import '@/styles/global.css';
+
+// 非首屏视图与低频重模态框（含二维码库与富文本编辑器）按需懒加载，缩短主窗首屏解析耗时
+const KanbanView = lazy(() =>
+  import('@/views/KanbanView').then((m) => ({ default: m.KanbanView })),
+);
+const ScheduleView = lazy(() =>
+  import('@/views/ScheduleView').then((m) => ({ default: m.ScheduleView })),
+);
+const KnowledgeView = lazy(() =>
+  import('@/views/KnowledgeView').then((m) => ({ default: m.KnowledgeView })),
+);
+const NotesView = lazy(() =>
+  import('@/views/NotesView').then((m) => ({ default: m.NotesView })),
+);
+const StickiesView = lazy(() =>
+  import('@/views/StickiesView').then((m) => ({ default: m.StickiesView })),
+);
+const ProjectsView = lazy(() =>
+  import('@/views/ProjectsView').then((m) => ({ default: m.ProjectsView })),
+);
+const ReviewView = lazy(() =>
+  import('@/views/ReviewView').then((m) => ({ default: m.ReviewView })),
+);
+const SettingsView = lazy(() =>
+  import('@/views/SettingsView').then((m) => ({ default: m.SettingsView })),
+);
+const CommandPalette = lazy(() =>
+  import('@/components/CommandPalette').then((m) => ({ default: m.CommandPalette })),
+);
+const QuickCaptureWindow = lazy(() =>
+  import('@/components/QuickCaptureWindow').then((m) => ({ default: m.QuickCaptureWindow })),
+);
+const UpdatePromptModal = lazy(() =>
+  import('@/components/UpdatePromptModal').then((m) => ({ default: m.UpdatePromptModal })),
+);
+const MobileAccessModal = lazy(() =>
+  import('@/components/MobileAccessModal').then((m) => ({ default: m.MobileAccessModal })),
+);
 
 const VIEW_SHORTCUTS: ViewKey[] = [
   'tasks',
@@ -41,15 +62,49 @@ const VIEW_SHORTCUTS: ViewKey[] = [
   'settings',
 ];
 
+/**
+ * 按当前激活视图返回对应视图节点，避免在 JSX 中堆叠条件分支。
+ */
+function renderActiveView(view: ViewKey): ReactNode {
+  switch (view) {
+    case 'tasks':
+      return <TasksView />;
+    case 'kanban':
+      return <KanbanView />;
+    case 'schedule':
+      return <ScheduleView />;
+    case 'knowledge':
+      return <KnowledgeView />;
+    case 'notes':
+      return <NotesView />;
+    case 'stickies':
+      return <StickiesView />;
+    case 'projects':
+      return <ProjectsView />;
+    case 'review':
+      return <ReviewView />;
+    case 'settings':
+      return <SettingsView />;
+    default:
+      return <TasksView />;
+  }
+}
+
+/**
+ * 桌面主工作台根组件：使用细粒度状态订阅隔离数据变更引起的全局重渲染。
+ */
 export function App() {
   const {
     ready,
-    config,
+    theme,
+    accent,
+    lang,
     view,
     warnings,
     commandPaletteOpen,
     quickCapturePreviewOpen,
     mobileModalOpen,
+    updateModalOpen,
     init,
     setView,
     openInspector,
@@ -61,7 +116,31 @@ export function App() {
     checkForUpdates,
     checkForUpdatesIfStale,
     dismissWarning,
-  } = useWorkbenchStore();
+  } = useWorkbenchStore(
+    useShallow((s) => ({
+      ready: s.ready,
+      theme: s.config.theme,
+      accent: s.config.accent,
+      lang: s.config.lang,
+      view: s.view,
+      warnings: s.warnings,
+      commandPaletteOpen: s.commandPaletteOpen,
+      quickCapturePreviewOpen: s.quickCapturePreviewOpen,
+      mobileModalOpen: s.mobileModalOpen,
+      updateModalOpen: s.updateModalOpen,
+      init: s.init,
+      setView: s.setView,
+      openInspector: s.openInspector,
+      setCommandPaletteOpen: s.setCommandPaletteOpen,
+      setQuickCapturePreviewOpen: s.setQuickCapturePreviewOpen,
+      setMobileModalOpen: s.setMobileModalOpen,
+      flushPendingWrites: s.flushPendingWrites,
+      handleExternalChange: s.handleExternalChange,
+      checkForUpdates: s.checkForUpdates,
+      checkForUpdatesIfStale: s.checkForUpdatesIfStale,
+      dismissWarning: s.dismissWarning,
+    })),
+  );
 
   // Initialize workspace & listeners
   useEffect(() => {
@@ -74,17 +153,19 @@ export function App() {
     const mq = window.matchMedia('(prefers-color-scheme: dark)');
 
     const apply = () => {
-      const resolved =
-        config.theme === 'system' ? (mq.matches ? 'dark' : 'light') : config.theme;
+      let resolved: string = theme;
+      if (theme === 'system') {
+        resolved = mq.matches ? 'dark' : 'light';
+      }
       root.dataset.theme = resolved;
-      root.dataset.accent = config.accent;
-      root.lang = config.lang === 'en' ? 'en' : 'zh-CN';
+      root.dataset.accent = accent;
+      root.lang = lang === 'en' ? 'en' : 'zh-CN';
     };
 
     apply();
     mq.addEventListener('change', apply);
     return () => mq.removeEventListener('change', apply);
-  }, [config.theme, config.accent, config.lang]);
+  }, [theme, accent, lang]);
 
   // Flush writes on hide/unload and verify external changes + stale update checks on focus
   useEffect(() => {
@@ -146,80 +227,93 @@ export function App() {
     return () => clearInterval(timer);
   }, [ready, checkForUpdates]);
 
-  // Website ?demo=1 director bridge (strictly disabled in Tauri desktop runtime)
+  // 官网 `?demo=1` 演示模式控制桥（桌面运行时严格关闭，按需动态导入避免混入桌面主包）
   useEffect(() => {
     if (!ready || !isWebsiteDemoMode()) return;
 
-    const initial = getDemoQueryParams();
-    if (initial.view) {
-      setView(initial.view);
-      if (initial.view === 'knowledge') {
-        useWorkbenchStore.getState().setActiveDocPath(getDemoFlagshipDocPath(initial.lang));
+    let cancelled = false;
+    let onMessage: ((ev: MessageEvent) => void) | null = null;
+
+    void import('@/services/demoBridge').then((demo) => {
+      if (cancelled) return;
+      const initial = getDemoQueryParams();
+      if (initial.view) {
+        setView(initial.view);
+        if (initial.view === 'knowledge') {
+          useWorkbenchStore.getState().setActiveDocPath(demo.getDemoFlagshipDocPath(initial.lang));
+        }
       }
-    }
 
-    try {
-      window.parent?.postMessage({ type: 'ANCHOR_DEMO_READY' }, window.location.origin);
-    } catch {
-      // ignore standalone preview
-    }
+      try {
+        window.parent?.postMessage({ type: 'ANCHOR_DEMO_READY' }, window.location.origin);
+      } catch {
+        // ignore standalone preview
+      }
 
-    const onMessage = (ev: MessageEvent) => {
-      if (ev.origin !== window.location.origin || !ev.data || typeof ev.data !== 'object') return;
-      const msg = ev.data as {
-        type?: string;
-        view?: ViewKey;
-        theme?: 'dark' | 'light';
-        accent?: 'blue' | 'indigo' | 'teal' | 'graphite';
-        lang?: 'zh' | 'en';
-        overlay?: 'quick-capture' | 'spotlight' | 'mobile' | 'none';
+      onMessage = (ev: MessageEvent) => {
+        if (ev.origin !== window.location.origin || !ev.data || typeof ev.data !== 'object') return;
+        const msg = ev.data as {
+          type?: string;
+          view?: ViewKey;
+          theme?: 'dark' | 'light';
+          accent?: 'blue' | 'indigo' | 'teal' | 'graphite';
+          lang?: 'zh' | 'en';
+          overlay?: 'quick-capture' | 'spotlight' | 'mobile' | 'none';
+        };
+
+        const st = useWorkbenchStore.getState();
+
+        if (msg.type === 'ANCHOR_DEMO_SET_VIEW' && msg.view) {
+          st.setCommandPaletteOpen(false);
+          st.setQuickCapturePreviewOpen(false);
+          st.setMobileModalOpen(false);
+          st.openInspector(null);
+          st.setView(msg.view);
+          if (msg.view === 'knowledge') {
+            st.setActiveDocPath(demo.getDemoFlagshipDocPath(st.config.lang));
+          }
+        } else if (msg.type === 'ANCHOR_DEMO_SET_THEME') {
+          const nextCfg = {
+            ...st.config,
+            theme: msg.theme ?? st.config.theme,
+            accent: msg.accent ?? st.config.accent,
+          };
+          demo.saveDemoConfig(nextCfg);
+          useWorkbenchStore.setState({ config: nextCfg });
+        } else if (msg.type === 'ANCHOR_DEMO_SET_LANG' && msg.lang && msg.lang !== st.config.lang) {
+          const nextData = demo.resetDemoLanguage(msg.lang, st.config);
+          const nextCfg = { ...st.config, lang: msg.lang };
+          demo.saveDemoConfig(nextCfg);
+          useWorkbenchStore.setState({
+            config: nextCfg,
+            data: nextData,
+            activeDocPath:
+              st.view === 'knowledge' ? demo.getDemoFlagshipDocPath(msg.lang) : st.activeDocPath,
+          });
+        } else if (msg.type === 'ANCHOR_DEMO_OPEN_OVERLAY') {
+          st.setCommandPaletteOpen(msg.overlay === 'spotlight');
+          st.setQuickCapturePreviewOpen(msg.overlay === 'quick-capture');
+          if (msg.overlay === 'mobile') {
+            useWorkbenchStore.setState({ mobileStatus: demo.getDemoMobileServerStatus() });
+            st.setMobileModalOpen(true);
+          } else {
+            st.setMobileModalOpen(false);
+          }
+        }
       };
 
-      const st = useWorkbenchStore.getState();
+      window.addEventListener('message', onMessage);
+    });
 
-      if (msg.type === 'ANCHOR_DEMO_SET_VIEW' && msg.view) {
-        st.setCommandPaletteOpen(false);
-        st.setQuickCapturePreviewOpen(false);
-        st.setMobileModalOpen(false);
-        st.openInspector(null);
-        st.setView(msg.view);
-        if (msg.view === 'knowledge') {
-          st.setActiveDocPath(getDemoFlagshipDocPath(st.config.lang));
-        }
-      } else if (msg.type === 'ANCHOR_DEMO_SET_THEME') {
-        const nextCfg = {
-          ...st.config,
-          theme: msg.theme ?? st.config.theme,
-          accent: msg.accent ?? st.config.accent,
-        };
-        saveDemoConfig(nextCfg);
-        useWorkbenchStore.setState({ config: nextCfg });
-      } else if (msg.type === 'ANCHOR_DEMO_SET_LANG' && msg.lang && msg.lang !== st.config.lang) {
-        const nextData = resetDemoLanguage(msg.lang, st.config);
-        const nextCfg = { ...st.config, lang: msg.lang };
-        saveDemoConfig(nextCfg);
-        useWorkbenchStore.setState({
-          config: nextCfg,
-          data: nextData,
-          activeDocPath: st.view === 'knowledge' ? getDemoFlagshipDocPath(msg.lang) : st.activeDocPath,
-        });
-      } else if (msg.type === 'ANCHOR_DEMO_OPEN_OVERLAY') {
-        st.setCommandPaletteOpen(msg.overlay === 'spotlight');
-        st.setQuickCapturePreviewOpen(msg.overlay === 'quick-capture');
-        if (msg.overlay === 'mobile') {
-          useWorkbenchStore.setState({ mobileStatus: getDemoMobileServerStatus() });
-          st.setMobileModalOpen(true);
-        } else {
-          st.setMobileModalOpen(false);
-        }
+    return () => {
+      cancelled = true;
+      if (onMessage) {
+        window.removeEventListener('message', onMessage);
       }
     };
-
-    window.addEventListener('message', onMessage);
-    return () => window.removeEventListener('message', onMessage);
   }, [ready, setView]);
 
-  // Global keyboard shortcuts: Cmd/Ctrl + K (Spotlight), Cmd/Ctrl + N (focus quick input), Esc, Cmd/Ctrl + 1..7
+  // 全局快捷键：Cmd/Ctrl + K（聚焦搜索）、Cmd/Ctrl + N（聚焦快速录入）、Esc、Cmd/Ctrl + 1..9 切视图
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -338,24 +432,32 @@ export function App() {
         )}
 
         <main className="flex-1 min-h-0 overflow-hidden ap-workspace-shell">
-          {view === 'tasks' && <TasksView />}
-          {view === 'kanban' && <KanbanView />}
-          {view === 'schedule' && <ScheduleView />}
-          {view === 'knowledge' && <KnowledgeView />}
-          {view === 'notes' && <NotesView />}
-          {view === 'stickies' && <StickiesView />}
-          {view === 'projects' && <ProjectsView />}
-          {view === 'review' && <ReviewView />}
-          {view === 'settings' && <SettingsView />}
+          <Suspense fallback={<div className="h-full w-full" />}>
+            {renderActiveView(view)}
+          </Suspense>
         </main>
       </div>
 
-      <CommandPalette />
-      {quickCapturePreviewOpen && (
-        <QuickCaptureWindow onClose={() => setQuickCapturePreviewOpen(false)} />
+      {commandPaletteOpen && (
+        <Suspense fallback={null}>
+          <CommandPalette />
+        </Suspense>
       )}
-      <UpdatePromptModal />
-      <MobileAccessModal />
+      {quickCapturePreviewOpen && (
+        <Suspense fallback={null}>
+          <QuickCaptureWindow onClose={() => setQuickCapturePreviewOpen(false)} />
+        </Suspense>
+      )}
+      {updateModalOpen && (
+        <Suspense fallback={null}>
+          <UpdatePromptModal />
+        </Suspense>
+      )}
+      {mobileModalOpen && (
+        <Suspense fallback={null}>
+          <MobileAccessModal />
+        </Suspense>
+      )}
       <PermissionPromptModal />
       <ToastHost />
     </div>

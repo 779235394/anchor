@@ -9,7 +9,17 @@ use crate::storage::{
 };
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Multipart, Path as AxumPath, Query, State};
-use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, COOKIE, SET_COOKIE, USER_AGENT};
+use axum::http::header::{
+    ACCEPT_ENCODING, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, ETAG,
+    IF_NONE_MATCH, SET_COOKIE, USER_AGENT, VARY,
+};
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use image::codecs::jpeg::JpegEncoder;
+use image::imageops::FilterType;
+use image::{ColorType, GenericImageView, ImageFormat};
+use sha2::{Digest, Sha256};
+use std::io::{Cursor, Read as _, Write as _};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -30,6 +40,10 @@ use tokio::sync::{broadcast, oneshot, watch};
 const SESSION_COOKIE_NAME: &str = "anchor_mobile_sid";
 const CSRF_HEADER_NAME: &str = "x-anchor-client";
 const CSRF_HEADER_VALUE: &str = "mobile";
+const CLIENT_ID_HEADER_NAME: &str = "x-anchor-client-id";
+const MOBILE_THUMB_MAX_EDGE: u32 = 480;
+const MOBILE_THUMB_MAX_FILES: usize = 200;
+const ATTACHMENT_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const PAIR_TOKEN_TTL_MS: u64 = 5 * 60 * 1000;
 /// 移动端会话滑动空闲过期时长（7 天）与绝对过期上限（30 天）
 const SESSION_IDLE_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
@@ -145,6 +159,10 @@ pub struct MobileHttpContext {
     sse_tx: broadcast::Sender<String>,
     /// 停服取消信号通道，用于瞬间终止所有活跃 SSE 长连接防止优雅停机阻塞
     sse_stop_tx: watch::Sender<bool>,
+    /// 移动端静态文本资源 gzip 压缩缓存（按资源路径缓存压缩字节，避免重复压缩）
+    gzip_cache: Mutex<HashMap<String, Vec<u8>>>,
+    /// 移动端图片缩略图本机缓存目录（位于 `<app_cache_dir>/mobile-thumbs`，绝不进入 `<dataDir>`）
+    thumb_cache_dir: PathBuf,
 }
 
 pub struct MobileServerState {
@@ -531,7 +549,35 @@ impl MobileHttpContext {
     }
 
     fn broadcast_sse(&self, kind: &str) {
-        let _ = self.sse_tx.send(kind.to_string());
+        self.broadcast_sse_with_origin(kind, None);
+    }
+
+    /// 向已连接的移动端广播变更事件；除 `auth-revoked` 控制消息外均采用 JSON 载荷携带可选来源端标识以跳过自写回环
+    fn broadcast_sse_with_origin(&self, kind: &str, origin: Option<&str>) {
+        let payload = if kind == "auth-revoked" || kind.starts_with("auth-revoked:") {
+            kind.to_string()
+        } else if let Some(cid) = origin.filter(|s| !s.is_empty()) {
+            json!({ "kind": kind, "origin": cid }).to_string()
+        } else {
+            json!({ "kind": kind }).to_string()
+        };
+        let _ = self.sse_tx.send(payload);
+    }
+}
+
+/// 从请求头提取发起写入的移动端标签页标识（用于 SSE 跳过自写回环）
+fn extract_client_id(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(CLIENT_ID_HEADER_NAME)?.to_str().ok()?.trim();
+    if raw.is_empty() || raw.len() > 64 {
+        return None;
+    }
+    if raw
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        Some(raw.to_string())
+    } else {
+        None
     }
 }
 
@@ -547,6 +593,7 @@ impl MobileServerState {
         on_shard_update: ShardEventEmitter,
         on_docs_update: DocsEventEmitter,
         on_status_change: StatusEventEmitter,
+        thumb_cache_dir: PathBuf,
     ) -> Self {
         let (sse_tx, _) = broadcast::channel::<String>(64);
         let (sse_stop_tx, _) = watch::channel::<bool>(false);
@@ -573,6 +620,8 @@ impl MobileServerState {
             on_status_change,
             sse_tx,
             sse_stop_tx,
+            gzip_cache: Mutex::new(HashMap::new()),
+            thumb_cache_dir,
         });
         Self { ctx }
     }
@@ -865,8 +914,9 @@ pub fn build_router(ctx: Arc<MobileHttpContext>) -> Router {
         .route("/api/auth/pair", post(api_pair))
         .route("/api/auth/session", get(api_session))
         .route("/api/auth/logout", post(api_logout))
-        // Workspace bootstrap & SSE
+        // 工作区初始化、按分片增量拉取与事件流推送
         .route("/api/bootstrap", get(api_bootstrap))
+        .route("/api/shard/{shard}", get(api_get_shard))
         .route("/api/events", get(api_events))
         // Tasks CRUD
         .route("/api/tasks", post(api_create_task))
@@ -897,22 +947,104 @@ fn json_error(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(json!({ "error": msg.into() }))).into_response()
 }
 
+/// 判断客户端请求头是否接受 gzip 编码压缩
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    let Some(raw) = headers.get(ACCEPT_ENCODING).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    raw.split(',').any(|item| {
+        let mut parts = item.split(';').map(str::trim);
+        let enc = parts.next().unwrap_or("");
+        if !enc.eq_ignore_ascii_case("gzip") {
+            return false;
+        }
+        for param in parts {
+            if let Some(q) = param.strip_prefix("q=") {
+                if q.trim().parse::<f32>().ok() == Some(0.0) {
+                    return false;
+                }
+            }
+        }
+        true
+    })
+}
+
+/// 判断静态资产 MIME 类型是否适合启用 gzip 文本压缩
+fn is_compressible_mime(mime: &str) -> bool {
+    let lower = mime.to_ascii_lowercase();
+    lower.starts_with("text/")
+        || lower.contains("javascript")
+        || lower.contains("json")
+        || lower.contains("svg")
+}
+
+/// 对静态资源字节按需执行 gzip 压缩，支持不可变资源路径级缓存（最多 64 项防内存增长）
+fn encode_gzip_cached(
+    ctx: &MobileHttpContext,
+    cache_key: Option<&str>,
+    raw: &[u8],
+) -> Option<Vec<u8>> {
+    if raw.len() < 512 {
+        return None;
+    }
+    if let Some(key) = cache_key {
+        if let Ok(guard) = ctx.gzip_cache.lock() {
+            if let Some(hit) = guard.get(key) {
+                return Some(hit.clone());
+            }
+        }
+    }
+    let mut encoder = GzEncoder::new(Vec::with_capacity(raw.len() / 2), Compression::default());
+    encoder.write_all(raw).ok()?;
+    let compressed = encoder.finish().ok()?;
+    if compressed.len() >= raw.len() {
+        return None;
+    }
+    if let Some(key) = cache_key {
+        if let Ok(mut guard) = ctx.gzip_cache.lock() {
+            if guard.len() >= 64 {
+                guard.clear();
+            }
+            guard.insert(key.to_string(), compressed.clone());
+        }
+    }
+    Some(compressed)
+}
+
 // --- Static assets ---
 
-async fn serve_mobile_index(State(ctx): State<Arc<MobileHttpContext>>) -> Response {
+/// 响应移动端入口页面 `mobile.html`，按请求头自动协商 gzip 压缩并附加安全响应头
+async fn serve_mobile_index(
+    State(ctx): State<Arc<MobileHttpContext>>,
+    headers: HeaderMap,
+) -> Response {
     match (ctx.asset_loader)("mobile.html") {
-        Some(asset) => Response::builder()
-            .status(StatusCode::OK)
-            .header(CONTENT_TYPE, "text/html; charset=utf-8")
-            .header(CACHE_CONTROL, "no-store")
-            .header("x-content-type-options", "nosniff")
-            .header("x-frame-options", "DENY")
-            .header(
-                "content-security-policy",
-                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
-            )
-            .body(Body::from(asset.bytes))
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        Some(asset) => {
+            let mut builder = Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "text/html; charset=utf-8")
+                .header(CACHE_CONTROL, "no-store")
+                .header(VARY, "Accept-Encoding")
+                .header("x-content-type-options", "nosniff")
+                .header("x-frame-options", "DENY")
+                .header(
+                    "content-security-policy",
+                    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'",
+                );
+            let body = if accepts_gzip(&headers) {
+                if let Some(gz) = encode_gzip_cached(&ctx, None, &asset.bytes) {
+                    builder = builder.header(CONTENT_ENCODING, "gzip");
+                    Body::from(gz)
+                } else {
+                    Body::from(asset.bytes)
+                }
+            } else {
+                Body::from(asset.bytes)
+            };
+            builder
+                .body(body)
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
         None => Response::builder()
             .status(StatusCode::SERVICE_UNAVAILABLE)
             .header(CONTENT_TYPE, "text/html; charset=utf-8")
@@ -935,8 +1067,10 @@ async fn serve_app_icon(State(ctx): State<Arc<MobileHttpContext>>) -> Response {
     }
 }
 
+/// 响应移动端构建产物静态资源，启用路径安全校验、不可变长缓存与 gzip 内存缓存
 async fn serve_static_asset(
     State(ctx): State<Arc<MobileHttpContext>>,
+    headers: HeaderMap,
     AxumPath(subpath): AxumPath<String>,
 ) -> Response {
     let trimmed = subpath.trim_start_matches('/');
@@ -949,13 +1083,27 @@ async fn serve_static_asset(
     }
     let key = format!("assets/{trimmed}");
     match (ctx.asset_loader)(&key) {
-        Some(asset) => Response::builder()
-            .status(StatusCode::OK)
-            .header(CONTENT_TYPE, asset.mime)
-            .header(CACHE_CONTROL, "public, max-age=31536000, immutable")
-            .header("x-content-type-options", "nosniff")
-            .body(Body::from(asset.bytes))
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        Some(asset) => {
+            let mut builder = Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, asset.mime.as_str())
+                .header(CACHE_CONTROL, "public, max-age=31536000, immutable")
+                .header(VARY, "Accept-Encoding")
+                .header("x-content-type-options", "nosniff");
+            let body = if accepts_gzip(&headers) && is_compressible_mime(&asset.mime) {
+                if let Some(gz) = encode_gzip_cached(&ctx, Some(&key), &asset.bytes) {
+                    builder = builder.header(CONTENT_ENCODING, "gzip");
+                    Body::from(gz)
+                } else {
+                    Body::from(asset.bytes)
+                }
+            } else {
+                Body::from(asset.bytes)
+            };
+            builder
+                .body(body)
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -1110,11 +1258,18 @@ async fn api_bootstrap(State(ctx): State<Arc<MobileHttpContext>>, headers: Heade
     let dir = (ctx.data_dir)();
     let prefs = (ctx.ui_prefs)();
 
-    let workspace = match load_workspace(&dir) {
-        Ok(w) => w,
-        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    let loaded = tokio::task::spawn_blocking(move || {
+        let workspace = load_workspace(&dir)?;
+        let docs_tree: Vec<DocEntry> = list_docs_tree(&dir).unwrap_or_default();
+        Ok::<_, String>((workspace, docs_tree))
+    })
+    .await;
+
+    let (workspace, docs_tree) = match loaded {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(e)) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("读取工作区失败: {e}")),
     };
-    let docs_tree: Vec<DocEntry> = list_docs_tree(&dir).unwrap_or_default();
 
     Json(json!({
         "prefs": prefs,
@@ -1126,6 +1281,62 @@ async fn api_bootstrap(State(ctx): State<Arc<MobileHttpContext>>, headers: Heade
         "serverTime": now_ms(),
     }))
     .into_response()
+}
+
+/// 移动端单分片增量同步接口（`tasks` / `projects` / `notes` / `meta` / `docsTree`），避免全量 bootstrap 重拉
+async fn api_get_shard(
+    State(ctx): State<Arc<MobileHttpContext>>,
+    headers: HeaderMap,
+    AxumPath(shard): AxumPath<String>,
+) -> Response {
+    if let Err(code) = ctx.verify_session(&headers) {
+        return json_error(code, "会话未授权或已失效");
+    }
+    if !matches!(
+        shard.as_str(),
+        "tasks" | "projects" | "notes" | "meta" | "docsTree"
+    ) {
+        return json_error(StatusCode::BAD_REQUEST, format!("不支持的数据分片: {shard}"));
+    }
+
+    let dir = (ctx.data_dir)();
+    let shard_name = shard.clone();
+    let shard_lock = ctx.shard_lock.clone();
+    let loaded = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let _guard = shard_lock.lock().unwrap();
+        match shard_name.as_str() {
+            "tasks" => Ok(Value::Array(read_shard_array(&dir, "tasks.json")?)),
+            "projects" => Ok(Value::Array(read_shard_array(&dir, "projects.json")?)),
+            "notes" => Ok(Value::Array(read_shard_array(&dir, "notes.json")?)),
+            "meta" => {
+                let full = dir.join("meta.json");
+                if !full.is_file() {
+                    return Ok(json!({}));
+                }
+                let raw = fs::read_to_string(&full)
+                    .map_err(|e| format!("读取 meta.json 失败: {e}"))?;
+                serde_json::from_str::<Value>(&raw)
+                    .map_err(|e| format!("解析 meta.json 失败: {e}"))
+            }
+            "docsTree" => {
+                let tree = list_docs_tree(&dir)?;
+                serde_json::to_value(tree).map_err(|e| format!("序列化文档树失败: {e}"))
+            }
+            _ => Err(format!("不支持的数据分片: {shard_name}")),
+        }
+    })
+    .await;
+
+    match loaded {
+        Ok(Ok(data)) => Json(json!({
+            "shard": shard,
+            "data": data,
+            "serverTime": now_ms(),
+        }))
+        .into_response(),
+        Ok(Err(e)) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("读取分片失败: {e}")),
+    }
 }
 
 async fn api_events(
@@ -1422,25 +1633,29 @@ async fn api_create_task(
     obj.insert("updatedAt".into(), json!(now));
     let item = Value::Object(obj);
 
+    let origin = extract_client_id(&headers);
     let dir = (ctx.data_dir)();
-    let write_res = {
-        let _guard = ctx.shard_lock.lock().unwrap();
-        let mut items = match read_shard_array(&dir, "tasks.json") {
-            Ok(v) => v,
-            Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
-        };
-        items.insert(0, item.clone());
-        write_shard_array(&dir, "tasks.json", &items, &ctx.tracker)
-    };
-    if let Err(e) = write_res {
-        return json_error(StatusCode::INTERNAL_SERVER_ERROR, e);
+    let shard_lock = ctx.shard_lock.clone();
+    let tracker = ctx.tracker.clone();
+    let item_for_disk = item.clone();
+    let write_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let _guard = shard_lock.lock().unwrap();
+        let mut items = read_shard_array(&dir, "tasks.json")?;
+        items.insert(0, item_for_disk);
+        write_shard_array(&dir, "tasks.json", &items, &tracker)
+    })
+    .await;
+    match write_res {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("写入待办失败: {e}")),
     }
 
     (ctx.on_shard_update)(MobileShardUpdateEvent {
         shard: "tasks".to_string(),
         items: vec![item.clone()],
     });
-    ctx.broadcast_sse("tasks");
+    ctx.broadcast_sse_with_origin("tasks", origin.as_deref());
     (StatusCode::CREATED, Json(item)).into_response()
 }
 
@@ -1473,22 +1688,26 @@ async fn api_update_task(
         return json_error(code, "会话未授权或已失效");
     }
 
+    let origin = extract_client_id(&headers);
     let now = now_ms();
     let dir = (ctx.data_dir)();
-    let updated: Value = {
-        let _guard = ctx.shard_lock.lock().unwrap();
-        let mut items = match read_shard_array(&dir, "tasks.json") {
-            Ok(v) => v,
-            Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
-        };
+    let shard_lock = ctx.shard_lock.clone();
+    let tracker = ctx.tracker.clone();
+    let task_res = tokio::task::spawn_blocking(move || -> Result<Value, (StatusCode, String)> {
+        let _guard = shard_lock.lock().unwrap();
+        let mut items = read_shard_array(&dir, "tasks.json")
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
         let Some(entry) = items
             .iter_mut()
             .find(|v| v.get("id").and_then(|x| x.as_str()) == Some(id.as_str()))
         else {
-            return json_error(StatusCode::NOT_FOUND, "待办不存在");
+            return Err((StatusCode::NOT_FOUND, "待办不存在".to_string()));
         };
         let Some(map) = entry.as_object_mut() else {
-            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "待办数据结构异常");
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "待办数据结构异常".to_string(),
+            ));
         };
 
         let explicit_title = req.title.map(|t| t.trim().to_string());
@@ -1519,7 +1738,7 @@ async fn api_update_task(
             } else {
                 let derived = derive_task_title_from_body(&cur_note, &cur_atts);
                 if derived.is_empty() && cur_atts.is_empty() {
-                    return json_error(StatusCode::BAD_REQUEST, "待办内容不能为空");
+                    return Err((StatusCode::BAD_REQUEST, "待办内容不能为空".to_string()));
                 }
                 map.insert("title".into(), json!(derived));
             }
@@ -1584,7 +1803,7 @@ async fn api_update_task(
         let final_st = map.get("startTime").and_then(|v| v.as_str());
         let final_et = map.get("endTime").and_then(|v| v.as_str());
         if let Err(msg) = validate_time_range(final_st, final_et) {
-            return json_error(StatusCode::BAD_REQUEST, msg);
+            return Err((StatusCode::BAD_REQUEST, msg.to_string()));
         }
 
         // Maintain strict status <-> done synchronization
@@ -1622,17 +1841,23 @@ async fn api_update_task(
 
         map.insert("updatedAt".into(), json!(now));
         let cloned = entry.clone();
-        if let Err(e) = write_shard_array(&dir, "tasks.json", &items, &ctx.tracker) {
-            return json_error(StatusCode::INTERNAL_SERVER_ERROR, e);
-        }
-        cloned
+        write_shard_array(&dir, "tasks.json", &items, &tracker)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        Ok(cloned)
+    })
+    .await;
+
+    let updated = match task_res {
+        Ok(Ok(v)) => v,
+        Ok(Err((code, msg))) => return json_error(code, msg),
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("更新待办失败: {e}")),
     };
 
     (ctx.on_shard_update)(MobileShardUpdateEvent {
         shard: "tasks".to_string(),
         items: vec![updated.clone()],
     });
-    ctx.broadcast_sse("tasks");
+    ctx.broadcast_sse_with_origin("tasks", origin.as_deref());
     Json(updated).into_response()
 }
 
@@ -1648,36 +1873,43 @@ async fn api_delete_task(
         return json_error(code, "会话未授权或已失效");
     }
 
+    let origin = extract_client_id(&headers);
     let now = now_ms();
     let dir = (ctx.data_dir)();
-    let deleted = {
-        let _guard = ctx.shard_lock.lock().unwrap();
-        let mut items = match read_shard_array(&dir, "tasks.json") {
-            Ok(v) => v,
-            Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
-        };
+    let shard_lock = ctx.shard_lock.clone();
+    let tracker = ctx.tracker.clone();
+    let del_res = tokio::task::spawn_blocking(move || -> Result<Value, (StatusCode, String)> {
+        let _guard = shard_lock.lock().unwrap();
+        let mut items = read_shard_array(&dir, "tasks.json")
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
         let Some(entry) = items
             .iter_mut()
             .find(|v| v.get("id").and_then(|x| x.as_str()) == Some(id.as_str()))
         else {
-            return json_error(StatusCode::NOT_FOUND, "待办不存在");
+            return Err((StatusCode::NOT_FOUND, "待办不存在".to_string()));
         };
         if let Some(map) = entry.as_object_mut() {
             map.insert("deletedAt".into(), json!(now));
             map.insert("updatedAt".into(), json!(now));
         }
         let cloned = entry.clone();
-        if let Err(e) = write_shard_array(&dir, "tasks.json", &items, &ctx.tracker) {
-            return json_error(StatusCode::INTERNAL_SERVER_ERROR, e);
-        }
-        cloned
+        write_shard_array(&dir, "tasks.json", &items, &tracker)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        Ok(cloned)
+    })
+    .await;
+
+    let deleted = match del_res {
+        Ok(Ok(v)) => v,
+        Ok(Err((code, msg))) => return json_error(code, msg),
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("删除待办失败: {e}")),
     };
 
     (ctx.on_shard_update)(MobileShardUpdateEvent {
         shard: "tasks".to_string(),
         items: vec![deleted.clone()],
     });
-    ctx.broadcast_sse("tasks");
+    ctx.broadcast_sse_with_origin("tasks", origin.as_deref());
     Json(deleted).into_response()
 }
 
@@ -1723,24 +1955,29 @@ async fn api_create_project(
         "updatedAt": now,
     });
 
+    let origin = extract_client_id(&headers);
     let dir = (ctx.data_dir)();
-    {
-        let _guard = ctx.shard_lock.lock().unwrap();
-        let mut items = match read_shard_array(&dir, "projects.json") {
-            Ok(v) => v,
-            Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
-        };
-        items.push(item.clone());
-        if let Err(e) = write_shard_array(&dir, "projects.json", &items, &ctx.tracker) {
-            return json_error(StatusCode::INTERNAL_SERVER_ERROR, e);
-        }
+    let shard_lock = ctx.shard_lock.clone();
+    let tracker = ctx.tracker.clone();
+    let item_for_disk = item.clone();
+    let write_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let _guard = shard_lock.lock().unwrap();
+        let mut items = read_shard_array(&dir, "projects.json")?;
+        items.push(item_for_disk);
+        write_shard_array(&dir, "projects.json", &items, &tracker)
+    })
+    .await;
+    match write_res {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("创建项目失败: {e}")),
     }
 
     (ctx.on_shard_update)(MobileShardUpdateEvent {
         shard: "projects".to_string(),
         items: vec![item.clone()],
     });
-    ctx.broadcast_sse("projects");
+    ctx.broadcast_sse_with_origin("projects", origin.as_deref());
     (StatusCode::CREATED, Json(item)).into_response()
 }
 
@@ -1764,25 +2001,26 @@ async fn api_update_project(
         return json_error(code, "会话未授权或已失效");
     }
 
+    let origin = extract_client_id(&headers);
     let now = now_ms();
     let dir = (ctx.data_dir)();
-    let updated = {
-        let _guard = ctx.shard_lock.lock().unwrap();
-        let mut items = match read_shard_array(&dir, "projects.json") {
-            Ok(v) => v,
-            Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
-        };
+    let shard_lock = ctx.shard_lock.clone();
+    let tracker = ctx.tracker.clone();
+    let upd_res = tokio::task::spawn_blocking(move || -> Result<Value, (StatusCode, String)> {
+        let _guard = shard_lock.lock().unwrap();
+        let mut items = read_shard_array(&dir, "projects.json")
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
         let Some(entry) = items
             .iter_mut()
             .find(|v| v.get("id").and_then(|x| x.as_str()) == Some(id.as_str()))
         else {
-            return json_error(StatusCode::NOT_FOUND, "项目不存在");
+            return Err((StatusCode::NOT_FOUND, "项目不存在".to_string()));
         };
         if let Some(map) = entry.as_object_mut() {
             if let Some(name) = req.name {
                 let trimmed = name.trim().to_string();
                 if trimmed.is_empty() {
-                    return json_error(StatusCode::BAD_REQUEST, "项目名称不能为空");
+                    return Err((StatusCode::BAD_REQUEST, "项目名称不能为空".to_string()));
                 }
                 map.insert("name".into(), json!(trimmed));
             }
@@ -1794,17 +2032,23 @@ async fn api_update_project(
             map.insert("updatedAt".into(), json!(now));
         }
         let cloned = entry.clone();
-        if let Err(e) = write_shard_array(&dir, "projects.json", &items, &ctx.tracker) {
-            return json_error(StatusCode::INTERNAL_SERVER_ERROR, e);
-        }
-        cloned
+        write_shard_array(&dir, "projects.json", &items, &tracker)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        Ok(cloned)
+    })
+    .await;
+
+    let updated = match upd_res {
+        Ok(Ok(v)) => v,
+        Ok(Err((code, msg))) => return json_error(code, msg),
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("更新项目失败: {e}")),
     };
 
     (ctx.on_shard_update)(MobileShardUpdateEvent {
         shard: "projects".to_string(),
         items: vec![updated.clone()],
     });
-    ctx.broadcast_sse("projects");
+    ctx.broadcast_sse_with_origin("projects", origin.as_deref());
     Json(updated).into_response()
 }
 
@@ -1820,52 +2064,58 @@ async fn api_delete_project(
         return json_error(code, "会话未授权或已失效");
     }
 
+    let origin = extract_client_id(&headers);
     let now = now_ms();
     let dir = (ctx.data_dir)();
-    let (deleted_proj, affected_tasks) = {
-        let _guard = ctx.shard_lock.lock().unwrap();
-        let mut projects = match read_shard_array(&dir, "projects.json") {
-            Ok(v) => v,
-            Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
-        };
-        let Some(entry) = projects
-            .iter_mut()
-            .find(|v| v.get("id").and_then(|x| x.as_str()) == Some(id.as_str()))
-        else {
-            return json_error(StatusCode::NOT_FOUND, "项目不存在");
-        };
-        if let Some(map) = entry.as_object_mut() {
-            map.insert("deletedAt".into(), json!(now));
-            map.insert("updatedAt".into(), json!(now));
-        }
-        let deleted_proj = entry.clone();
-        if let Err(e) = write_shard_array(&dir, "projects.json", &projects, &ctx.tracker) {
-            return json_error(StatusCode::INTERNAL_SERVER_ERROR, e);
-        }
+    let shard_lock = ctx.shard_lock.clone();
+    let tracker = ctx.tracker.clone();
+    let del_res = tokio::task::spawn_blocking(
+        move || -> Result<(Value, Vec<Value>), (StatusCode, String)> {
+            let _guard = shard_lock.lock().unwrap();
+            let mut projects = read_shard_array(&dir, "projects.json")
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+            let Some(entry) = projects
+                .iter_mut()
+                .find(|v| v.get("id").and_then(|x| x.as_str()) == Some(id.as_str()))
+            else {
+                return Err((StatusCode::NOT_FOUND, "项目不存在".to_string()));
+            };
+            if let Some(map) = entry.as_object_mut() {
+                map.insert("deletedAt".into(), json!(now));
+                map.insert("updatedAt".into(), json!(now));
+            }
+            let deleted_proj = entry.clone();
+            write_shard_array(&dir, "projects.json", &projects, &tracker)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
-        // Clear projectId on all active tasks belonging to this project
-        let mut tasks = match read_shard_array(&dir, "tasks.json") {
-            Ok(v) => v,
-            Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
-        };
-        let mut changed_tasks = Vec::new();
-        for t in tasks.iter_mut() {
-            let is_active = t.get("deletedAt").map(|v| v.is_null()).unwrap_or(true);
-            let belongs = t.get("projectId").and_then(|v| v.as_str()) == Some(id.as_str());
-            if is_active && belongs {
-                if let Some(map) = t.as_object_mut() {
-                    map.insert("projectId".into(), json!(""));
-                    map.insert("updatedAt".into(), json!(now));
-                    changed_tasks.push(t.clone());
+            // Clear projectId on all active tasks belonging to this project
+            let mut tasks = read_shard_array(&dir, "tasks.json")
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+            let mut changed_tasks = Vec::new();
+            for t in tasks.iter_mut() {
+                let is_active = t.get("deletedAt").map(|v| v.is_null()).unwrap_or(true);
+                let belongs = t.get("projectId").and_then(|v| v.as_str()) == Some(id.as_str());
+                if is_active && belongs {
+                    if let Some(map) = t.as_object_mut() {
+                        map.insert("projectId".into(), json!(""));
+                        map.insert("updatedAt".into(), json!(now));
+                        changed_tasks.push(t.clone());
+                    }
                 }
             }
-        }
-        if !changed_tasks.is_empty() {
-            if let Err(e) = write_shard_array(&dir, "tasks.json", &tasks, &ctx.tracker) {
-                return json_error(StatusCode::INTERNAL_SERVER_ERROR, e);
+            if !changed_tasks.is_empty() {
+                write_shard_array(&dir, "tasks.json", &tasks, &tracker)
+                    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
             }
-        }
-        (deleted_proj, changed_tasks)
+            Ok((deleted_proj, changed_tasks))
+        },
+    )
+    .await;
+
+    let (deleted_proj, affected_tasks) = match del_res {
+        Ok(Ok(v)) => v,
+        Ok(Err((code, msg))) => return json_error(code, msg),
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("删除项目失败: {e}")),
     };
 
     (ctx.on_shard_update)(MobileShardUpdateEvent {
@@ -1877,9 +2127,9 @@ async fn api_delete_project(
             shard: "tasks".to_string(),
             items: affected_tasks,
         });
-        ctx.broadcast_sse("tasks");
+        ctx.broadcast_sse_with_origin("tasks", origin.as_deref());
     }
-    ctx.broadcast_sse("projects");
+    ctx.broadcast_sse_with_origin("projects", origin.as_deref());
     Json(deleted_proj).into_response()
 }
 
@@ -1922,24 +2172,29 @@ async fn api_create_note(
         "updatedAt": now,
     });
 
+    let origin = extract_client_id(&headers);
     let dir = (ctx.data_dir)();
-    {
-        let _guard = ctx.shard_lock.lock().unwrap();
-        let mut items = match read_shard_array(&dir, "notes.json") {
-            Ok(v) => v,
-            Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
-        };
-        items.insert(0, item.clone());
-        if let Err(e) = write_shard_array(&dir, "notes.json", &items, &ctx.tracker) {
-            return json_error(StatusCode::INTERNAL_SERVER_ERROR, e);
-        }
+    let shard_lock = ctx.shard_lock.clone();
+    let tracker = ctx.tracker.clone();
+    let item_for_disk = item.clone();
+    let write_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let _guard = shard_lock.lock().unwrap();
+        let mut items = read_shard_array(&dir, "notes.json")?;
+        items.insert(0, item_for_disk);
+        write_shard_array(&dir, "notes.json", &items, &tracker)
+    })
+    .await;
+    match write_res {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("创建灵感失败: {e}")),
     }
 
     (ctx.on_shard_update)(MobileShardUpdateEvent {
         shard: "notes".to_string(),
         items: vec![item.clone()],
     });
-    ctx.broadcast_sse("notes");
+    ctx.broadcast_sse_with_origin("notes", origin.as_deref());
     (StatusCode::CREATED, Json(item)).into_response()
 }
 
@@ -1964,19 +2219,20 @@ async fn api_update_note(
         return json_error(code, "会话未授权或已失效");
     }
 
+    let origin = extract_client_id(&headers);
     let now = now_ms();
     let dir = (ctx.data_dir)();
-    let updated = {
-        let _guard = ctx.shard_lock.lock().unwrap();
-        let mut items = match read_shard_array(&dir, "notes.json") {
-            Ok(v) => v,
-            Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
-        };
+    let shard_lock = ctx.shard_lock.clone();
+    let tracker = ctx.tracker.clone();
+    let upd_res = tokio::task::spawn_blocking(move || -> Result<Value, (StatusCode, String)> {
+        let _guard = shard_lock.lock().unwrap();
+        let mut items = read_shard_array(&dir, "notes.json")
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
         let Some(entry) = items
             .iter_mut()
             .find(|v| v.get("id").and_then(|x| x.as_str()) == Some(id.as_str()))
         else {
-            return json_error(StatusCode::NOT_FOUND, "灵感不存在");
+            return Err((StatusCode::NOT_FOUND, "灵感不存在".to_string()));
         };
         if let Some(map) = entry.as_object_mut() {
             if let Some(text) = req.text {
@@ -1991,17 +2247,23 @@ async fn api_update_note(
             map.insert("updatedAt".into(), json!(now));
         }
         let cloned = entry.clone();
-        if let Err(e) = write_shard_array(&dir, "notes.json", &items, &ctx.tracker) {
-            return json_error(StatusCode::INTERNAL_SERVER_ERROR, e);
-        }
-        cloned
+        write_shard_array(&dir, "notes.json", &items, &tracker)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        Ok(cloned)
+    })
+    .await;
+
+    let updated = match upd_res {
+        Ok(Ok(v)) => v,
+        Ok(Err((code, msg))) => return json_error(code, msg),
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("更新灵感失败: {e}")),
     };
 
     (ctx.on_shard_update)(MobileShardUpdateEvent {
         shard: "notes".to_string(),
         items: vec![updated.clone()],
     });
-    ctx.broadcast_sse("notes");
+    ctx.broadcast_sse_with_origin("notes", origin.as_deref());
     Json(updated).into_response()
 }
 
@@ -2017,36 +2279,43 @@ async fn api_delete_note(
         return json_error(code, "会话未授权或已失效");
     }
 
+    let origin = extract_client_id(&headers);
     let now = now_ms();
     let dir = (ctx.data_dir)();
-    let deleted = {
-        let _guard = ctx.shard_lock.lock().unwrap();
-        let mut items = match read_shard_array(&dir, "notes.json") {
-            Ok(v) => v,
-            Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
-        };
+    let shard_lock = ctx.shard_lock.clone();
+    let tracker = ctx.tracker.clone();
+    let del_res = tokio::task::spawn_blocking(move || -> Result<Value, (StatusCode, String)> {
+        let _guard = shard_lock.lock().unwrap();
+        let mut items = read_shard_array(&dir, "notes.json")
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
         let Some(entry) = items
             .iter_mut()
             .find(|v| v.get("id").and_then(|x| x.as_str()) == Some(id.as_str()))
         else {
-            return json_error(StatusCode::NOT_FOUND, "灵感不存在");
+            return Err((StatusCode::NOT_FOUND, "灵感不存在".to_string()));
         };
         if let Some(map) = entry.as_object_mut() {
             map.insert("deletedAt".into(), json!(now));
             map.insert("updatedAt".into(), json!(now));
         }
         let cloned = entry.clone();
-        if let Err(e) = write_shard_array(&dir, "notes.json", &items, &ctx.tracker) {
-            return json_error(StatusCode::INTERNAL_SERVER_ERROR, e);
-        }
-        cloned
+        write_shard_array(&dir, "notes.json", &items, &tracker)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        Ok(cloned)
+    })
+    .await;
+
+    let deleted = match del_res {
+        Ok(Ok(v)) => v,
+        Ok(Err((code, msg))) => return json_error(code, msg),
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("删除灵感失败: {e}")),
     };
 
     (ctx.on_shard_update)(MobileShardUpdateEvent {
         shard: "notes".to_string(),
         items: vec![deleted.clone()],
     });
-    ctx.broadcast_sse("notes");
+    ctx.broadcast_sse_with_origin("notes", origin.as_deref());
     Json(deleted).into_response()
 }
 
@@ -2057,9 +2326,10 @@ async fn api_docs_tree(State(ctx): State<Arc<MobileHttpContext>>, headers: Heade
         return json_error(code, "会话未授权或已失效");
     }
     let dir = (ctx.data_dir)();
-    match list_docs_tree(&dir) {
-        Ok(tree) => Json(tree).into_response(),
-        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    match tokio::task::spawn_blocking(move || list_docs_tree(&dir)).await {
+        Ok(Ok(tree)) => Json(tree).into_response(),
+        Ok(Err(e)) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("读取目录树失败: {e}")),
     }
 }
 
@@ -2078,9 +2348,10 @@ async fn api_docs_search(
     }
     let q = query.q.unwrap_or_default();
     let dir = (ctx.data_dir)();
-    match search_docs(&dir, &q, 30) {
-        Ok(hits) => Json(hits).into_response(),
-        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    match tokio::task::spawn_blocking(move || search_docs(&dir, &q, 30)).await {
+        Ok(Ok(hits)) => Json(hits).into_response(),
+        Ok(Err(e)) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("检索知识库失败: {e}")),
     }
 }
 
@@ -2098,15 +2369,17 @@ async fn api_docs_read(
         return json_error(code, "会话未授权或已失效");
     }
     let dir = (ctx.data_dir)();
-    match read_doc_file(&dir, &query.path) {
-        Ok(doc) => Json(doc).into_response(),
-        Err(e) => {
+    let path = query.path;
+    match tokio::task::spawn_blocking(move || read_doc_file(&dir, &path)).await {
+        Ok(Ok(doc)) => Json(doc).into_response(),
+        Ok(Err(e)) => {
             if e.contains("非法") || e.contains("相对路径") || e.contains(".md") {
                 json_error(StatusCode::BAD_REQUEST, e)
             } else {
                 json_error(StatusCode::NOT_FOUND, e)
             }
         }
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("读取文档失败: {e}")),
     }
 }
 
@@ -2123,6 +2396,12 @@ struct WriteDocPayload {
     create_only: bool,
 }
 
+enum DocWriteError {
+    AlreadyExists,
+    Conflict(DocFileContent),
+    BadRequest(String),
+}
+
 async fn api_docs_write(
     State(ctx): State<Arc<MobileHttpContext>>,
     headers: HeaderMap,
@@ -2135,22 +2414,18 @@ async fn api_docs_write(
         return json_error(code, "会话未授权或已失效");
     }
 
+    let origin = extract_client_id(&headers);
     let dir = (ctx.data_dir)();
-    let saved: DocFileContent = {
-        let _guard = ctx.shard_lock.lock().unwrap();
+    let shard_lock = ctx.shard_lock.clone();
+    let tracker = ctx.tracker.clone();
+    let write_res = tokio::task::spawn_blocking(move || -> Result<DocFileContent, DocWriteError> {
+        let _guard = shard_lock.lock().unwrap();
         if req.create_only {
             match resolve_doc_path(&dir, &req.rel_path) {
                 Ok((_, full_path)) if full_path.exists() => {
-                    return (
-                        StatusCode::CONFLICT,
-                        Json(json!({
-                            "error": "doc_already_exists",
-                            "message": "同名文档已存在，请更换名称"
-                        })),
-                    )
-                        .into_response();
+                    return Err(DocWriteError::AlreadyExists);
                 }
-                Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
+                Err(e) => return Err(DocWriteError::BadRequest(e)),
                 _ => {}
             }
         }
@@ -2158,27 +2433,44 @@ async fn api_docs_write(
             if let Some(expected) = req.expected_updated_at {
                 if let Ok(disk_doc) = read_doc_file(&dir, &req.rel_path) {
                     if disk_doc.updated_at > expected {
-                        return (
-                            StatusCode::CONFLICT,
-                            Json(json!({
-                                "error": "conflict",
-                                "message": "桌面端已修改此文档，请选择加载最新版本或强制覆盖",
-                                "disk": disk_doc
-                            })),
-                        )
-                            .into_response();
+                        return Err(DocWriteError::Conflict(disk_doc));
                     }
                 }
             }
         }
-        match write_doc_file(&dir, &req.rel_path, &req.content, &ctx.tracker) {
-            Ok(doc) => doc,
-            Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
+        write_doc_file(&dir, &req.rel_path, &req.content, &tracker).map_err(DocWriteError::BadRequest)
+    })
+    .await;
+
+    let saved = match write_res {
+        Ok(Ok(doc)) => doc,
+        Ok(Err(DocWriteError::AlreadyExists)) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "doc_already_exists",
+                    "message": "同名文档已存在，请更换名称"
+                })),
+            )
+                .into_response();
         }
+        Ok(Err(DocWriteError::Conflict(disk_doc))) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "conflict",
+                    "message": "桌面端已修改此文档，请选择加载最新版本或强制覆盖",
+                    "disk": disk_doc
+                })),
+            )
+                .into_response();
+        }
+        Ok(Err(DocWriteError::BadRequest(e))) => return json_error(StatusCode::BAD_REQUEST, e),
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("保存文档失败: {e}")),
     };
 
     (ctx.on_docs_update)();
-    ctx.broadcast_sse("docs");
+    ctx.broadcast_sse_with_origin("docs", origin.as_deref());
     Json(saved).into_response()
 }
 
@@ -2199,18 +2491,23 @@ async fn api_docs_create_folder(
     if let Err(code) = ctx.verify_session(&headers) {
         return json_error(code, "会话未授权或已失效");
     }
+    let origin = extract_client_id(&headers);
     let dir = (ctx.data_dir)();
-    let res = {
-        let _guard = ctx.shard_lock.lock().unwrap();
-        create_doc_folder(&dir, &req.rel_path, &ctx.tracker)
-    };
+    let shard_lock = ctx.shard_lock.clone();
+    let tracker = ctx.tracker.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let _guard = shard_lock.lock().unwrap();
+        create_doc_folder(&dir, &req.rel_path, &tracker)
+    })
+    .await;
     match res {
-        Ok(entry) => {
+        Ok(Ok(entry)) => {
             (ctx.on_docs_update)();
-            ctx.broadcast_sse("docs");
+            ctx.broadcast_sse_with_origin("docs", origin.as_deref());
             (StatusCode::CREATED, Json(entry)).into_response()
         }
-        Err(e) => json_error(StatusCode::BAD_REQUEST, e),
+        Ok(Err(e)) => json_error(StatusCode::BAD_REQUEST, e),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("创建文件夹失败: {e}")),
     }
 }
 
@@ -2232,18 +2529,23 @@ async fn api_docs_rename(
     if let Err(code) = ctx.verify_session(&headers) {
         return json_error(code, "会话未授权或已失效");
     }
+    let origin = extract_client_id(&headers);
     let dir = (ctx.data_dir)();
-    let res = {
-        let _guard = ctx.shard_lock.lock().unwrap();
-        rename_doc_entry(&dir, &req.old_rel_path, &req.new_rel_path, &ctx.tracker)
-    };
+    let shard_lock = ctx.shard_lock.clone();
+    let tracker = ctx.tracker.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let _guard = shard_lock.lock().unwrap();
+        rename_doc_entry(&dir, &req.old_rel_path, &req.new_rel_path, &tracker)
+    })
+    .await;
     match res {
-        Ok(new_path) => {
+        Ok(Ok(new_path)) => {
             (ctx.on_docs_update)();
-            ctx.broadcast_sse("docs");
+            ctx.broadcast_sse_with_origin("docs", origin.as_deref());
             Json(json!({ "relPath": new_path })).into_response()
         }
-        Err(e) => json_error(StatusCode::BAD_REQUEST, e),
+        Ok(Err(e)) => json_error(StatusCode::BAD_REQUEST, e),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("重命名失败: {e}")),
     }
 }
 
@@ -2258,69 +2560,381 @@ async fn api_docs_delete(
     if let Err(code) = ctx.verify_session(&headers) {
         return json_error(code, "会话未授权或已失效");
     }
+    let origin = extract_client_id(&headers);
     let dir = (ctx.data_dir)();
-    let res = {
-        let _guard = ctx.shard_lock.lock().unwrap();
-        delete_doc_entry(&dir, &query.path, &ctx.tracker)
-    };
+    let shard_lock = ctx.shard_lock.clone();
+    let tracker = ctx.tracker.clone();
+    let path = query.path;
+    let res = tokio::task::spawn_blocking(move || {
+        let _guard = shard_lock.lock().unwrap();
+        delete_doc_entry(&dir, &path, &tracker)
+    })
+    .await;
     match res {
-        Ok(()) => {
+        Ok(Ok(())) => {
             (ctx.on_docs_update)();
-            ctx.broadcast_sse("docs");
+            ctx.broadcast_sse_with_origin("docs", origin.as_deref());
             Json(json!({ "ok": true })).into_response()
         }
-        Err(e) => json_error(StatusCode::BAD_REQUEST, e),
+        Ok(Err(e)) => json_error(StatusCode::BAD_REQUEST, e),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("删除文档失败: {e}")),
     }
 }
 
 // --- Attachments ---
 
+#[derive(Deserialize)]
+struct AttachmentReadQuery {
+    thumb: Option<String>,
+}
+
+/// 移动端缩略图临时文件原子递增序号，防止并发生成同一缩略图时共享临时路径相互踩踏
+static MOBILE_THUMB_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// 剥离弱 ETag 前缀 `W/` 并裁剪空白，用于宽松协商比对
+fn strip_weak_etag_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed.strip_prefix("W/").unwrap_or(trimmed).trim()
+}
+
+/// 宽松比对 `If-None-Match` 请求头与目标 ETag（忽略弱标记 `W/` 前缀并支持逗号多值列表）
+fn etag_matches(if_none_match: &str, target_etag: &str) -> bool {
+    let target_norm = strip_weak_etag_prefix(target_etag);
+    if_none_match.split(',').any(|token| {
+        let item = token.trim();
+        item == "*" || strip_weak_etag_prefix(item) == target_norm
+    })
+}
+
+/// 生成或命中移动端图片缩略图磁盘缓存（最长边 480px，仅存于 `<app_cache_dir>/mobile-thumbs/`）
+fn resolve_or_build_mobile_thumb(
+    src_path: &Path,
+    thumb_cache_dir: &Path,
+    filename: &str,
+    src_len: u64,
+    src_mtime_ms: u64,
+    inferred_mime: &str,
+) -> Option<(PathBuf, &'static str)> {
+    // 仅对静态可解码光栅图生成缩略图（跳过动图 GIF 与非静态图）
+    if !matches!(inferred_mime, "image/png" | "image/jpeg" | "image/webp") {
+        return None;
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(format!("{filename}|{src_len}|{src_mtime_ms}|{MOBILE_THUMB_MAX_EDGE}").as_bytes());
+    let key = format!("{:x}", hasher.finalize());
+    let prefix = &key[..24];
+    let jpg_cache = thumb_cache_dir.join(format!("{prefix}.jpg"));
+    let png_cache = thumb_cache_dir.join(format!("{prefix}.png"));
+    if jpg_cache.is_file() {
+        return Some((jpg_cache, "image/jpeg"));
+    }
+    if png_cache.is_file() {
+        return Some((png_cache, "image/png"));
+    }
+
+    let raw = fs::read(src_path).ok()?;
+    let img = image::load_from_memory(&raw).ok()?;
+    let (w, h) = img.dimensions();
+    let max_edge = w.max(h);
+    if max_edge <= MOBILE_THUMB_MAX_EDGE {
+        return None;
+    }
+
+    let ratio = MOBILE_THUMB_MAX_EDGE as f64 / max_edge as f64;
+    let tw = ((w as f64 * ratio).round() as u32).max(1);
+    let th = ((h as f64 * ratio).round() as u32).max(1);
+    let resized = img.resize_exact(tw, th, FilterType::Triangle);
+
+    let has_alpha = matches!(
+        resized.color(),
+        ColorType::Rgba8
+            | ColorType::Rgba16
+            | ColorType::Rgba32F
+            | ColorType::La8
+            | ColorType::La16
+    ) && resized.to_rgba8().pixels().any(|p| p[3] < 250);
+
+    let _ = fs::create_dir_all(thumb_cache_dir);
+    let (dest_path, out_mime, encoded_bytes) = if has_alpha {
+        let mut buf = Cursor::new(Vec::new());
+        resized.write_to(&mut buf, ImageFormat::Png).ok()?;
+        (png_cache, "image/png", buf.into_inner())
+    } else {
+        let rgb = resized.to_rgb8();
+        let mut buf = Vec::new();
+        let mut encoder = JpegEncoder::new_with_quality(&mut buf, 82);
+        encoder.encode_image(&rgb).ok()?;
+        (jpg_cache, "image/jpeg", buf)
+    };
+
+    if encoded_bytes.len() as u64 >= src_len {
+        return None;
+    }
+
+    let seq = MOBILE_THUMB_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_name = format!(
+        "{}.tmp-{seq}",
+        dest_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("thumb")
+    );
+    let tmp_path = thumb_cache_dir.join(tmp_name);
+    if fs::write(&tmp_path, &encoded_bytes).is_ok() {
+        if fs::rename(&tmp_path, &dest_path).is_err() {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        prune_mobile_thumb_cache(thumb_cache_dir);
+        if dest_path.is_file() {
+            return Some((dest_path, out_mime));
+        }
+    } else {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    None
+}
+
+/// 维持移动端缩略图缓存目录上限（超出 200 个正式缓存文件时按修改时间清理最旧条目，跳过进行中的临时文件）
+fn prune_mobile_thumb_cache(thumb_cache_dir: &Path) {
+    let Ok(entries) = fs::read_dir(thumb_cache_dir) else {
+        return;
+    };
+    let mut files: Vec<(u64, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if !p.is_file() {
+                return None;
+            }
+            let is_tmp = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.contains(".tmp-"))
+                .unwrap_or(false);
+            if is_tmp {
+                return None;
+            }
+            let mtime = e
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            Some((mtime, p))
+        })
+        .collect();
+    if files.len() <= MOBILE_THUMB_MAX_FILES {
+        return;
+    }
+    files.sort_by_key(|(ts, _)| *ts);
+    let remove_count = files.len().saturating_sub(MOBILE_THUMB_MAX_FILES);
+    for (_, path) in files.into_iter().take(remove_count) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+/// 构造 64 KB 分块异步流式文件响应体，循环读取至满块或真正文件结束（`Ok(0)`）并对中断重试，彻底杜绝短读截断与缓存淘汰断流
+fn stream_file_body(file: fs::File) -> Body {
+    let stream = futures_util::stream::unfold(Some(file), |state| async move {
+        let mut f = state?;
+        let read_res = tokio::task::spawn_blocking(
+            move || -> std::io::Result<(Vec<u8>, fs::File, bool)> {
+                let mut buf = vec![0u8; ATTACHMENT_STREAM_CHUNK_BYTES];
+                let mut filled = 0usize;
+                let mut eof = false;
+                while filled < ATTACHMENT_STREAM_CHUNK_BYTES {
+                    match f.read(&mut buf[filled..]) {
+                        Ok(0) => {
+                            eof = true;
+                            break;
+                        }
+                        Ok(n) => {
+                            filled += n;
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(err) => return Err(err),
+                    }
+                }
+                buf.truncate(filled);
+                Ok((buf, f, eof))
+            },
+        )
+        .await;
+
+        match read_res {
+            Ok(Ok((chunk, f, eof))) if !chunk.is_empty() => {
+                let next = if eof { None } else { Some(f) };
+                Some((Ok::<Vec<u8>, std::io::Error>(chunk), next))
+            }
+            Ok(Ok(_)) => None,
+            Ok(Err(err)) => Some((Err(err), None)),
+            Err(join_err) => Some((
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    join_err.to_string(),
+                )),
+                None,
+            )),
+        }
+    });
+    Body::from_stream(stream)
+}
+
+/// 响应移动端附件读取请求：优先校验会话与弱 ETag 304 协商缓存，支持 `?thumb=1` 缩略图与 64 KB 流式发送并严守安全白名单
 async fn api_read_attachment(
     State(ctx): State<Arc<MobileHttpContext>>,
     headers: HeaderMap,
     AxumPath(filename): AxumPath<String>,
+    Query(query): Query<AttachmentReadQuery>,
 ) -> Response {
     if let Err(code) = ctx.verify_session(&headers) {
         return json_error(code, "会话未授权或已失效");
     }
+    let want_thumb = matches!(query.thumb.as_deref(), Some("1") | Some("true"));
+    let if_none_match = headers
+        .get(IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
     let dir = (ctx.data_dir)();
-    let rel = format!("attachments/{filename}");
-    let full = match resolve_attachment_path(&dir, &rel) {
-        Ok(p) => p,
-        Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
-    };
-    if !full.is_file() {
-        return json_error(StatusCode::NOT_FOUND, "附件不存在");
-    }
-    let bytes = match fs::read(&full) {
-        Ok(b) => b,
-        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("读取附件失败: {e}")),
-    };
-    let ext = full.extension().and_then(|e| e.to_str()).unwrap_or("");
-    let inferred_mime = infer_mime_type(ext);
-    let is_inline_safe = INLINE_SAFE_ATTACHMENT_MIMES
-        .iter()
-        .any(|m| inferred_mime.eq_ignore_ascii_case(m));
-    let final_mime = if is_inline_safe {
-        inferred_mime.as_str()
-    } else {
-        "application/octet-stream"
-    };
-    let disposition = if is_inline_safe {
-        "inline".to_string()
-    } else {
-        build_attachment_content_disposition(&filename)
-    };
+    let thumb_dir = ctx.thumb_cache_dir.clone();
+    let filename_for_meta = filename.clone();
 
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(CONTENT_TYPE, final_mime)
-        .header("content-disposition", disposition)
-        .header("content-security-policy", "default-src 'none'; sandbox")
-        .header(CACHE_CONTROL, "private, max-age=3600")
-        .header("x-content-type-options", "nosniff")
-        .body(Body::from(bytes))
-        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    enum AttachmentResolveOutcome {
+        NotModified { etag: String },
+        Stream {
+            file: fs::File,
+            serve_len: u64,
+            final_mime: String,
+            disposition: String,
+            etag: String,
+            cache_control: &'static str,
+        },
+    }
+
+    let resolved = tokio::task::spawn_blocking(
+        move || -> Result<AttachmentResolveOutcome, (StatusCode, String)> {
+            let rel = format!("attachments/{filename_for_meta}");
+            let full = resolve_attachment_path(&dir, &rel)
+                .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+            if !full.is_file() {
+                return Err((StatusCode::NOT_FOUND, "附件不存在".to_string()));
+            }
+            let meta = fs::metadata(&full)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("读取附件元数据失败: {e}")))?;
+            let src_len = meta.len();
+            let src_mtime_ms = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+
+            let ext = full.extension().and_then(|e| e.to_str()).unwrap_or("");
+            let inferred_mime = infer_mime_type(ext);
+            let is_inline_safe = INLINE_SAFE_ATTACHMENT_MIMES
+                .iter()
+                .any(|m| inferred_mime.eq_ignore_ascii_case(m));
+
+            // 先基于源文件指纹与请求变体判定 ETag 304，避免 <= 480px 小图每次协商都重复读盘解码
+            let variant_tag = if is_inline_safe && want_thumb { "t" } else { "o" };
+            let etag = format!("W/\"{src_len}-{src_mtime_ms}-{variant_tag}\"");
+            if let Some(ref inm) = if_none_match {
+                if etag_matches(inm, &etag) {
+                    return Ok(AttachmentResolveOutcome::NotModified { etag });
+                }
+            }
+
+            let (serve_path, final_mime) = if is_inline_safe && want_thumb {
+                if let Some((thumb_path, thumb_mime)) = resolve_or_build_mobile_thumb(
+                    &full,
+                    &thumb_dir,
+                    &filename_for_meta,
+                    src_len,
+                    src_mtime_ms,
+                    &inferred_mime,
+                ) {
+                    (thumb_path, thumb_mime.to_string())
+                } else {
+                    (full.clone(), inferred_mime.clone())
+                }
+            } else if is_inline_safe {
+                (full.clone(), inferred_mime.clone())
+            } else {
+                (full.clone(), "application/octet-stream".to_string())
+            };
+
+            // 打开最终文件句柄并直接从该句柄取精确字节数；若缩略图刚被并发淘汰则无缝回退打开原文件且不以 `-t` 长期缓存
+            let (file, final_mime, final_etag, cache_control) = match fs::File::open(&serve_path) {
+                Ok(f) => (f, final_mime, etag, "private, max-age=3600"),
+                Err(_) if serve_path != full => {
+                    let f = fs::File::open(&full)
+                        .map_err(|e| (StatusCode::NOT_FOUND, format!("读取附件失败: {e}")))?;
+                    let fallback_mime = if is_inline_safe {
+                        inferred_mime
+                    } else {
+                        "application/octet-stream".to_string()
+                    };
+                    let orig_etag = format!("W/\"{src_len}-{src_mtime_ms}-o\"");
+                    (f, fallback_mime, orig_etag, "no-store")
+                }
+                Err(e) => {
+                    return Err((StatusCode::NOT_FOUND, format!("读取附件失败: {e}")));
+                }
+            };
+            let serve_len = file
+                .metadata()
+                .map(|m| m.len())
+                .unwrap_or(src_len);
+
+            let disposition = if is_inline_safe {
+                "inline".to_string()
+            } else {
+                build_attachment_content_disposition(&filename_for_meta)
+            };
+            Ok(AttachmentResolveOutcome::Stream {
+                file,
+                serve_len,
+                final_mime,
+                disposition,
+                etag: final_etag,
+                cache_control,
+            })
+        },
+    )
+    .await;
+
+    match resolved {
+        Ok(Ok(AttachmentResolveOutcome::NotModified { etag })) => Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(ETAG, etag)
+            .header(CACHE_CONTROL, "private, max-age=3600")
+            .header("content-security-policy", "default-src 'none'; sandbox")
+            .header("x-content-type-options", "nosniff")
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        Ok(Ok(AttachmentResolveOutcome::Stream {
+            file,
+            serve_len,
+            final_mime,
+            disposition,
+            etag,
+            cache_control,
+        })) => Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, final_mime)
+            .header(CONTENT_LENGTH, serve_len.to_string())
+            .header(ETAG, etag)
+            .header("content-disposition", disposition)
+            .header("content-security-policy", "default-src 'none'; sandbox")
+            .header(CACHE_CONTROL, cache_control)
+            .header("x-content-type-options", "nosniff")
+            .body(stream_file_body(file))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        Ok(Err((code, msg))) => json_error(code, msg),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("读取附件失败: {e}")),
+    }
 }
 
 async fn api_upload_attachment(
@@ -2389,9 +3003,14 @@ async fn api_upload_attachment(
     };
 
     let dir = (ctx.data_dir)();
-    let stored = match save_attachment_bytes(&dir, &final_name, &mime_type, &bytes) {
-        Ok(meta) => meta,
-        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    let stored = match tokio::task::spawn_blocking(move || {
+        save_attachment_bytes(&dir, &final_name, &mime_type, &bytes)
+    })
+    .await
+    {
+        Ok(Ok(meta)) => meta,
+        Ok(Err(e)) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("保存附件失败: {e}")),
     };
 
     (
@@ -2462,6 +3081,8 @@ mod tests {
             on_status_change: Arc::new(|_| {}),
             sse_tx,
             sse_stop_tx,
+            gzip_cache: Mutex::new(HashMap::new()),
+            thumb_cache_dir: tmp.path().join("mobile-thumbs"),
         });
         (ctx, token)
     }

@@ -470,16 +470,21 @@ export const ScreenshotOverlayWindow: React.FC = () => {
     window.getSelection()?.removeAllRanges();
   }, []);
 
+  /** 清空并收缩截图画布宽高至 0×0，主动释放 4K/5K GPU 后备显存 */
   const clearDisplayCanvas = useCallback(() => {
     const bg = bgCanvasRef.current;
     if (bg) {
       const bctx = bg.getContext('2d');
       bctx?.clearRect(0, 0, bg.width, bg.height);
+      bg.width = 0;
+      bg.height = 0;
     }
     const canvas = canvasRef.current;
     if (canvas) {
       const ctx = canvas.getContext('2d');
       ctx?.clearRect(0, 0, canvas.width, canvas.height);
+      canvas.width = 0;
+      canvas.height = 0;
     }
     sourceRgbaRef.current = null;
   }, []);

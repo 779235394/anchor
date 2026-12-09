@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import {
   Camera,
   Check,
@@ -35,7 +36,7 @@ import {
   isClipboardAssetCached,
 } from '@/services/clipboard';
 import { screenshotApi } from '@/services/screenshot';
-import { isMacPlatform, storageApi } from '@/services/storage';
+import { isMacPlatform, isTauriRuntime, storageApi } from '@/services/storage';
 
 const CARD_WIDTH = 200;
 const CARD_HEIGHT = 204;
@@ -74,6 +75,7 @@ export const ClipboardClotheslineWindow: React.FC = () => {
   const [assetUrls, setAssetUrls] = useState<Record<string, string>>({});
   const [previewItem, setPreviewItem] = useState<ClipboardItem | null>(null);
   const [previewFullUrl, setPreviewFullUrl] = useState<string | null>(null);
+  const [previewFullText, setPreviewFullText] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [editingTitle, setEditingTitle] = useState<{ id: string; value: string } | null>(null);
   const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
@@ -83,6 +85,7 @@ export const ClipboardClotheslineWindow: React.FC = () => {
     typeof window !== 'undefined' ? Math.max(window.innerWidth, 640) : 1280,
   );
   const [entered, setEntered] = useState(true);
+  const [scrollBucket, setScrollBucket] = useState(0);
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -91,11 +94,20 @@ export const ClipboardClotheslineWindow: React.FC = () => {
   const renameComposingRef = useRef(false);
   const blurReleaseTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const nowTickTimerRef = useRef<number | null>(null);
+  const visibleRef = useRef<boolean>(!isTauriRuntime());
+  const visibilityEventSeenRef = useRef<boolean>(false);
+  const dirtyWhileHiddenRef = useRef<boolean>(false);
+  const hasLoadedOnceRef = useRef<boolean>(false);
 
-  // Smooth physics state (updated in rAF, never triggers React re-renders per frame)
+  // 悬链线平滑物理状态（仅在需求驱动 rAF 中直接更新 DOM，不触发 React 逐帧重渲染）
   const scrollXRef = useRef(0);
   const targetScrollXRef = useRef(0);
   const swayRef = useRef(0);
+  const scrollBucketRef = useRef(0);
+  const rafIdRef = useRef(0);
+  const stageWidthRef = useRef(stageWidth);
+  stageWidthRef.current = stageWidth;
   const draggingRef = useRef({ active: false, moved: false, startX: 0, startScroll: 0 });
   const cardWrapperRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const cardBodyRefs = useRef<Map<string, HTMLDivElement>>(new Map());
@@ -127,25 +139,138 @@ export const ClipboardClotheslineWindow: React.FC = () => {
   hoveredIdRef.current = hoveredId;
   selectedIdRef.current = selectedId;
 
+  // 水平视口切片区间：只挂载视口内与左右各 4 张缓冲卡片；当列表缩短时同步把起始桶夹紧到合法区间避免白屏断层
+  const { sliceStart, sliceEnd, visibleSlice } = useMemo(() => {
+    const visibleSlots = Math.ceil(stageWidth / CARD_STEP) + 2;
+    const overscan = 4;
+    const maxValidBucket = Math.max(0, filteredItems.length - 1);
+    const clampedBucket = Math.min(scrollBucket, maxValidBucket);
+    const start = Math.max(0, clampedBucket - overscan);
+    const end = Math.min(filteredItems.length, clampedBucket + visibleSlots + overscan);
+    return {
+      sliceStart: start,
+      sliceEnd: end,
+      visibleSlice: filteredItems.slice(start, end),
+    };
+  }, [filteredItems, scrollBucket, stageWidth]);
+
   const getMaxScroll = useCallback((count: number, w: number) => {
     const total = count * CARD_STEP + 96;
     return Math.max(0, total - w);
   }, []);
+
+  /** 停止相对时间定时刷新（窗口隐藏时调用以实现零后台空转） */
+  const stopNowTicker = useCallback(() => {
+    if (nowTickTimerRef.current !== null) {
+      window.clearInterval(nowTickTimerRef.current);
+      nowTickTimerRef.current = null;
+    }
+  }, []);
+
+  /** 启动 30 秒相对时间刷新定时器（仅在浮窗可见期间运行） */
+  const startNowTicker = useCallback(() => {
+    if (nowTickTimerRef.current !== null) return;
+    nowTickTimerRef.current = window.setInterval(() => {
+      if (visibleRef.current) {
+        setNowMs(Date.now());
+      }
+    }, 30_000);
+  }, []);
+
+  /** 立即取消正在运行的 rAF 物理动画循环 */
+  const stopLoop = useCallback(() => {
+    if (rafIdRef.current !== 0) {
+      cancelAnimationFrame(rafIdRef.current);
+      rafIdRef.current = 0;
+    }
+  }, []);
+
+  /** 执行单帧悬链线物理定位并在静止或隐藏时自动停帧 */
+  const paintCardsFrame = useCallback(() => {
+    const W = Math.max(stageRef.current?.clientWidth || 0, window.innerWidth || stageWidthRef.current);
+    const list = filteredRef.current;
+    const prev = scrollXRef.current;
+    const diff = targetScrollXRef.current - prev;
+    scrollXRef.current = Math.abs(diff) < 0.08 ? targetScrollXRef.current : prev + diff * 0.17;
+    const delta = scrollXRef.current - prev;
+    const targetSway = Math.max(-7, Math.min(7, -delta * 0.42));
+    swayRef.current += (targetSway - swayRef.current) * 0.18;
+
+    const nextBucket = Math.max(0, Math.floor(scrollXRef.current / CARD_STEP));
+    if (nextBucket !== scrollBucketRef.current) {
+      scrollBucketRef.current = nextBucket;
+      setScrollBucket(nextBucket);
+    }
+
+    const totalContentW = list.length * CARD_STEP - CARD_GAP;
+    const startX = totalContentW < W - 96 ? (W - totalContentW) / 2 : 52;
+
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i];
+      const wrap = cardWrapperRefs.current.get(item.id);
+      const body = cardBodyRefs.current.get(item.id);
+      if (!wrap || !body) continue;
+
+      const centerX = startX + i * CARD_STEP + CARD_WIDTH / 2 - scrollXRef.current;
+      const pt = evaluateCatenaryPoint(centerX, W);
+      const isHovered = hoveredIdRef.current === item.id;
+      const isSelected = selectedIdRef.current === item.id;
+
+      const angle = isHovered ? 0 : pt.tiltDeg + swayRef.current * 0.78;
+      const scale = isHovered ? 1.045 : 1;
+      const liftY = isHovered ? -5 : 0;
+
+      wrap.style.transform = `translate3d(${(centerX - CARD_WIDTH / 2).toFixed(1)}px, ${(pt.y + liftY).toFixed(1)}px, 0)`;
+      let zIndexStr = String(10 + (i % 10));
+      if (isHovered) zIndexStr = '35';
+      else if (isSelected) zIndexStr = '24';
+      wrap.style.zIndex = zIndexStr;
+      wrap.style.opacity = centerX < -90 || centerX > W + 90 ? '0' : '1';
+      body.style.transform = `rotate(${angle.toFixed(2)}deg) scale(${scale.toFixed(3)})`;
+    }
+
+    const settled =
+      Math.abs(targetScrollXRef.current - scrollXRef.current) < 0.08 &&
+      Math.abs(swayRef.current) < 0.03 &&
+      !draggingRef.current.active;
+    if (settled) {
+      scrollXRef.current = targetScrollXRef.current;
+      swayRef.current = 0;
+    }
+    return !settled;
+  }, []);
+
+  /** 幂等唤醒需求驱动的 rAF 动画循环（隐藏态直接忽略，静止后自动停帧） */
+  const wakeLoop = useCallback(() => {
+    if (!visibleRef.current || rafIdRef.current !== 0) return;
+    const tick = () => {
+      rafIdRef.current = 0;
+      if (!visibleRef.current) return;
+      const shouldContinue = paintCardsFrame();
+      if (shouldContinue && visibleRef.current) {
+        rafIdRef.current = requestAnimationFrame(tick);
+      }
+    };
+    rafIdRef.current = requestAnimationFrame(tick);
+  }, [paintCardsFrame]);
 
   const refreshItems = useCallback(async () => {
     const [list, stats] = await Promise.all([
       clipboardApi.listItems(),
       clipboardApi.getStats(),
     ]);
+    hasLoadedOnceRef.current = true;
+    dirtyWhileHiddenRef.current = false;
     setItems(list);
     setPaused(stats.paused);
     setNowMs(Date.now());
   }, []);
 
-  // Load initial preferences & subscribe to events
+  // 加载初始配置并订阅后端窗口事件（预热隐藏态零空转、零多余拉取，同时严防异步竞态与监听泄漏）
   useEffect(() => {
     let disposed = false;
     let unlistenShown: (() => void) | null = null;
+    let unlistenHidden: (() => void) | null = null;
     let unlistenUpdated: (() => void) | null = null;
     let unlistenPrefs: (() => void) | null = null;
 
@@ -154,12 +279,40 @@ export const ClipboardClotheslineWindow: React.FC = () => {
       setLang(cfg.lang);
       setIsDark(applyThemeToDocument(cfg.theme, cfg.accent));
     });
-    void refreshItems();
+
+    // 探测当前窗口初始可见性：若期间已收到 shown/hidden 事件则不再用过期探测结果覆写
+    if (isTauriRuntime()) {
+      void getCurrentWebviewWindow()
+        .isVisible()
+        .then((vis) => {
+          if (disposed || visibilityEventSeenRef.current) return;
+          visibleRef.current = vis;
+          if (vis) {
+            startNowTicker();
+            void refreshItems().then(() => {
+              if (!disposed) wakeLoop();
+            });
+          }
+        })
+        .catch(() => {
+          if (disposed || visibilityEventSeenRef.current) return;
+          visibleRef.current = false;
+        });
+    } else {
+      visibleRef.current = true;
+      startNowTicker();
+      void refreshItems().then(() => {
+        if (!disposed) wakeLoop();
+      });
+    }
 
     clipboardApi.onShown((payload) => {
       if (disposed) return;
+      visibilityEventSeenRef.current = true;
+      visibleRef.current = true;
       setPaused(payload.paused);
       setPreviewItem(null);
+      setPreviewFullText(null);
       setContextMenu(null);
       setEditingTitle(null);
       setClearConfirmOpen(false);
@@ -168,33 +321,83 @@ export const ClipboardClotheslineWindow: React.FC = () => {
       setFilter('all');
       scrollXRef.current = 0;
       targetScrollXRef.current = 0;
+      scrollBucketRef.current = 0;
+      setScrollBucket(0);
       swayRef.current = 5.5;
+      startNowTicker();
       // Sync live full-monitor width right after macOS/Windows resizes the panel
       syncStageWidth();
       setEntered(false);
       requestAnimationFrame(() => {
         syncStageWidth();
         setEntered(true);
+        wakeLoop();
       });
       window.setTimeout(() => {
         syncStageWidth();
         searchInputRef.current?.focus();
+        wakeLoop();
       }, 50);
-      void refreshItems();
+      if (!hasLoadedOnceRef.current || dirtyWhileHiddenRef.current) {
+        void refreshItems().then(() => {
+          if (!disposed) wakeLoop();
+        });
+      } else {
+        setNowMs(Date.now());
+      }
     }).then((fn) => {
+      if (disposed) {
+        fn();
+        return;
+      }
       unlistenShown = fn;
+    });
+
+    clipboardApi.onHidden(() => {
+      if (disposed) return;
+      visibilityEventSeenRef.current = true;
+      visibleRef.current = false;
+      stopLoop();
+      stopNowTicker();
+      setPreviewItem(null);
+      setPreviewFullText(null);
+      setContextMenu(null);
+      setEditingTitle(null);
+      setClearConfirmOpen(false);
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+        return;
+      }
+      unlistenHidden = fn;
     });
 
     clipboardApi.onUpdated((stats) => {
       if (disposed) return;
       setPaused(stats.paused);
+      if (!visibleRef.current) {
+        // 隐藏期间仅记录脏标，待下次呼出时合并拉取，杜绝后台每次复制触发无效 IPC 与重绘
+        dirtyWhileHiddenRef.current = true;
+        return;
+      }
       void clipboardApi.listItems().then((list) => {
-        if (!disposed) {
-          setItems(list);
-          setNowMs(Date.now());
+        if (disposed) return;
+        if (!visibleRef.current) {
+          // 请求返回前窗口恰好隐藏，置脏标确保下次呼出补拉最新列表不丢条目
+          dirtyWhileHiddenRef.current = true;
+          return;
         }
+        hasLoadedOnceRef.current = true;
+        dirtyWhileHiddenRef.current = false;
+        setItems(list);
+        setNowMs(Date.now());
+        wakeLoop();
       });
     }).then((fn) => {
+      if (disposed) {
+        fn();
+        return;
+      }
       unlistenUpdated = fn;
     });
 
@@ -203,18 +406,23 @@ export const ClipboardClotheslineWindow: React.FC = () => {
       setLang(prefs.lang);
       setIsDark(applyThemeToDocument(prefs.theme, prefs.accent));
     }).then((fn) => {
+      if (disposed) {
+        fn();
+        return;
+      }
       unlistenPrefs = fn;
     });
 
-    const tick = window.setInterval(() => setNowMs(Date.now()), 30_000);
     return () => {
       disposed = true;
-      window.clearInterval(tick);
+      stopLoop();
+      stopNowTicker();
       unlistenShown?.();
+      unlistenHidden?.();
       unlistenUpdated?.();
       unlistenPrefs?.();
     };
-  }, [refreshItems, syncStageWidth]);
+  }, [refreshItems, startNowTicker, stopLoop, stopNowTicker, syncStageWidth, wakeLoop]);
 
   // Suppress blur-hide using a primitive boolean so typing in `editingTitle` NEVER flaps
   // `setBlurSuppressed(false -> true)` per keystroke, with a brief grace period on release.
@@ -240,10 +448,16 @@ export const ClipboardClotheslineWindow: React.FC = () => {
     };
   }, [isBlurSuppressed]);
 
-  // Keep selectedId valid whenever filteredItems change
+  // 筛选结果变化时保持选中项有效，并同步夹紧当前与目标滚动偏移及视口桶，避免列表骤减产生白屏断层
   useEffect(() => {
     if (filteredItems.length === 0) {
       setSelectedId(null);
+      scrollXRef.current = 0;
+      targetScrollXRef.current = 0;
+      if (scrollBucketRef.current !== 0) {
+        scrollBucketRef.current = 0;
+        setScrollBucket(0);
+      }
       return;
     }
     if (!selectedId || !filteredItems.some((it) => it.id === selectedId)) {
@@ -251,7 +465,16 @@ export const ClipboardClotheslineWindow: React.FC = () => {
     }
     const maxS = getMaxScroll(filteredItems.length, stageWidth);
     targetScrollXRef.current = Math.max(0, Math.min(maxS, targetScrollXRef.current));
-  }, [filteredItems, selectedId, stageWidth, getMaxScroll]);
+    if (scrollXRef.current > maxS) {
+      scrollXRef.current = maxS;
+      const nextBucket = Math.max(0, Math.floor(scrollXRef.current / CARD_STEP));
+      if (nextBucket !== scrollBucketRef.current) {
+        scrollBucketRef.current = nextBucket;
+        setScrollBucket(nextBucket);
+      }
+    }
+    wakeLoop();
+  }, [filteredItems, selectedId, stageWidth, getMaxScroll, wakeLoop]);
 
   const assetUrlsRef = useRef<Record<string, string>>(assetUrls);
   assetUrlsRef.current = assetUrls;
@@ -283,6 +506,7 @@ export const ClipboardClotheslineWindow: React.FC = () => {
     const winStart = Math.max(0, centerIdx - 20);
     const winEnd = Math.min(filteredItems.length, centerIdx + 28);
     const candidates = [
+      ...filteredItems.slice(sliceStart, sliceEnd),
       ...filteredItems.slice(winStart, winEnd),
       ...filteredItems.slice(0, 16),
     ];
@@ -326,22 +550,58 @@ export const ClipboardClotheslineWindow: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [filteredItems, selectedId]);
+  }, [filteredItems, selectedId, sliceStart, sliceEnd]);
 
-  // Load full-resolution PNG when inline preview opens on an image
+  // 预览弹窗打开时按需加载原图或超过 16 KB 的外置完整文本（仅依赖条目标识与路径，避免收藏或重命名引起闪烁重拉）
+  const previewItemId = previewItem?.id ?? null;
+  const previewItemKind = previewItem?.kind ?? null;
+  const previewImageRelPath = previewItem?.imageRelPath ?? null;
+  const previewTextRelPath = previewItem?.textRelPath ?? null;
   useEffect(() => {
     let cancelled = false;
-    if (!previewItem || previewItem.kind !== 'image' || !previewItem.imageRelPath) {
+    if (!previewItemId || !previewItemKind) {
       setPreviewFullUrl(null);
+      setPreviewFullText(null);
       return;
     }
-    clipboardApi.readAssetUrl(previewItem.imageRelPath).then((url) => {
-      if (!cancelled) setPreviewFullUrl(url);
-    });
+    if (previewItemKind === 'image') {
+      setPreviewFullText(null);
+      if (!previewImageRelPath) {
+        setPreviewFullUrl(null);
+        return;
+      }
+      clipboardApi.readAssetUrl(previewImageRelPath).then((url) => {
+        if (!cancelled) setPreviewFullUrl(url);
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+    setPreviewFullUrl(null);
+    if (!previewTextRelPath) {
+      setPreviewFullText(null);
+      return;
+    }
+    setPreviewFullText(null);
+    clipboardApi
+      .readItemText(previewItemId)
+      .then((fullText) => {
+        if (!cancelled) setPreviewFullText(fullText);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          showToast(
+            isEn
+              ? 'Full text cache file is missing; showing truncated preview only.'
+              : '原文本缓存文件已丢失，当前仅展示前 2000 字预览',
+            3200,
+          );
+        }
+      });
     return () => {
       cancelled = true;
     };
-  }, [previewItem]);
+  }, [previewItemId, previewItemKind, previewImageRelPath, previewTextRelPath, isEn, showToast]);
 
   // Permanent ResizeObserver + window resize listener on the stable (never-remounted) stageRef
   useEffect(() => {
@@ -356,57 +616,31 @@ export const ClipboardClotheslineWindow: React.FC = () => {
     };
   }, [syncStageWidth]);
 
-  // 60fps catenary riding & damped pendulum sway animation loop
-  useEffect(() => {
-    let rafId = 0;
-    const loop = () => {
-      const W = Math.max(stageRef.current?.clientWidth || 0, window.innerWidth || stageWidth);
-      const list = filteredRef.current;
-      const prev = scrollXRef.current;
-      const diff = targetScrollXRef.current - prev;
-      scrollXRef.current = Math.abs(diff) < 0.08 ? targetScrollXRef.current : prev + diff * 0.17;
-      const delta = scrollXRef.current - prev;
-      const targetSway = Math.max(-7, Math.min(7, -delta * 0.42));
-      swayRef.current += (targetSway - swayRef.current) * 0.18;
-
-      const totalContentW = list.length * CARD_STEP - CARD_GAP;
-      const startX = totalContentW < W - 96 ? (W - totalContentW) / 2 : 52;
-
-      for (let i = 0; i < list.length; i++) {
-        const item = list[i];
-        const wrap = cardWrapperRefs.current.get(item.id);
-        const body = cardBodyRefs.current.get(item.id);
-        if (!wrap || !body) continue;
-
-        const centerX = startX + i * CARD_STEP + CARD_WIDTH / 2 - scrollXRef.current;
-        const pt = evaluateCatenaryPoint(centerX, W);
-        const isHovered = hoveredIdRef.current === item.id;
-        const isSelected = selectedIdRef.current === item.id;
-
-        const angle = isHovered ? 0 : pt.tiltDeg + swayRef.current * 0.78;
-        const scale = isHovered ? 1.045 : 1;
-        const liftY = isHovered ? -5 : 0;
-
-        wrap.style.transform = `translate3d(${(centerX - CARD_WIDTH / 2).toFixed(1)}px, ${(pt.y + liftY).toFixed(1)}px, 0)`;
-        wrap.style.zIndex = isHovered ? '35' : isSelected ? '24' : String(10 + (i % 10));
-        wrap.style.opacity = centerX < -90 || centerX > W + 90 ? '0' : '1';
-        body.style.transform = `rotate(${angle.toFixed(2)}deg) scale(${scale.toFixed(3)})`;
-      }
-
-      rafId = requestAnimationFrame(loop);
-    };
-    rafId = requestAnimationFrame(loop);
-    return () => cancelAnimationFrame(rafId);
-  }, [stageWidth]);
+  // 切片区间、卡片数据、悬停或选中变化时立即同步新挂载卡片位置并按需唤醒一帧绘制
+  useLayoutEffect(() => {
+    if (!visibleRef.current) return;
+    paintCardsFrame();
+    wakeLoop();
+  }, [visibleSlice, hoveredId, selectedId, stageWidth, paintCardsFrame, wakeLoop]);
 
   const centerCardByIndex = useCallback(
-    (idx: number, count: number) => {
+    (idx: number, count: number, snapBucket = false) => {
       const W = Math.max(stageRef.current?.clientWidth || 0, window.innerWidth || stageWidth);
       const maxS = getMaxScroll(count, W);
       const desired = idx * CARD_STEP + CARD_WIDTH / 2 + 52 - W / 2;
-      targetScrollXRef.current = Math.max(0, Math.min(maxS, desired));
+      const clamped = Math.max(0, Math.min(maxS, desired));
+      targetScrollXRef.current = clamped;
+      if (snapBucket) {
+        scrollXRef.current = clamped;
+        const nextBucket = Math.max(0, Math.floor(clamped / CARD_STEP));
+        if (nextBucket !== scrollBucketRef.current) {
+          scrollBucketRef.current = nextBucket;
+          setScrollBucket(nextBucket);
+        }
+      }
+      wakeLoop();
     },
-    [stageWidth, getMaxScroll],
+    [stageWidth, getMaxScroll, wakeLoop],
   );
 
   // Actions
@@ -489,7 +723,7 @@ export const ClipboardClotheslineWindow: React.FC = () => {
       setSelectedId(item.id);
       const idx = filteredRef.current.findIndex((it) => it.id === item.id);
       if (idx >= 0) {
-        centerCardByIndex(idx, filteredRef.current.length);
+        centerCardByIndex(idx, filteredRef.current.length, true);
       }
       renameComposingRef.current = false;
       setEditingTitle({ id: item.id, value: item.title ?? '' });
@@ -694,8 +928,9 @@ export const ClipboardClotheslineWindow: React.FC = () => {
       const maxS = getMaxScroll(filteredRef.current.length, W);
       const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
       targetScrollXRef.current = Math.max(0, Math.min(maxS, targetScrollXRef.current + delta * 1.1));
+      wakeLoop();
     },
-    [previewItem, clearConfirmOpen, stageWidth, getMaxScroll],
+    [previewItem, clearConfirmOpen, stageWidth, getMaxScroll, wakeLoop],
   );
 
   const handlePointerDown = useCallback((e: React.PointerEvent) => {
@@ -723,10 +958,12 @@ export const ClipboardClotheslineWindow: React.FC = () => {
         0,
         Math.min(maxS, draggingRef.current.startScroll - dx),
       );
+      wakeLoop();
     };
     const onUp = () => {
       if (!draggingRef.current.active) return;
       draggingRef.current.active = false;
+      wakeLoop();
       window.setTimeout(() => {
         draggingRef.current.moved = false;
       }, 30);
@@ -737,7 +974,7 @@ export const ClipboardClotheslineWindow: React.FC = () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
     };
-  }, [stageWidth, getMaxScroll]);
+  }, [stageWidth, getMaxScroll, wakeLoop]);
 
   // Exact full-monitor SVG catenary rope geometry synced 1:1 with `evaluateCatenaryPoint`
   const ropePath = useMemo(() => {
@@ -823,7 +1060,13 @@ export const ClipboardClotheslineWindow: React.FC = () => {
                 value={query}
                 onChange={(e) => {
                   setQuery(e.target.value);
+                  scrollXRef.current = 0;
                   targetScrollXRef.current = 0;
+                  if (scrollBucketRef.current !== 0) {
+                    scrollBucketRef.current = 0;
+                    setScrollBucket(0);
+                  }
+                  wakeLoop();
                 }}
                 onCompositionStart={() => {
                   isComposingRef.current = true;
@@ -860,7 +1103,13 @@ export const ClipboardClotheslineWindow: React.FC = () => {
                     type="button"
                     onClick={() => {
                       setFilter(opt.key);
+                      scrollXRef.current = 0;
                       targetScrollXRef.current = 0;
+                      if (scrollBucketRef.current !== 0) {
+                        scrollBucketRef.current = 0;
+                        setScrollBucket(0);
+                      }
+                      wakeLoop();
                       searchInputRef.current?.focus();
                     }}
                     className="px-2.5 py-1 rounded-full font-medium transition-colors cursor-pointer"
@@ -976,9 +1225,10 @@ export const ClipboardClotheslineWindow: React.FC = () => {
           />
         </svg>
 
-        {/* Hanging Cards Layer */}
+        {/* 悬挂卡片层（围绕当前滚动桶进行水平视口切片渲染） */}
         <div className="absolute inset-0 z-20 overflow-hidden">
-          {filteredItems.map((item, idx) => {
+          {visibleSlice.map((item, localIdx) => {
+            const idx = sliceStart + localIdx;
             const isSelected = item.id === selectedId;
             const isImage = item.kind === 'image';
             const thumbUrl = item.thumbRelPath ? assetUrls[item.thumbRelPath] : undefined;
@@ -1389,6 +1639,7 @@ export const ClipboardClotheslineWindow: React.FC = () => {
               data-interactive
               onClick={() => {
                 targetScrollXRef.current = Math.max(0, targetScrollXRef.current - CARD_STEP * 1.5);
+                wakeLoop();
               }}
               className="absolute left-3 top-[170px] z-30 w-8 h-8 rounded-full border shadow-lg flex items-center justify-center cursor-pointer hover:scale-105 transition-transform"
               style={{
@@ -1405,6 +1656,7 @@ export const ClipboardClotheslineWindow: React.FC = () => {
               onClick={() => {
                 const maxS = getMaxScroll(filteredItems.length, stageWidth);
                 targetScrollXRef.current = Math.min(maxS, targetScrollXRef.current + CARD_STEP * 1.5);
+                wakeLoop();
               }}
               className="absolute right-3 top-[170px] z-30 w-8 h-8 rounded-full border shadow-lg flex items-center justify-center cursor-pointer hover:scale-105 transition-transform"
               style={{
@@ -1596,7 +1848,7 @@ export const ClipboardClotheslineWindow: React.FC = () => {
                   />
                 ) : (
                   <pre className="w-full h-full overflow-auto text-xs leading-relaxed font-mono whitespace-pre-wrap break-words m-0 p-1">
-                    {previewItem.text}
+                    {previewFullText ?? previewItem.text}
                   </pre>
                 )}
               </div>
@@ -1742,7 +1994,7 @@ export const ClipboardClotheslineWindow: React.FC = () => {
         {/* Subtle Bottom Toast */}
         {toast && (
           <div
-            className="pointer-events-none fixed bottom-2.5 left-1/2 -translate-x-1/2 z-50 px-3.5 py-1.5 rounded-full text-xs font-medium shadow-xl"
+            className="pointer-events-none fixed bottom-2.5 left-1/2 -translate-x-1/2 z-[60] px-3.5 py-1.5 rounded-full text-xs font-medium shadow-xl"
             style={{ background: 'rgba(15, 23, 42, 0.92)', color: '#ffffff' }}
           >
             {toast}

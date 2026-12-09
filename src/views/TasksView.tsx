@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import {
   CheckCircle2,
   ChevronDown,
@@ -9,7 +10,7 @@ import {
   Plus,
   Trash2,
 } from 'lucide-react';
-import { isActive, type Attachment, type Priority, type Project, type Task } from '@/domain/types';
+import { isActive, type Attachment, type Lang, type Priority, type Project, type Task } from '@/domain/types';
 import { buildTaskFieldsFromContent, getTaskDisplayTitle } from '@/domain/taskContent';
 import { getProjectColorMeta } from '@/domain/projectColor';
 import {
@@ -25,6 +26,7 @@ import { getDict, taskStatusLabel } from '@/i18n';
 import { formatTimeRange } from '@/domain/schedule';
 import { registerNativeDropZone } from '@/services/storage';
 import { useWorkbenchStore } from '@/store/workbenchStore';
+import { useProgressiveList } from '@/hooks/useProgressiveList';
 import { CircularCheck, PRIO_COLORS } from '@/components/CircularCheck';
 import { SegmentedControl } from '@/components/SegmentedControl';
 import { EmptyState } from '@/components/EmptyState';
@@ -45,46 +47,66 @@ interface ProjectTaskGroup {
   key: string; // project.id or '__none'
   project: Project | null;
   tasks: Task[];
+  totalCount: number;
+  openCount: number;
 }
 
-export function TasksView() {
-  const {
-    config,
-    data,
-    gitStatus,
-    inspector,
-    setView,
-    openInspector,
-    taskProjectFilter,
-    setTaskProjectFilter,
-    addTask,
-    toggleTask,
-    postponeTask,
-    postponeAllOverdue,
-    deleteTask,
-    addAttachment,
-    pushToast,
-  } = useWorkbenchStore();
+interface TaskQuickAddCardProps {
+  lang: Lang;
+  defaultDue: string;
+  projectFilter: string;
+  activeProjects: Project[];
+  onSubmitTask: (input: {
+    title: string;
+    note: string;
+    prio: Priority;
+    due: string;
+    projectId: string;
+    attachments: Attachment[];
+  }) => void;
+  pushToast: (msg: string, tone?: 'ok' | 'err' | 'info') => void;
+}
 
-  const t = getDict(config.lang);
-  const today = todayStr();
-  const wEnd = weekEnd(today, 0);
-  const mEnd = monthEnd(today);
-
-  const [seg, setSeg] = useState<TaskSeg>('today');
+/**
+ * 顶部待办快速录入卡片：独立托管草稿内容、优先级、截止日期与附件拖放，
+ * 避免编辑器每次击键触发下方长任务列表整体重渲染。
+ */
+const TaskQuickAddCard = memo(function TaskQuickAddCard({
+  lang,
+  defaultDue,
+  projectFilter,
+  activeProjects,
+  onSubmitTask,
+  pushToast,
+}: TaskQuickAddCardProps) {
+  const t = getDict(lang);
   const [quickContent, setQuickContent] = useState('');
   const [quickAttachments, setQuickAttachments] = useState<Attachment[]>([]);
   const [quickDragOver, setQuickDragOver] = useState(false);
   const [quickPrio, setQuickPrio] = useState<Priority>(2);
-  const [quickDue, setQuickDue] = useState(today);
+  const [quickDue, setQuickDue] = useState(defaultDue);
   const [quickProjectId, setQuickProjectId] = useState('');
 
   const quickCardRef = useRef<HTMLDivElement | null>(null);
   const quickNoteRef = useRef<RichTextEditorHandle | null>(null);
 
-  const addDraftAttachment = (att: Attachment) => {
+  /** 向顶部快速录入草稿追加单条附件 */
+  const addDraftAttachment = useCallback((att: Attachment) => {
     setQuickAttachments((prev) => [...prev, att]);
-  };
+  }, []);
+
+  useEffect(() => {
+    setQuickDue(defaultDue);
+  }, [defaultDue]);
+
+  // 外部项目筛选切换时同步快速录入的目标项目
+  useEffect(() => {
+    if (projectFilter && projectFilter !== '__none') {
+      setQuickProjectId(projectFilter);
+    } else if (projectFilter === '__none') {
+      setQuickProjectId('');
+    }
+  }, [projectFilter]);
 
   useEffect(() => {
     return registerNativeDropZone({
@@ -101,35 +123,7 @@ export function TasksView() {
         );
       },
     });
-  }, [pushToast, t.attAdded, t.attLargeWarn]);
-
-  // Inline per-project quick add & collapse state
-  const [groupAddKey, setGroupAddKey] = useState<string | null>(null);
-  const [groupAddTitle, setGroupAddTitle] = useState('');
-  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
-
-  const [confirmRollAll, setConfirmRollAll] = useState(false);
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
-
-  const activeTasks = useMemo(() => data.tasks.filter(isActive), [data.tasks]);
-  const activeProjects = useMemo(() => data.projects.filter(isActive), [data.projects]);
-
-  const workspaceCompletelyEmpty = useMemo(
-    () =>
-      activeTasks.length === 0 &&
-      activeProjects.length === 0 &&
-      !data.notes.some(isActive),
-    [activeTasks.length, activeProjects.length, data.notes],
-  );
-
-  // Sync quick-add project when external filter changes
-  useEffect(() => {
-    if (taskProjectFilter && taskProjectFilter !== '__none') {
-      setQuickProjectId(taskProjectFilter);
-    } else if (taskProjectFilter === '__none') {
-      setQuickProjectId('');
-    }
-  }, [taskProjectFilter]);
+  }, [addDraftAttachment, pushToast, t.attAdded, t.attLargeWarn]);
 
   const prioLabels: Record<Priority, { short: string }> = {
     1: { short: t.prio1Short },
@@ -138,21 +132,459 @@ export function TasksView() {
     4: { short: t.prio4Short },
   };
 
+  /** 提交顶部快速录入的待办 */
+  const submitQuickTask = useCallback(
+    (e?: React.FormEvent) => {
+      e?.preventDefault();
+      const { title, note } = buildTaskFieldsFromContent(quickContent, quickAttachments, true);
+      if (!title && !note && quickAttachments.length === 0) return;
+      onSubmitTask({
+        title,
+        note,
+        prio: quickPrio,
+        due: quickDue,
+        projectId: quickProjectId,
+        attachments: quickAttachments,
+      });
+      setQuickContent('');
+      setQuickAttachments([]);
+    },
+    [onSubmitTask, quickAttachments, quickContent, quickDue, quickPrio, quickProjectId],
+  );
+
+  /** 循环切换待办优先级 P1 -> P4 */
+  const cyclePrio = useCallback(() => {
+    setQuickPrio((p) => ((p % 4) + 1) as Priority);
+  }, []);
+
+  return (
+    <div
+      ref={quickCardRef}
+      onDragOver={(e) => {
+        if (Array.from(e.dataTransfer.types).includes('Files')) {
+          e.preventDefault();
+          setQuickDragOver(true);
+        }
+      }}
+      onDragLeave={() => setQuickDragOver(false)}
+      onDrop={(e) => {
+        if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+          e.preventDefault();
+          setQuickDragOver(false);
+          void ingestBrowserFilesToAttachments(
+            e.dataTransfer.files,
+            addDraftAttachment,
+            pushToast,
+            t.attAdded,
+            t.attLargeWarn,
+          );
+        }
+      }}
+      onPaste={(e) => {
+        if (e.defaultPrevented) return;
+        interceptSmartPaste(
+          e,
+          addDraftAttachment,
+          pushToast,
+          t.attAdded,
+          t.attLargeWarn,
+        );
+      }}
+      className="ap-card ap-ease overflow-hidden"
+      style={{
+        borderColor: quickDragOver ? 'var(--accent)' : 'var(--hairline)',
+        boxShadow: quickDragOver
+          ? '0 0 0 3px var(--accent-soft), var(--shadow-card)'
+          : undefined,
+      }}
+    >
+      <form onSubmit={submitQuickTask}>
+        {/* Unified Single-Box Task Rich Editor (First line auto-derives display title) */}
+        <div className="px-3.5 py-2.5 space-y-2.5">
+          <RichTextEditor
+            id="quick-capture-input"
+            editorRef={quickNoteRef}
+            variant="plain"
+            showToolbar
+            value={quickContent}
+            onChange={setQuickContent}
+            placeholder={t.quickTaskNotePh}
+            minHeight={72}
+            maxHeight={190}
+            onSubmit={submitQuickTask}
+            onAddAttachment={addDraftAttachment}
+          />
+          {quickAttachments.length > 0 && (
+            <AttachmentPanel
+              compact
+              attachments={quickAttachments}
+              onAdd={addDraftAttachment}
+              onRemove={(attId) =>
+                setQuickAttachments((prev) => prev.filter((a) => a.id !== attId))
+              }
+            />
+          )}
+        </div>
+
+        {/* Clean Single-Row Controls Toolbar */}
+        <div
+          className="px-3 py-2 flex items-center justify-between gap-2"
+          style={{
+            background: 'color-mix(in srgb, var(--bg-subtle) 80%, transparent)',
+            borderTop: '1px solid var(--hairline-soft)',
+          }}
+        >
+          <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+            <button
+              type="button"
+              onClick={cyclePrio}
+              title={t.prioLabel}
+              className="px-2 py-1 rounded-[8px] text-[11.5px] font-medium inline-flex items-center gap-1.5 shrink-0 ap-ease"
+              style={{
+                background: PRIO_COLORS[quickPrio].soft,
+                color: PRIO_COLORS[quickPrio].color,
+              }}
+            >
+              <span
+                className="w-2 h-2 rounded-full"
+                style={{ background: PRIO_COLORS[quickPrio].color }}
+              />
+              {prioLabels[quickPrio].short}
+            </button>
+
+            <select
+              value={quickProjectId}
+              onChange={(e) => setQuickProjectId(e.target.value)}
+              aria-label={t.projectLabel}
+              className="ap-input py-1 pl-2.5 pr-7 text-[12px] max-w-[140px]"
+              style={{ backgroundColor: 'var(--bg-card)' }}
+            >
+              <option value="">{t.taskGroupUncategorized}</option>
+              {activeProjects.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+
+            <input
+              type="date"
+              value={quickDue}
+              onChange={(e) => setQuickDue(e.target.value)}
+              aria-label={t.dueDateLabel}
+              className="ap-input py-1 px-2 text-[12px] w-[124px]"
+              style={{ background: 'var(--bg-card)' }}
+            />
+          </div>
+
+          <button
+            type="submit"
+            disabled={!quickContent.trim() && quickAttachments.length === 0}
+            className="ap-btn ap-btn-primary ap-btn-sm disabled:opacity-45 shrink-0"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            {t.add}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+});
+
+interface TaskRowItemProps {
+  task: Task;
+  isLast: boolean;
+  selected: boolean;
+  today: string;
+  lang: Lang;
+  onSelect: (taskId: string) => void;
+  onToggle: (taskId: string) => void;
+  onPostpone: (taskId: string) => void;
+  onRequestDelete: (taskId: string) => void;
+}
+
+/** 计算待办行标题的展示文字颜色 */
+function resolveTaskTitleColor(done: boolean, overdue: boolean): string {
+  if (done) return 'var(--text-3)';
+  if (overdue) return 'var(--status-red)';
+  return 'var(--text-1)';
+}
+
+/** 计算待办日期胶囊的背景色与前景色 */
+function resolveTaskDateBadgeColors(done: boolean, overdue: boolean): { bg: string; color: string } {
+  if (done) {
+    return { bg: 'var(--bg-subtle)', color: 'var(--text-3)' };
+  }
+  if (overdue) {
+    return { bg: 'var(--status-red-soft)', color: 'var(--status-red)' };
+  }
+  return { bg: 'var(--bg-subtle)', color: 'var(--text-2)' };
+}
+
+/** 格式化待办日期或完成时间文案 */
+function formatTaskDateLabel(task: Task, lang: Lang, today: string): string {
+  if (task.done && task.doneAt) {
+    return formatClock(task.doneAt, lang, today);
+  }
+  if (task.startDate && task.due && task.startDate !== task.due) {
+    return `${task.startDate.slice(5).replace('-', '/')} → ${task.due.slice(5).replace('-', '/')}`;
+  }
+  return humanDate(task.due, lang, today);
+}
+
+/** 单条待办列表项（记忆化并启用内容可见性裁剪，减少长列表重排与重绘） */
+const TaskRowItem = memo(function TaskRowItem({
+  task,
+  isLast,
+  selected,
+  today,
+  lang,
+  onSelect,
+  onToggle,
+  onPostpone,
+  onRequestDelete,
+}: TaskRowItemProps) {
+  const t = getDict(lang);
+  const overdue = !task.done && !!task.due && task.due < today;
+  const dateColors = resolveTaskDateBadgeColors(task.done, overdue);
+  const dateLabel = formatTaskDateLabel(task, lang, today);
+  const timeSuffix = !task.done && task.startTime ? ` · ${formatTimeRange(task.startTime, task.endTime)}` : '';
+
+  return (
+    <div
+      onClick={() => onSelect(task.id)}
+      className={`ap-list-item-cv group flex items-start gap-3 px-4 py-3 cursor-pointer ap-ease ${
+        selected ? '' : 'hover:bg-[var(--bg-subtle)]'
+      }`}
+      style={{
+        background: selected
+          ? 'linear-gradient(90deg, color-mix(in srgb, var(--accent) 12%, transparent) 0%, color-mix(in srgb, var(--accent) 4%, transparent) 100%)'
+          : undefined,
+        boxShadow: selected ? 'inset 3px 0 0 var(--accent)' : 'none',
+        borderBottom: isLast ? 'none' : '1px solid var(--hairline-soft)',
+      }}
+    >
+      <div className="mt-0.5">
+        <CircularCheck
+          checked={task.done}
+          prio={task.prio}
+          onChange={() => onToggle(task.id)}
+          ariaLabel={t.markDone}
+        />
+      </div>
+
+      <div className="flex-1 min-w-0">
+        <div
+          className="text-[13.5px] font-medium leading-snug break-words"
+          style={{
+            color: resolveTaskTitleColor(task.done, overdue),
+            textDecoration: task.done ? 'line-through' : 'none',
+          }}
+        >
+          {getTaskDisplayTitle(task, lang)}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5 mt-1">
+          {!task.done && (task.status === 'doing' || task.status === 'confirm') && (
+            <span
+              className="ap-pill"
+              style={{
+                background: STATUS_COLORS[task.status].soft,
+                color: STATUS_COLORS[task.status].color,
+              }}
+            >
+              <span
+                className="w-1.5 h-1.5 rounded-full"
+                style={{ background: STATUS_COLORS[task.status].dot }}
+              />
+              {taskStatusLabel(task.status, lang)}
+            </span>
+          )}
+
+          {(task.due || task.doneAt) && (
+            <span
+              className="ap-pill"
+              style={{
+                background: dateColors.bg,
+                color: dateColors.color,
+              }}
+            >
+              {dateLabel}
+              {timeSuffix}
+            </span>
+          )}
+
+          {task.rolls > 0 && !task.done && (
+            <span
+              className="ap-pill"
+              style={{
+                background: 'var(--status-orange-soft)',
+                color: 'var(--status-orange)',
+              }}
+            >
+              {t.rollsBadge(task.rolls)}
+            </span>
+          )}
+
+          {task.carriedDate === today && !task.done && (
+            <span
+              className="ap-pill"
+              style={{
+                background: 'var(--bg-subtle)',
+                color: 'var(--text-3)',
+              }}
+            >
+              {t.carriedBadge}
+            </span>
+          )}
+
+          <AttachmentBadges attachments={task.attachments} />
+        </div>
+      </div>
+
+      <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 ap-ease shrink-0">
+        {!task.done && (
+          <button
+            type="button"
+            title={t.postponeTomorrow}
+            onClick={(e) => {
+              e.stopPropagation();
+              onPostpone(task.id);
+            }}
+            className="w-6 h-6 rounded-[6px] inline-flex items-center justify-center hover:bg-[var(--bg-subtle-hover)]"
+            style={{ color: 'var(--text-3)' }}
+          >
+            <FastForward className="w-3.5 h-3.5" />
+          </button>
+        )}
+        <button
+          type="button"
+          title={t.delete}
+          onClick={(e) => {
+            e.stopPropagation();
+            onRequestDelete(task.id);
+          }}
+          className="w-6 h-6 rounded-[6px] inline-flex items-center justify-center hover:bg-[var(--status-red-soft)]"
+          style={{ color: 'var(--text-3)' }}
+        >
+          <Trash2 className="w-3.5 h-3.5" />
+        </button>
+      </div>
+    </div>
+  );
+});
+
+/** 根据当前分段获取待办空状态文案 */
+function resolveEmptyTasksTitle(seg: TaskSeg, t: ReturnType<typeof getDict>): string {
+  if (seg === 'today') return t.emptyTasksToday;
+  if (seg === 'overdue') return t.emptyTasksOverdue;
+  return t.emptyTasksDefault;
+}
+
+/** 构造删除待办的确认弹窗说明文案 */
+function formatDeleteTaskConfirmBody(target: Task | null, lang: Lang): string {
+  if (!target) return '';
+  const title = getTaskDisplayTitle(target, lang);
+  if (lang === 'zh') {
+    return `确定删除任务「${title}」？`;
+  }
+  return `Delete task "${title}"?`;
+}
+
+/** 待办主视图：左侧分组待办列表（支持渐进加载）与右侧常驻详情编辑器 */
+export function TasksView() {
+  const {
+    lang,
+    storageMode,
+    tasks,
+    projects,
+    hasAnyActiveNote,
+    gitStatus,
+    inspector,
+    setView,
+    openInspector,
+    taskProjectFilter,
+    setTaskProjectFilter,
+    addTask,
+    toggleTask,
+    postponeTask,
+    postponeAllOverdue,
+    deleteTask,
+    addAttachment,
+    pushToast,
+  } = useWorkbenchStore(
+    useShallow((s) => ({
+      lang: s.config.lang,
+      storageMode: s.config.storageMode,
+      tasks: s.data.tasks,
+      projects: s.data.projects,
+      hasAnyActiveNote: s.data.notes.some(isActive),
+      gitStatus: s.gitStatus,
+      inspector: s.inspector,
+      setView: s.setView,
+      openInspector: s.openInspector,
+      taskProjectFilter: s.taskProjectFilter,
+      setTaskProjectFilter: s.setTaskProjectFilter,
+      addTask: s.addTask,
+      toggleTask: s.toggleTask,
+      postponeTask: s.postponeTask,
+      postponeAllOverdue: s.postponeAllOverdue,
+      deleteTask: s.deleteTask,
+      addAttachment: s.addAttachment,
+      pushToast: s.pushToast,
+    })),
+  );
+
+  const t = getDict(lang);
+  const today = todayStr();
+  const wEnd = weekEnd(today, 0);
+  const mEnd = monthEnd(today);
+
+  const [seg, setSeg] = useState<TaskSeg>('today');
+
+  // Inline per-project quick add & collapse state
+  const [groupAddKey, setGroupAddKey] = useState<string | null>(null);
+  const [groupAddTitle, setGroupAddTitle] = useState('');
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+  /** 记录本会话在当前视图新建的任务编号，保证新建任务不受渐进截断隐藏 */
+  const [recentlyCreatedIds, setRecentlyCreatedIds] = useState<Set<string>>(() => new Set());
+
+  const [confirmRollAll, setConfirmRollAll] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
+  const activeTasks = useMemo(() => tasks.filter(isActive), [tasks]);
+  const activeProjects = useMemo(() => projects.filter(isActive), [projects]);
+
+  const workspaceCompletelyEmpty = useMemo(
+    () => activeTasks.length === 0 && activeProjects.length === 0 && !hasAnyActiveNote,
+    [activeTasks.length, activeProjects.length, hasAnyActiveNote],
+  );
+
   const counts = useMemo(() => {
-    const overdue = activeTasks.filter((k) => !k.done && !!k.due && k.due < today);
-    const todayOpen = activeTasks.filter((k) => !k.done && (!k.due || k.due <= today));
-    const week = activeTasks.filter((k) => !k.done && !!k.due && k.due > today && k.due <= wEnd);
-    const month = activeTasks.filter((k) => !k.done && !!k.due && k.due > wEnd && k.due <= mEnd);
-    const allOpen = activeTasks.filter((k) => !k.done);
-    const done = activeTasks.filter((k) => k.done);
-    return {
-      overdue: overdue.length,
-      todayOpen: todayOpen.length,
-      week: week.length,
-      month: month.length,
-      allOpen: allOpen.length,
-      done: done.length,
-    };
+    let overdue = 0;
+    let todayOpen = 0;
+    let week = 0;
+    let month = 0;
+    let allOpen = 0;
+    let done = 0;
+    for (const k of activeTasks) {
+      if (k.done) {
+        done += 1;
+        continue;
+      }
+      allOpen += 1;
+      if (!k.due || k.due <= today) {
+        todayOpen += 1;
+        if (k.due && k.due < today) {
+          overdue += 1;
+        }
+      } else if (k.due <= wEnd) {
+        week += 1;
+      } else if (k.due <= mEnd) {
+        month += 1;
+      }
+    }
+    return { overdue, todayOpen, week, month, allOpen, done };
   }, [activeTasks, today, wEnd, mEnd]);
 
   const filteredTasks = useMemo(() => {
@@ -189,11 +621,17 @@ export function TasksView() {
     });
   }, [activeTasks, seg, taskProjectFilter, today, wEnd, mEnd]);
 
-  // Group filtered tasks cleanly by Project (with trailing Uncategorized bucket)
-  const projectGroups = useMemo<ProjectTaskGroup[]>(() => {
+  // 切换筛选条件时清空历史新建免截断标记，避免长期使用无限堆积
+  useEffect(() => {
+    setRecentlyCreatedIds((prev) => (prev.size > 0 ? new Set() : prev));
+  }, [seg, taskProjectFilter]);
+
+  // 先对全量筛选任务按项目归组，确保任意非空项目分组头与全量统计始终准确存在
+  const allProjectGroups = useMemo<ProjectTaskGroup[]>(() => {
     const byProj = new Map<string, Task[]>();
+    const activeProjectIds = new Set(activeProjects.map((p) => p.id));
     for (const task of filteredTasks) {
-      const key = task.projectId || '__none';
+      const key = task.projectId && activeProjectIds.has(task.projectId) ? task.projectId : '__none';
       const arr = byProj.get(key);
       if (arr) arr.push(task);
       else byProj.set(key, [task]);
@@ -203,21 +641,122 @@ export function TasksView() {
     for (const proj of activeProjects) {
       const list = byProj.get(proj.id);
       if (list && list.length > 0) {
-        groups.push({ key: proj.id, project: proj, tasks: list });
+        let openCount = 0;
+        for (const item of list) {
+          if (!item.done) openCount += 1;
+        }
+        groups.push({
+          key: proj.id,
+          project: proj,
+          tasks: list,
+          totalCount: list.length,
+          openCount,
+        });
         byProj.delete(proj.id);
       }
     }
 
-    // Any remaining tasks (uncategorized or referencing unknown id)
-    const uncategorized: Task[] = [];
-    for (const rest of byProj.values()) {
-      uncategorized.push(...rest);
-    }
-    if (uncategorized.length > 0) {
-      groups.push({ key: '__none', project: null, tasks: uncategorized });
+    const uncategorized = byProj.get('__none');
+    if (uncategorized && uncategorized.length > 0) {
+      let openCount = 0;
+      for (const item of uncategorized) {
+        if (!item.done) openCount += 1;
+      }
+      groups.push({
+        key: '__none',
+        project: null,
+        tasks: uncategorized,
+        totalCount: uncategorized.length,
+        openCount,
+      });
     }
     return groups;
   }, [filteredTasks, activeProjects]);
+
+  // 预先计算各组保底（每组前 3 条 + 新建任务）的必显集合与总数，供渐进加载触底步进基准使用
+  const { reservedPerGroup, reservedTotalCount } = useMemo(() => {
+    const MIN_PER_GROUP = 3;
+    const perGroup: Set<string>[] = [];
+    let total = 0;
+    for (const group of allProjectGroups) {
+      const picked = new Set<string>();
+      for (let i = 0; i < group.tasks.length && i < MIN_PER_GROUP; i++) {
+        picked.add(group.tasks[i].id);
+      }
+      if (recentlyCreatedIds.size > 0) {
+        for (const task of group.tasks) {
+          if (recentlyCreatedIds.has(task.id)) {
+            picked.add(task.id);
+          }
+        }
+      }
+      perGroup.push(picked);
+      total += picked.size;
+    }
+    return { reservedPerGroup: perGroup, reservedTotalCount: total };
+  }, [allProjectGroups, recentlyCreatedIds]);
+
+  // 渐进渲染配额控制（首屏 60 条预算，触底基于实际保底条数再净增 60 条，避免 41+ 项目时滚动停滞）
+  const {
+    expandedAll: expandedAllTasks,
+    totalCount: totalFilteredCount,
+    visibleCount: progressiveQuota,
+    showAll: showAllTasks,
+    sentinelRef: tasksSentinelRef,
+  } = useProgressiveList(filteredTasks, {
+    initialSize: 60,
+    step: 60,
+    resetKey: `${seg}:${taskProjectFilter}`,
+    minAdvanceBase: reservedTotalCount,
+  });
+
+  // 按项目分组保底叠加全局渐进配额切片，避免低优先级分组消失或新建不可见
+  const { projectGroups, visibleTasksCount } = useMemo(() => {
+    if (expandedAllTasks || filteredTasks.length <= progressiveQuota) {
+      return {
+        projectGroups: allProjectGroups,
+        visibleTasksCount: filteredTasks.length,
+      };
+    }
+
+    let remaining = Math.max(0, progressiveQuota - reservedTotalCount);
+    const slicedGroups: ProjectTaskGroup[] = [];
+    let totalShown = 0;
+
+    for (let gi = 0; gi < allProjectGroups.length; gi++) {
+      const group = allProjectGroups[gi];
+      const picked = new Set(reservedPerGroup[gi]);
+      if (remaining > 0 && picked.size < group.tasks.length) {
+        for (const task of group.tasks) {
+          if (remaining <= 0) break;
+          if (!picked.has(task.id)) {
+            picked.add(task.id);
+            remaining -= 1;
+          }
+        }
+      }
+      const visibleList = group.tasks.filter((task) => picked.has(task.id));
+      totalShown += visibleList.length;
+      slicedGroups.push({
+        ...group,
+        tasks: visibleList,
+      });
+    }
+
+    return {
+      projectGroups: slicedGroups,
+      visibleTasksCount: totalShown,
+    };
+  }, [
+    allProjectGroups,
+    expandedAllTasks,
+    filteredTasks.length,
+    progressiveQuota,
+    reservedPerGroup,
+    reservedTotalCount,
+  ]);
+
+  const hasMoreTasks = !expandedAllTasks && visibleTasksCount < totalFilteredCount;
 
   // Keep a valid task selected in the permanent right detail pane whenever the list has items
   const selectedTask = useMemo(() => {
@@ -228,29 +767,40 @@ export function TasksView() {
     return filteredTasks[0] || null;
   }, [inspector, activeTasks, filteredTasks]);
 
-  const defaultDueForSeg = (targetSeg: TaskSeg): string => {
-    if (targetSeg === 'week') return shiftDate(today, 1);
-    if (targetSeg === 'month') return shiftDate(wEnd, 1);
-    return today;
-  };
+  /** 根据当前任务分段推导快速录入默认截止日期 */
+  const defaultDueForSeg = useCallback(
+    (targetSeg: TaskSeg): string => {
+      if (targetSeg === 'week') return shiftDate(today, 1);
+      if (targetSeg === 'month') return shiftDate(wEnd, 1);
+      return today;
+    },
+    [today, wEnd],
+  );
 
-  const submitQuickTask = (e?: React.FormEvent) => {
-    e?.preventDefault();
-    const { title, note } = buildTaskFieldsFromContent(quickContent, quickAttachments, true);
-    if (!title && !note && quickAttachments.length === 0) return;
-    const created = addTask({
-      title,
-      note,
-      prio: quickPrio,
-      due: quickDue,
-      projectId: quickProjectId,
-      attachments: quickAttachments,
-    });
-    setQuickContent('');
-    setQuickAttachments([]);
-    openInspector({ kind: 'task', id: created.id });
-  };
+  const quickDefaultDue = useMemo(() => defaultDueForSeg(seg), [defaultDueForSeg, seg]);
 
+  /** 提交顶部快速录入待办并立即免截断置入列表且打开右侧详情 */
+  const handleQuickAddSubmit = useCallback(
+    (input: {
+      title: string;
+      note: string;
+      prio: Priority;
+      due: string;
+      projectId: string;
+      attachments: Attachment[];
+    }) => {
+      const created = addTask(input);
+      setRecentlyCreatedIds((prev) => {
+        const next = new Set(prev);
+        next.add(created.id);
+        return next;
+      });
+      openInspector({ kind: 'task', id: created.id });
+    },
+    [addTask, openInspector],
+  );
+
+  /** 在指定项目分组内快速新建待办并确保新条目立即可见 */
   const submitGroupQuickTask = (groupKey: string) => {
     const trimmed = groupAddTitle.trim();
     if (!trimmed) return;
@@ -260,171 +810,42 @@ export function TasksView() {
       due: defaultDueForSeg(seg),
       projectId: groupKey === '__none' ? '' : groupKey,
     });
+    setRecentlyCreatedIds((prev) => {
+      const next = new Set(prev);
+      next.add(created.id);
+      return next;
+    });
     setGroupAddTitle('');
     setGroupAddKey(null);
     openInspector({ kind: 'task', id: created.id });
   };
 
-  const cyclePrio = () => {
-    setQuickPrio((p) => ((p % 4) + 1) as Priority);
-  };
-
+  /** 切换单个项目分组的折叠展开状态 */
   const toggleGroupCollapsed = (key: string) => {
     setCollapsedGroups((prev) => ({ ...prev, [key]: !prev[key] }));
   };
+
+  /** 选中单条待办并在右侧详情抽屉展示 */
+  const handleSelectTask = useCallback(
+    (taskId: string) => {
+      openInspector({ kind: 'task', id: taskId });
+    },
+    [openInspector],
+  );
+
+  /** 请求删除单条待办并弹出二次确认弹窗 */
+  const handleRequestDelete = useCallback((taskId: string) => {
+    setConfirmDeleteId(taskId);
+  }, []);
 
   const deleteTarget = confirmDeleteId
     ? activeTasks.find((k) => k.id === confirmDeleteId) || null
     : null;
 
-  const renderTaskRow = (task: Task, idx: number, total: number) => {
-    const overdue = !task.done && !!task.due && task.due < today;
-    const selected = selectedTask?.id === task.id;
-
-    return (
-      <div
-        key={task.id}
-        onClick={() => openInspector({ kind: 'task', id: task.id })}
-        className={`group flex items-start gap-3 px-4 py-3 cursor-pointer ap-ease ${
-          selected ? '' : 'hover:bg-[var(--bg-subtle)]'
-        }`}
-        style={{
-          background: selected
-            ? 'linear-gradient(90deg, color-mix(in srgb, var(--accent) 12%, transparent) 0%, color-mix(in srgb, var(--accent) 4%, transparent) 100%)'
-            : undefined,
-          boxShadow: selected ? 'inset 3px 0 0 var(--accent)' : 'none',
-          borderBottom: idx === total - 1 ? 'none' : '1px solid var(--hairline-soft)',
-        }}
-      >
-        <div className="mt-0.5">
-          <CircularCheck
-            checked={task.done}
-            prio={task.prio}
-            onChange={() => toggleTask(task.id)}
-            ariaLabel={t.markDone}
-          />
-        </div>
-
-        <div className="flex-1 min-w-0">
-          <div
-            className="text-[13.5px] font-medium leading-snug break-words"
-            style={{
-              color: task.done
-                ? 'var(--text-3)'
-                : overdue
-                  ? 'var(--status-red)'
-                  : 'var(--text-1)',
-              textDecoration: task.done ? 'line-through' : 'none',
-            }}
-          >
-            {getTaskDisplayTitle(task, config.lang)}
-          </div>
-
-          <div className="flex flex-wrap items-center gap-1.5 mt-1">
-            {!task.done && (task.status === 'doing' || task.status === 'confirm') && (
-              <span
-                className="ap-pill"
-                style={{
-                  background: STATUS_COLORS[task.status].soft,
-                  color: STATUS_COLORS[task.status].color,
-                }}
-              >
-                <span
-                  className="w-1.5 h-1.5 rounded-full"
-                  style={{ background: STATUS_COLORS[task.status].dot }}
-                />
-                {taskStatusLabel(task.status, config.lang)}
-              </span>
-            )}
-
-            {(task.due || task.doneAt) && (
-              <span
-                className="ap-pill"
-                style={{
-                  background: task.done
-                    ? 'var(--bg-subtle)'
-                    : overdue
-                      ? 'var(--status-red-soft)'
-                      : 'var(--bg-subtle)',
-                  color: task.done
-                    ? 'var(--text-3)'
-                    : overdue
-                      ? 'var(--status-red)'
-                      : 'var(--text-2)',
-                }}
-              >
-                {task.done && task.doneAt
-                  ? formatClock(task.doneAt, config.lang, today)
-                  : task.startDate && task.due && task.startDate !== task.due
-                    ? `${task.startDate.slice(5).replace('-', '/')} → ${task.due.slice(5).replace('-', '/')}`
-                    : humanDate(task.due, config.lang, today)}
-                {!task.done && task.startTime ? ` · ${formatTimeRange(task.startTime, task.endTime)}` : ''}
-              </span>
-            )}
-
-            {task.rolls > 0 && !task.done && (
-              <span
-                className="ap-pill"
-                style={{
-                  background: 'var(--status-orange-soft)',
-                  color: 'var(--status-orange)',
-                }}
-              >
-                {t.rollsBadge(task.rolls)}
-              </span>
-            )}
-
-            {task.carriedDate === today && !task.done && (
-              <span
-                className="ap-pill"
-                style={{
-                  background: 'var(--bg-subtle)',
-                  color: 'var(--text-3)',
-                }}
-              >
-                {t.carriedBadge}
-              </span>
-            )}
-
-            <AttachmentBadges attachments={task.attachments} />
-          </div>
-        </div>
-
-        <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 ap-ease shrink-0">
-          {!task.done && (
-            <button
-              type="button"
-              title={t.postponeTomorrow}
-              onClick={(e) => {
-                e.stopPropagation();
-                postponeTask(task.id);
-              }}
-              className="w-6 h-6 rounded-[6px] inline-flex items-center justify-center hover:bg-[var(--bg-subtle-hover)]"
-              style={{ color: 'var(--text-3)' }}
-            >
-              <FastForward className="w-3.5 h-3.5" />
-            </button>
-          )}
-          <button
-            type="button"
-            title={t.delete}
-            onClick={(e) => {
-              e.stopPropagation();
-              setConfirmDeleteId(task.id);
-            }}
-            className="w-6 h-6 rounded-[6px] inline-flex items-center justify-center hover:bg-[var(--status-red-soft)]"
-            style={{ color: 'var(--text-3)' }}
-          >
-            <Trash2 className="w-3.5 h-3.5" />
-          </button>
-        </div>
-      </div>
-    );
-  };
-
-  const selectedStatus = selectedTask
-    ? selectedTask.status || (selectedTask.done ? 'done' : 'todo')
-    : 'todo';
+  let selectedStatus: Task['status'] = 'todo';
+  if (selectedTask) {
+    selectedStatus = selectedTask.status || (selectedTask.done ? 'done' : 'todo');
+  }
   const selectedStatusStyle = STATUS_COLORS[selectedStatus];
 
   return (
@@ -466,7 +887,6 @@ export function TasksView() {
               value={seg}
               onChange={(nextSeg) => {
                 setSeg(nextSeg);
-                setQuickDue(defaultDueForSeg(nextSeg));
               }}
               options={[
                 { value: 'today', label: t.segToday, count: counts.todayOpen },
@@ -532,136 +952,14 @@ export function TasksView() {
           )}
 
           {/* Clean Two-Row Quick Composer with Optional Expandable Rich Notes & Attachments */}
-          <div
-            ref={quickCardRef}
-            onDragOver={(e) => {
-              if (Array.from(e.dataTransfer.types).includes('Files')) {
-                e.preventDefault();
-                setQuickDragOver(true);
-              }
-            }}
-            onDragLeave={() => setQuickDragOver(false)}
-            onDrop={(e) => {
-              if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-                e.preventDefault();
-                setQuickDragOver(false);
-                void ingestBrowserFilesToAttachments(
-                  e.dataTransfer.files,
-                  addDraftAttachment,
-                  pushToast,
-                  t.attAdded,
-                  t.attLargeWarn,
-                );
-              }
-            }}
-            onPaste={(e) => {
-              if (e.defaultPrevented) return;
-              interceptSmartPaste(
-                e,
-                addDraftAttachment,
-                pushToast,
-                t.attAdded,
-                t.attLargeWarn,
-              );
-            }}
-            className="ap-card ap-ease overflow-hidden"
-            style={{
-              borderColor: quickDragOver ? 'var(--accent)' : 'var(--hairline)',
-              boxShadow: quickDragOver
-                ? '0 0 0 3px var(--accent-soft), var(--shadow-card)'
-                : undefined,
-            }}
-          >
-            <form onSubmit={submitQuickTask}>
-              {/* Unified Single-Box Task Rich Editor (First line auto-derives display title) */}
-              <div className="px-3.5 py-2.5 space-y-2.5">
-                <RichTextEditor
-                  id="quick-capture-input"
-                  editorRef={quickNoteRef}
-                  variant="plain"
-                  showToolbar
-                  value={quickContent}
-                  onChange={setQuickContent}
-                  placeholder={t.quickTaskNotePh}
-                  minHeight={72}
-                  maxHeight={190}
-                  onSubmit={submitQuickTask}
-                  onAddAttachment={addDraftAttachment}
-                />
-                {quickAttachments.length > 0 && (
-                  <AttachmentPanel
-                    compact
-                    attachments={quickAttachments}
-                    onAdd={addDraftAttachment}
-                    onRemove={(attId) =>
-                      setQuickAttachments((prev) => prev.filter((a) => a.id !== attId))
-                    }
-                  />
-                )}
-              </div>
-
-              {/* Clean Single-Row Controls Toolbar */}
-              <div
-                className="px-3 py-2 flex items-center justify-between gap-2"
-                style={{
-                  background: 'color-mix(in srgb, var(--bg-subtle) 80%, transparent)',
-                  borderTop: '1px solid var(--hairline-soft)',
-                }}
-              >
-                <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
-                  <button
-                    type="button"
-                    onClick={cyclePrio}
-                    title={t.prioLabel}
-                    className="px-2 py-1 rounded-[8px] text-[11.5px] font-medium inline-flex items-center gap-1.5 shrink-0 ap-ease"
-                    style={{
-                      background: PRIO_COLORS[quickPrio].soft,
-                      color: PRIO_COLORS[quickPrio].color,
-                    }}
-                  >
-                    <span
-                      className="w-2 h-2 rounded-full"
-                      style={{ background: PRIO_COLORS[quickPrio].color }}
-                    />
-                    {prioLabels[quickPrio].short}
-                  </button>
-
-                  <select
-                    value={quickProjectId}
-                    onChange={(e) => setQuickProjectId(e.target.value)}
-                    aria-label={t.projectLabel}
-                    className="ap-input py-1 pl-2.5 pr-7 text-[12px] max-w-[140px]"
-                    style={{ backgroundColor: 'var(--bg-card)' }}
-                  >
-                    <option value="">{t.taskGroupUncategorized}</option>
-                    {activeProjects.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.name}
-                      </option>
-                    ))}
-                  </select>
-
-                  <input
-                    type="date"
-                    value={quickDue}
-                    onChange={(e) => setQuickDue(e.target.value)}
-                    aria-label={t.dueDateLabel}
-                    className="ap-input py-1 px-2 text-[12px] w-[124px]"
-                    style={{ background: 'var(--bg-card)' }}
-                  />
-                </div>
-
-                <button
-                  type="submit"
-                  disabled={!quickContent.trim() && quickAttachments.length === 0}
-                  className="ap-btn ap-btn-primary ap-btn-sm disabled:opacity-45 shrink-0"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  {t.add}
-                </button>
-              </div>
-            </form>
-          </div>
+          <TaskQuickAddCard
+            lang={lang}
+            defaultDue={quickDefaultDue}
+            projectFilter={taskProjectFilter}
+            activeProjects={activeProjects}
+            onSubmitTask={handleQuickAddSubmit}
+            pushToast={pushToast}
+          />
         </div>
 
         {/* Scrollable Project-Grouped Task List */}
@@ -670,15 +968,9 @@ export function TasksView() {
             <div className="ap-card">
               <EmptyState
                 icon={<CheckCircle2 className="w-8 h-8" strokeWidth={1.5} />}
-                title={
-                  seg === 'today'
-                    ? t.emptyTasksToday
-                    : seg === 'overdue'
-                      ? t.emptyTasksOverdue
-                      : t.emptyTasksDefault
-                }
+                title={resolveEmptyTasksTitle(seg, t)}
                 action={
-                  workspaceCompletelyEmpty && config.storageMode === 'git' && !gitStatus?.isRepo ? (
+                  workspaceCompletelyEmpty && storageMode === 'git' && !gitStatus?.isRepo ? (
                     <button
                       type="button"
                       onClick={() => setView('settings')}
@@ -692,116 +984,154 @@ export function TasksView() {
               />
             </div>
           ) : (
-            projectGroups.map((group) => {
-              const collapsed = !!collapsedGroups[group.key];
-              const colorMeta = group.project ? getProjectColorMeta(group.project) : null;
-              const openInGroup = group.tasks.filter((k) => !k.done).length;
+            <>
+              {projectGroups.map((group) => {
+                const collapsed = !!collapsedGroups[group.key];
+                const colorMeta = group.project ? getProjectColorMeta(group.project) : null;
 
-              return (
-                <section key={group.key} className="ap-card overflow-hidden">
-                  {/* Project Group Header */}
-                  <div
-                    className="px-4 py-2.5 flex items-center justify-between gap-2 select-none"
-                    style={{
-                      background: colorMeta
-                        ? `linear-gradient(90deg, color-mix(in srgb, ${colorMeta.dot} 9%, transparent) 0%, transparent 72%)`
-                        : 'color-mix(in srgb, var(--bg-subtle) 55%, transparent)',
-                      borderBottom: collapsed ? 'none' : '1px solid var(--hairline-soft)',
-                    }}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => toggleGroupCollapsed(group.key)}
-                      className="flex items-center gap-2 min-w-0 flex-1 text-left"
-                    >
-                      {collapsed ? (
-                        <ChevronRight className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--text-3)' }} />
-                      ) : (
-                        <ChevronDown className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--text-3)' }} />
-                      )}
-                      {colorMeta ? (
-                        <span
-                          className="w-2.5 h-2.5 rounded-full shrink-0"
-                          style={{
-                            background: colorMeta.dot,
-                            boxShadow: `0 0 8px color-mix(in srgb, ${colorMeta.dot} 50%, transparent)`,
-                          }}
-                        />
-                      ) : (
-                        <Inbox className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--text-3)' }} />
-                      )}
-                      <span className="text-[13.5px] font-semibold truncate" style={{ color: 'var(--text-1)' }}>
-                        {group.project ? group.project.name : t.taskGroupUncategorized}
-                      </span>
-                      <span
-                        className="text-[11px] font-medium px-1.5 py-0.5 rounded-full shrink-0"
-                        style={{
-                          background: colorMeta ? colorMeta.soft : 'var(--bg-card)',
-                          color: colorMeta ? colorMeta.dot : 'var(--text-3)',
-                        }}
-                      >
-                        {seg === 'done' ? group.tasks.length : `${openInGroup}/${group.tasks.length}`}
-                      </span>
-                    </button>
-
-                    <button
-                      type="button"
-                      title={t.projAddTask}
-                      onClick={() => {
-                        if (collapsed) toggleGroupCollapsed(group.key);
-                        setGroupAddKey(groupAddKey === group.key ? null : group.key);
-                        setGroupAddTitle('');
+                return (
+                  <section key={group.key} className="ap-card overflow-hidden">
+                    {/* Project Group Header */}
+                    <div
+                      className="px-4 py-2.5 flex items-center justify-between gap-2 select-none"
+                      style={{
+                        background: colorMeta
+                          ? `linear-gradient(90deg, color-mix(in srgb, ${colorMeta.dot} 9%, transparent) 0%, transparent 72%)`
+                          : 'color-mix(in srgb, var(--bg-subtle) 55%, transparent)',
+                        borderBottom: collapsed ? 'none' : '1px solid var(--hairline-soft)',
                       }}
-                      className="w-6 h-6 rounded-[6px] inline-flex items-center justify-center hover:bg-[var(--bg-subtle-hover)] shrink-0"
-                      style={{ color: 'var(--text-2)' }}
                     >
-                      <Plus className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-
-                  {/* Optional Inline Quick Add Inside Project Group */}
-                  {!collapsed && groupAddKey === group.key && (
-                    <form
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        submitGroupQuickTask(group.key);
-                      }}
-                      className="px-3.5 py-2 flex items-center gap-2"
-                      style={{ borderBottom: '1px solid var(--hairline-soft)' }}
-                    >
-                      <input
-                        type="text"
-                        value={groupAddTitle}
-                        onChange={(e) => setGroupAddTitle(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Escape') {
-                            setGroupAddKey(null);
-                            setGroupAddTitle('');
-                          }
-                        }}
-                        placeholder={t.taskGroupAddPh}
-                        className="ap-input flex-1 py-1 text-[12.5px]"
-                        autoFocus
-                      />
                       <button
-                        type="submit"
-                        disabled={!groupAddTitle.trim()}
-                        className="ap-btn ap-btn-primary ap-btn-sm disabled:opacity-45"
+                        type="button"
+                        onClick={() => toggleGroupCollapsed(group.key)}
+                        className="flex items-center gap-2 min-w-0 flex-1 text-left"
                       >
-                        {t.add}
+                        {collapsed ? (
+                          <ChevronRight className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--text-3)' }} />
+                        ) : (
+                          <ChevronDown className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--text-3)' }} />
+                        )}
+                        {colorMeta ? (
+                          <span
+                            className="w-2.5 h-2.5 rounded-full shrink-0"
+                            style={{
+                              background: colorMeta.dot,
+                              boxShadow: `0 0 8px color-mix(in srgb, ${colorMeta.dot} 50%, transparent)`,
+                            }}
+                          />
+                        ) : (
+                          <Inbox className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--text-3)' }} />
+                        )}
+                        <span className="text-[13.5px] font-semibold truncate" style={{ color: 'var(--text-1)' }}>
+                          {group.project ? group.project.name : t.taskGroupUncategorized}
+                        </span>
+                        <span
+                          className="text-[11px] font-medium px-1.5 py-0.5 rounded-full shrink-0"
+                          style={{
+                            background: colorMeta ? colorMeta.soft : 'var(--bg-card)',
+                            color: colorMeta ? colorMeta.dot : 'var(--text-3)',
+                          }}
+                        >
+                          {seg === 'done'
+                            ? group.totalCount
+                            : `${group.openCount}/${group.totalCount}`}
+                        </span>
+                        {group.tasks.length < group.totalCount && (
+                          <span
+                            className="text-[10.5px] shrink-0"
+                            style={{ color: 'var(--text-3)' }}
+                          >
+                            {lang === 'zh'
+                              ? `已展 ${group.tasks.length}`
+                              : `${group.tasks.length} shown`}
+                          </span>
+                        )}
                       </button>
-                    </form>
-                  )}
 
-                  {/* Group Tasks */}
-                  {!collapsed && (
-                    <div>
-                      {group.tasks.map((task, idx) => renderTaskRow(task, idx, group.tasks.length))}
+                      <button
+                        type="button"
+                        title={t.projAddTask}
+                        onClick={() => {
+                          if (collapsed) toggleGroupCollapsed(group.key);
+                          setGroupAddKey(groupAddKey === group.key ? null : group.key);
+                          setGroupAddTitle('');
+                        }}
+                        className="w-6 h-6 rounded-[6px] inline-flex items-center justify-center hover:bg-[var(--bg-subtle-hover)] shrink-0"
+                        style={{ color: 'var(--text-2)' }}
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                      </button>
                     </div>
-                  )}
-                </section>
-              );
-            })
+
+                    {/* Optional Inline Quick Add Inside Project Group */}
+                    {!collapsed && groupAddKey === group.key && (
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          submitGroupQuickTask(group.key);
+                        }}
+                        className="px-3.5 py-2 flex items-center gap-2"
+                        style={{ borderBottom: '1px solid var(--hairline-soft)' }}
+                      >
+                        <input
+                          type="text"
+                          value={groupAddTitle}
+                          onChange={(e) => setGroupAddTitle(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Escape') {
+                              setGroupAddKey(null);
+                              setGroupAddTitle('');
+                            }
+                          }}
+                          placeholder={t.taskGroupAddPh}
+                          className="ap-input flex-1 py-1 text-[12.5px]"
+                          autoFocus
+                        />
+                        <button
+                          type="submit"
+                          disabled={!groupAddTitle.trim()}
+                          className="ap-btn ap-btn-primary ap-btn-sm disabled:opacity-45"
+                        >
+                          {t.add}
+                        </button>
+                      </form>
+                    )}
+
+                    {/* Group Tasks */}
+                    {!collapsed && (
+                      <div>
+                        {group.tasks.map((task, idx) => (
+                          <TaskRowItem
+                            key={task.id}
+                            task={task}
+                            isLast={idx === group.tasks.length - 1}
+                            selected={selectedTask?.id === task.id}
+                            today={today}
+                            lang={lang}
+                            onSelect={handleSelectTask}
+                            onToggle={toggleTask}
+                            onPostpone={postponeTask}
+                            onRequestDelete={handleRequestDelete}
+                          />
+                        ))}
+                      </div>
+                    )}
+                  </section>
+                );
+              })}
+
+              {hasMoreTasks && (
+                <div ref={tasksSentinelRef} className="flex items-center justify-center py-2">
+                  <button
+                    type="button"
+                    onClick={showAllTasks}
+                    className="ap-btn ap-btn-sm text-[12px]"
+                  >
+                    {t.listShowingCount(visibleTasksCount, totalFilteredCount)}
+                  </button>
+                </div>
+              )}
+            </>
           )}
         </div>
       </div>
@@ -846,7 +1176,7 @@ export function TasksView() {
                     className="w-1.5 h-1.5 rounded-full"
                     style={{ background: selectedStatusStyle.dot }}
                   />
-                  {taskStatusLabel(selectedStatus, config.lang)}
+                  {taskStatusLabel(selectedStatus, lang)}
                 </span>
               </div>
 
@@ -899,7 +1229,7 @@ export function TasksView() {
         open={confirmRollAll}
         title={t.rollAllOverdue}
         body={
-          config.lang === 'zh'
+          lang === 'zh'
             ? `将全部 ${counts.overdue} 条逾期个人待办统一顺延到明天（顺延次数 +1）？`
             : `Postpone all ${counts.overdue} overdue personal task(s) to tomorrow?`
         }
@@ -915,13 +1245,7 @@ export function TasksView() {
       <ConfirmDialog
         open={!!deleteTarget}
         title={t.delete}
-        body={
-          deleteTarget
-            ? config.lang === 'zh'
-              ? `确定删除任务「${getTaskDisplayTitle(deleteTarget, config.lang)}」？`
-              : `Delete task "${getTaskDisplayTitle(deleteTarget, config.lang)}"?`
-            : ''
-        }
+        body={formatDeleteTaskConfirmBody(deleteTarget, lang)}
         confirmLabel={t.delete}
         cancelLabel={t.cancel}
         danger

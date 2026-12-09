@@ -27,8 +27,10 @@ export function ConsolidateNotesModal({
   onClose,
   onSuccess,
 }: ConsolidateNotesModalProps) {
-  const { config, deleteNote, pushToast } = useWorkbenchStore();
-  const t = getDict(config.lang);
+  const lang = useWorkbenchStore((s) => s.config.lang);
+  const deleteNote = useWorkbenchStore((s) => s.deleteNote);
+  const pushToast = useWorkbenchStore((s) => s.pushToast);
+  const t = getDict(lang);
   const today = todayStr();
 
   const [entries, setEntries] = useState<DocEntry[]>([]);
@@ -46,7 +48,7 @@ export function ConsolidateNotesModal({
 
   useEffect(() => {
     if (!notes || notes.length === 0) return;
-    setTitle(suggestConsolidatedDocTitle(notes, today, config.lang));
+    setTitle(suggestConsolidatedDocTitle(notes, today, lang));
     setTargetDir('');
     setCreatingDir(false);
     setNewDirName('');
@@ -67,7 +69,7 @@ export function ConsolidateNotesModal({
     return () => {
       cancelled = true;
     };
-  }, [notes, today, config.lang]);
+  }, [notes, today, lang]);
 
   useEffect(() => {
     if (!open) return;
@@ -136,10 +138,10 @@ export function ConsolidateNotesModal({
     setSubmitting(true);
     try {
       const md = buildConsolidatedNotesMarkdown(notes, {
-        title: title.trim() || suggestConsolidatedDocTitle(notes, today, config.lang),
+        title: title.trim() || suggestConsolidatedDocTitle(notes, today, lang),
         targetDocRelPath: resolvedPath.relPath,
         today,
-        lang: config.lang,
+        lang,
         order,
         style,
       });
@@ -159,7 +161,7 @@ export function ConsolidateNotesModal({
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-4"
-      style={{ background: 'var(--backdrop-mask)', backdropFilter: 'blur(8px)' }}
+      style={{ background: 'var(--backdrop-mask)' }}
       onClick={onClose}
     >
       <div

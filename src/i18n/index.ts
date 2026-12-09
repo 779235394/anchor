@@ -103,6 +103,7 @@ export const DICT = {
     emptyTasksToday: '今天没有待办了，清清爽爽。',
     emptyTasksOverdue: '没有逾期任务，状态很稳。',
     emptyTasksDefault: '当前筛选下没有待办。',
+    listShowingCount: (shown: number, total: number) => `已显示 ${shown} / ${total} 条 · 展开全部`,
 
     // Kanban
     kanbanTitle: '任务看板',
@@ -666,6 +667,7 @@ export const DICT = {
     emptyTasksToday: 'Nothing left for today. Clear skies.',
     emptyTasksOverdue: 'No overdue tasks. Looking good.',
     emptyTasksDefault: 'No tasks match this filter.',
+    listShowingCount: (shown: number, total: number) => `Showing ${shown} of ${total} · Show all`,
 
     kanbanTitle: 'Kanban Board',
     kanbanSub: (open: number, doing: number, confirm: number) =>

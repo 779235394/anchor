@@ -1,11 +1,37 @@
 use crate::storage::{atomic_write_text, SelfWriteTracker};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static RENAME_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// 知识库全文搜索单文档正文缓存体积上限（2 MB，超限文档仅索引文件名与路径）
+const MAX_INDEXED_DOC_BYTES: u64 = 2 * 1024 * 1024;
+/// 最多同时缓存 4 个工作区目录的搜索索引，避免切换多目录后内存无界增长
+const MAX_INDEXED_WORKSPACES: usize = 4;
+
+#[derive(Debug, Clone)]
+struct CachedDocIndexEntry {
+    modified_ms: u64,
+    byte_len: u64,
+    name_lower: String,
+    stem_lower: String,
+    path_lower: String,
+    content: String,
+    content_lower: String,
+}
+
+static DOCS_SEARCH_INDEX: OnceLock<Mutex<HashMap<PathBuf, HashMap<String, CachedDocIndexEntry>>>> =
+    OnceLock::new();
+
+/// 获取全局知识库增量搜索内存索引的互斥锁引用
+fn docs_search_index() -> &'static Mutex<HashMap<PathBuf, HashMap<String, CachedDocIndexEntry>>> {
+    DOCS_SEARCH_INDEX.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 pub const DOCS_DIR_NAME: &str = "docs";
 
@@ -709,48 +735,192 @@ pub fn import_doc_paths_into_dir(
     })
 }
 
+/// 去除文档扩展名并转小写，供标题相关性打分使用
+fn lowercase_doc_stem(name: &str) -> String {
+    let lower = name.to_lowercase();
+    if let Some(stem) = lower.strip_suffix(".markdown") {
+        stem.to_string()
+    } else if let Some(stem) = lower.strip_suffix(".md") {
+        stem.to_string()
+    } else {
+        lower
+    }
+}
+
+/// 增量维护知识库内存索引并按标题/路径/正文相关性打分排序返回命中文档
 pub fn search_docs(data_dir: &Path, raw_query: &str, limit: usize) -> Result<Vec<DocSearchHit>, String> {
     let q = raw_query.trim().to_lowercase();
-    if q.is_empty() {
+    if q.is_empty() || limit == 0 {
         return Ok(Vec::new());
     }
 
-    let entries = list_docs_tree(data_dir)?;
+    let entries: Vec<DocEntry> = list_docs_tree(data_dir)?
+        .into_iter()
+        .filter(|e| !e.is_dir)
+        .collect();
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+
     let root = docs_root(data_dir);
-    let mut hits = Vec::new();
+    let workspace_key = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+    let live_paths: HashSet<String> = entries.iter().map(|e| e.rel_path.clone()).collect();
 
-    for entry in entries.into_iter().filter(|e| !e.is_dir) {
-        let full = root.join(entry.rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
-        let content = fs::read_to_string(&full).unwrap_or_default();
-        let name_lower = entry.name.to_lowercase();
-        let path_lower = entry.rel_path.to_lowercase();
-        let content_lower = content.to_lowercase();
+    // 1. 短持锁筛出需要刷新或新增索引的文档（按 modified_ms + byte_len 精确判定失效）
+    let stale_entries: Vec<DocEntry> = {
+        let mut all_ws = docs_search_index()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !all_ws.contains_key(&workspace_key) && all_ws.len() >= MAX_INDEXED_WORKSPACES {
+            all_ws.clear();
+        }
+        let ws_map = all_ws.entry(workspace_key.clone()).or_default();
+        ws_map.retain(|rel, _| live_paths.contains(rel));
 
-        if name_lower.contains(&q) || path_lower.contains(&q) || content_lower.contains(&q) {
-            let snippet = extract_snippet(&content, &q);
-            hits.push(DocSearchHit {
-                rel_path: entry.rel_path,
-                name: entry.name,
-                snippet,
-                updated_at: entry.updated_at,
-            });
-            if hits.len() >= limit {
-                break;
+        entries
+            .iter()
+            .filter(|entry| {
+                match ws_map.get(&entry.rel_path) {
+                    Some(cached) => {
+                        cached.modified_ms != entry.updated_at || cached.byte_len != entry.size
+                    }
+                    None => true,
+                }
+            })
+            .cloned()
+            .collect()
+    };
+
+    // 2. 在锁外读取变更文档正文，避免并发检索时彼此阻塞
+    if !stale_entries.is_empty() {
+        let mut refreshed: Vec<(String, CachedDocIndexEntry)> = Vec::with_capacity(stale_entries.len());
+        for entry in stale_entries {
+            let full = root.join(entry.rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+            let content = if entry.size <= MAX_INDEXED_DOC_BYTES {
+                fs::read_to_string(&full).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let content_lower = content.to_lowercase();
+            let name_lower = entry.name.to_lowercase();
+            let stem_lower = lowercase_doc_stem(&entry.name);
+            let path_lower = entry.rel_path.to_lowercase();
+            refreshed.push((
+                entry.rel_path,
+                CachedDocIndexEntry {
+                    modified_ms: entry.updated_at,
+                    byte_len: entry.size,
+                    name_lower,
+                    stem_lower,
+                    path_lower,
+                    content,
+                    content_lower,
+                },
+            ));
+        }
+
+        let mut all_ws = docs_search_index()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !all_ws.contains_key(&workspace_key) && all_ws.len() >= MAX_INDEXED_WORKSPACES {
+            all_ws.clear();
+        }
+        let ws_map = all_ws.entry(workspace_key.clone()).or_default();
+        for (rel, cached) in refreshed {
+            // 仅回写仍存活且不旧于现有缓存的记录，避免并发检索时慢线程覆盖更新内容
+            if !live_paths.contains(&rel) {
+                continue;
+            }
+            let keep_existing = ws_map
+                .get(&rel)
+                .map(|cur| cur.modified_ms > cached.modified_ms)
+                .unwrap_or(false);
+            if !keep_existing {
+                ws_map.insert(rel, cached);
             }
         }
     }
 
-    Ok(hits)
+    // 3. 在内存索引中按累加相关性打分检索（标题匹配 + 路径匹配 + 正文命中及多次命中微调）
+    let mut scored: Vec<(u16, u64, DocSearchHit)> = Vec::new();
+    {
+        let all_ws = docs_search_index()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(ws_map) = all_ws.get(&workspace_key) {
+            for entry in &entries {
+                let Some(cached) = ws_map.get(&entry.rel_path) else {
+                    continue;
+                };
+                let mut score: u16 = 0;
+                if cached.stem_lower == q || cached.name_lower == q {
+                    score += 100;
+                } else if cached.stem_lower.starts_with(&q) || cached.name_lower.starts_with(&q) {
+                    score += 60;
+                } else if cached.name_lower.contains(&q) {
+                    score += 40;
+                }
+                if cached.path_lower.contains(&q) {
+                    score += 20;
+                }
+                if !cached.content_lower.is_empty() && cached.content_lower.contains(&q) {
+                    let extra_hits = cached
+                        .content_lower
+                        .matches(&q)
+                        .take(16)
+                        .count()
+                        .saturating_sub(1)
+                        .min(15) as u16;
+                    score += 10 + extra_hits;
+                }
+                if score > 0 {
+                    let snippet = extract_snippet(&cached.content, &q);
+                    scored.push((
+                        score,
+                        entry.updated_at,
+                        DocSearchHit {
+                            rel_path: entry.rel_path.clone(),
+                            name: entry.name.clone(),
+                            snippet,
+                            updated_at: entry.updated_at,
+                        },
+                    ));
+                }
+            }
+        }
+    }
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    Ok(scored.into_iter().take(limit).map(|(_, _, hit)| hit).collect())
 }
 
+/// 从命中的正文行中围绕关键词居中截取最多 100 字符的上下文摘要（全字符索引，UTF-8 安全）
 fn extract_snippet(content: &str, query_lower: &str) -> String {
+    const MAX_SNIPPET_CHARS: usize = 100;
     for line in content.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        if trimmed.to_lowercase().contains(query_lower) {
-            return trimmed.chars().take(100).collect();
+        let lower_line = trimmed.to_lowercase();
+        if let Some(byte_idx) = lower_line.find(query_lower) {
+            let chars: Vec<char> = trimmed.chars().collect();
+            if chars.len() <= MAX_SNIPPET_CHARS {
+                return trimmed.to_string();
+            }
+            let match_char_idx = lower_line[..byte_idx].chars().count().min(chars.len());
+            let start = match_char_idx.saturating_sub(30);
+            let end = (start + MAX_SNIPPET_CHARS).min(chars.len());
+            let actual_start = end.saturating_sub(MAX_SNIPPET_CHARS);
+            let mut out = String::new();
+            if actual_start > 0 {
+                out.push('…');
+            }
+            out.extend(chars[actual_start..end].iter());
+            if end < chars.len() {
+                out.push('…');
+            }
+            return out;
         }
     }
     content
@@ -759,7 +929,7 @@ fn extract_snippet(content: &str, query_lower: &str) -> String {
         .find(|l| !l.is_empty())
         .unwrap_or("")
         .chars()
-        .take(100)
+        .take(MAX_SNIPPET_CHARS)
         .collect()
 }
 

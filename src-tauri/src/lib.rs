@@ -24,19 +24,21 @@ mod tray;
 mod watcher;
 
 use clipboard_monitor::{
-    ensure_clothesline_window, hide_clothesline_window, start_clipboard_background_tasks,
-    ClipboardPolicy, ClipboardRuntime, PasteClipboardResult, CLIPBOARD_WINDOW_LABEL,
+    destroy_clothesline_window, ensure_clothesline_window, hide_clothesline_window,
+    start_clipboard_background_tasks, ClipboardPolicy, ClipboardRuntime, PasteClipboardResult,
+    CLIPBOARD_WINDOW_LABEL,
 };
-use clipboard_store::{ClipboardItem, ClipboardStats};
+use clipboard_store::{ClipboardItem, ClipboardStats, MAX_CLIPBOARD_IMAGE_BYTES};
 use ocr::{ocr_screenshot_region_blocking, OcrResult};
 use permissions::MacosPermissionsStatus;
 use screenshot::{
     close_all_pin_windows, close_pin_window, complete_screenshot_copy, copy_pin_image,
-    copy_screenshot_color, copy_screenshot_text, decode_base64, ensure_screenshot_overlay_window,
-    hide_screenshot_overlay, pin_clipboard_image_blocking, pin_id_from_label,
-    pin_screenshot_blocking, reveal_screenshot_overlay, save_pin_image_blocking,
-    save_screenshot_file_blocking, set_pin_opacity, start_screenshot_blocking, LogicalRect,
-    ScreenPinMeta, ScreenshotMonitorSession, ScreenshotRuntime, SCREENSHOT_OVERLAY_LABEL,
+    copy_screenshot_color, copy_screenshot_text, destroy_screenshot_overlay_window,
+    ensure_screenshot_overlay_window, hide_screenshot_overlay, pin_clipboard_image_blocking,
+    pin_id_from_label, pin_screenshot_blocking, reveal_screenshot_overlay,
+    save_pin_image_blocking, save_screenshot_file_blocking, set_pin_opacity,
+    start_screenshot_blocking, LogicalRect, ScreenPinMeta, ScreenshotMonitorSession,
+    ScreenshotRuntime, SCREENSHOT_OVERLAY_LABEL,
 };
 use translate::{
     open_os_language_settings, LocalRouteCheckResult, MacosDownloadResult, NativeTranslateResult,
@@ -51,12 +53,14 @@ use docs::{
 };
 
 use git_sync::{
-    get_git_status, git_clone_into_dir, git_commit_and_push, git_init_bind, git_pull_prepare,
-    git_test_connection, GitAuth, GitConnectionResult, GitPullResult, GitPushResult, GitStatus,
+    get_git_status, get_git_status_with_options, git_clone_into_dir, git_commit_and_push,
+    git_init_bind, git_pull_prepare, git_test_connection, is_valid_git_branch_name, GitAuth,
+    GitConnectionResult, GitPullResult, GitPushResult, GitStatus,
 };
 use quick_capture::{
-    ensure_quick_capture_window, hide_quick_capture_window, sync_all_global_shortcuts,
-    toggle_quick_capture_window, GlobalShortcutsSpec, QUICK_CAPTURE_LABEL,
+    destroy_quick_capture_window, ensure_quick_capture_window, hide_quick_capture_window,
+    sync_all_global_shortcuts, toggle_quick_capture_window, GlobalShortcutsSpec,
+    QUICK_CAPTURE_LABEL,
 };
 use sticky::{
     apply_sticky_opacity, apply_sticky_pinned, capture_window_bounds, close_all_sticky_windows,
@@ -131,8 +135,11 @@ impl ExitFlushCoordinator {
     }
 }
 
-/// 发起优雅退出：先通知主窗口与已开便签窗口刷盘（带 1500ms 硬超时防卡死），完成后再停服退出
+/// 发起优雅退出：先同步刷盘便签几何并通知主窗口与已开便签窗口刷盘（带 1500ms 硬超时防卡死），完成后再停服退出
 pub fn request_graceful_exit(app: &AppHandle) {
+    if let Some(sticky) = app.try_state::<StickyState>() {
+        sticky.flush_bounds_now();
+    }
     let Some(coord) = app.try_state::<Arc<ExitFlushCoordinator>>() else {
         if let Some(mobile) = app.try_state::<MobileServerState>() {
             let _ = mobile.stop();
@@ -185,6 +192,9 @@ pub fn request_graceful_exit(app: &AppHandle) {
     let app_handle = app.clone();
     std::thread::spawn(move || {
         let _ = done_rx.recv_timeout(Duration::from_millis(1500));
+        if let Some(sticky) = app_handle.try_state::<StickyState>() {
+            sticky.flush_bounds_now();
+        }
         if let Some(mobile) = app_handle.try_state::<MobileServerState>() {
             let _ = mobile.stop();
         }
@@ -253,10 +263,14 @@ fn save_app_config_cmd(
     }
     config.data_dir = config.active_data_dir().to_string_lossy().to_string();
     save_app_config(&state.config_path, &config)?;
-    {
+    let prev_spec = {
         let mut guard = state.config.lock().unwrap();
+        let prev = read_shortcuts_spec(&guard);
         *guard = config.clone();
-    }
+        prev
+    };
+    let next_spec = read_shortcuts_spec(&config);
+    sync_prewarmed_hidden_windows(&app, &prev_spec, &next_spec);
     if let Some(cb) = app.try_state::<Arc<ClipboardRuntime>>() {
         cb.sync_policy(
             &app,
@@ -282,119 +296,140 @@ fn save_app_config_cmd(
 
 #[tauri::command]
 async fn pick_data_dir(app: AppHandle) -> Option<String> {
-    let folder = app.dialog().file().blocking_pick_folder();
-    folder.map(|fp| fp.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        app.dialog()
+            .file()
+            .blocking_pick_folder()
+            .map(|fp| fp.to_string())
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
+/// 异步切换数据目录，按迁移模式复制或初始化目录并重建文件监听器
 #[tauri::command]
-fn switch_data_dir(
+async fn switch_data_dir(
     app: AppHandle,
     target_dir: String,
     mode: String,
-    state: State<'_, AppRuntime>,
-    watcher_state: State<'_, WatcherState>,
 ) -> Result<WorkspaceBundle, String> {
-    let target = PathBuf::from(target_dir.trim());
-    if target.as_os_str().is_empty() {
-        return Err("Target directory cannot be empty".to_string());
-    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppRuntime>();
+        let watcher_state = app.state::<WatcherState>();
+        let target = PathBuf::from(target_dir.trim());
+        if target.as_os_str().is_empty() {
+            return Err("Target directory cannot be empty".to_string());
+        }
 
-    let current = current_data_dir(&state);
-    if mode == "copy_current" && current != target {
-        copy_workspace_files(&current, &target)?;
-    } else {
-        std::fs::create_dir_all(&target)
-            .map_err(|e| format!("Failed to create target dir {}: {e}", target.display()))?;
-    }
-
-    {
-        let mut cfg = state.config.lock().unwrap();
-        let target_str = target.to_string_lossy().to_string();
-        if cfg.storage_mode == "git" {
-            cfg.git_data_dir = target_str.clone();
-            if cfg.local_data_dir == target_str {
-                cfg.local_data_dir = derive_sibling_dir(&target, "Anchor-Local")
-                    .to_string_lossy()
-                    .to_string();
-            }
-            let st = get_git_status(&target);
-            if st.is_repo && !st.remote_url.is_empty() {
-                cfg.git_remote_url = st.remote_url;
-                cfg.git_branch = st.branch;
-            }
+        let current = current_data_dir(&state);
+        if mode == "copy_current" && current != target {
+            copy_workspace_files(&current, &target)?;
         } else {
-            cfg.local_data_dir = target_str.clone();
-            if cfg.git_data_dir == target_str {
-                cfg.git_data_dir = derive_sibling_dir(&target, "Anchor-Git")
-                    .to_string_lossy()
-                    .to_string();
+            std::fs::create_dir_all(&target)
+                .map_err(|e| format!("Failed to create target dir {}: {e}", target.display()))?;
+        }
+
+        {
+            let mut cfg = state.config.lock().unwrap();
+            let target_str = target.to_string_lossy().to_string();
+            if cfg.storage_mode == "git" {
+                cfg.git_data_dir = target_str.clone();
+                if cfg.local_data_dir == target_str {
+                    cfg.local_data_dir = derive_sibling_dir(&target, "Anchor-Local")
+                        .to_string_lossy()
+                        .to_string();
+                }
+                let st = get_git_status(&target);
+                if st.is_repo && !st.remote_url.is_empty() {
+                    cfg.git_remote_url = st.remote_url;
+                    if !st.is_detached && is_valid_git_branch_name(&st.branch) {
+                        cfg.git_branch = st.branch;
+                    }
+                }
+            } else {
+                cfg.local_data_dir = target_str.clone();
+                if cfg.git_data_dir == target_str {
+                    cfg.git_data_dir = derive_sibling_dir(&target, "Anchor-Git")
+                        .to_string_lossy()
+                        .to_string();
+                }
             }
+            cfg.data_dir = target_str;
+            save_app_config(&state.config_path, &cfg)?;
         }
-        cfg.data_dir = target_str;
-        save_app_config(&state.config_path, &cfg)?;
-    }
 
-    if let Ok(mut w_guard) = watcher_state.0.lock() {
-        *w_guard = start_watcher(app.clone(), target.clone(), state.tracker.clone()).ok();
-    }
-    close_all_sticky_windows(&app, Some(&current), Some(&state.tracker));
-    if let Some(mobile) = app.try_state::<MobileServerState>() {
-        mobile.broadcast_external_change("workspace-switched");
-    }
-
-    load_workspace(&target)
-}
-
-#[tauri::command]
-fn switch_storage_mode_cmd(
-    app: AppHandle,
-    mode: String,
-    migration: String,
-    state: State<'_, AppRuntime>,
-    watcher_state: State<'_, WatcherState>,
-) -> Result<SwitchStorageModeResult, String> {
-    if mode != "local" && mode != "git" {
-        return Err(format!("Unsupported storage mode: {mode}"));
-    }
-
-    let (src_dir, dst_dir, updated_cfg) = {
-        let mut cfg = state.config.lock().unwrap();
-        let src = cfg.active_data_dir();
-        cfg.storage_mode = mode.clone();
-        let dst = cfg.active_data_dir();
-        if migration == "copy_current" && src != dst {
-            copy_workspace_files(&src, &dst)?;
-        } else {
-            std::fs::create_dir_all(&dst)
-                .map_err(|e| format!("Failed to create target dir {}: {e}", dst.display()))?;
-        }
-        cfg.data_dir = dst.to_string_lossy().to_string();
-        if cfg.storage_mode == "git" {
-            let st = get_git_status(&dst);
-            if st.is_repo && !st.remote_url.is_empty() {
-                cfg.git_remote_url = st.remote_url;
-                cfg.git_branch = st.branch;
-            }
-        }
-        save_app_config(&state.config_path, &cfg)?;
-        (src, dst, cfg.clone())
-    };
-
-    if src_dir != dst_dir {
         if let Ok(mut w_guard) = watcher_state.0.lock() {
-            *w_guard = start_watcher(app.clone(), dst_dir.clone(), state.tracker.clone()).ok();
+            *w_guard = start_watcher(app.clone(), target.clone(), state.tracker.clone()).ok();
         }
-        close_all_sticky_windows(&app, Some(&src_dir), Some(&state.tracker));
+        close_all_sticky_windows(&app, Some(&current), Some(&state.tracker));
         if let Some(mobile) = app.try_state::<MobileServerState>() {
             mobile.broadcast_external_change("workspace-switched");
         }
-    }
 
-    let workspace = load_workspace(&dst_dir)?;
-    Ok(SwitchStorageModeResult {
-        config: updated_cfg,
-        workspace,
+        load_workspace(&target)
     })
+    .await
+    .map_err(|e| format!("Failed to switch data dir: {e}"))?
+}
+
+/// 异步切换本地/Git 存储模式并处理工作区数据迁移与目录切换
+#[tauri::command]
+async fn switch_storage_mode_cmd(
+    app: AppHandle,
+    mode: String,
+    migration: String,
+) -> Result<SwitchStorageModeResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if mode != "local" && mode != "git" {
+            return Err(format!("Unsupported storage mode: {mode}"));
+        }
+        let state = app.state::<AppRuntime>();
+        let watcher_state = app.state::<WatcherState>();
+
+        let (src_dir, dst_dir, updated_cfg) = {
+            let mut cfg = state.config.lock().unwrap();
+            let src = cfg.active_data_dir();
+            cfg.storage_mode = mode.clone();
+            let dst = cfg.active_data_dir();
+            if migration == "copy_current" && src != dst {
+                copy_workspace_files(&src, &dst)?;
+            } else {
+                std::fs::create_dir_all(&dst)
+                    .map_err(|e| format!("Failed to create target dir {}: {e}", dst.display()))?;
+            }
+            cfg.data_dir = dst.to_string_lossy().to_string();
+            if cfg.storage_mode == "git" {
+                let st = get_git_status(&dst);
+                if st.is_repo && !st.remote_url.is_empty() {
+                    cfg.git_remote_url = st.remote_url;
+                    if !st.is_detached && is_valid_git_branch_name(&st.branch) {
+                        cfg.git_branch = st.branch;
+                    }
+                }
+            }
+            save_app_config(&state.config_path, &cfg)?;
+            (src, dst, cfg.clone())
+        };
+
+        if src_dir != dst_dir {
+            if let Ok(mut w_guard) = watcher_state.0.lock() {
+                *w_guard = start_watcher(app.clone(), dst_dir.clone(), state.tracker.clone()).ok();
+            }
+            close_all_sticky_windows(&app, Some(&src_dir), Some(&state.tracker));
+            if let Some(mobile) = app.try_state::<MobileServerState>() {
+                mobile.broadcast_external_change("workspace-switched");
+            }
+        }
+
+        let workspace = load_workspace(&dst_dir)?;
+        Ok(SwitchStorageModeResult {
+            config: updated_cfg,
+            workspace,
+        })
+    })
+    .await
+    .map_err(|e| format!("Failed to switch storage mode: {e}"))?
 }
 
 #[tauri::command]
@@ -406,36 +441,46 @@ fn open_data_dir(app: AppHandle, state: State<'_, AppRuntime>) -> Result<(), Str
         .map_err(|e| format!("Failed to open data directory: {e}"))
 }
 
+/// 异步加载当前工作区全部分片数据包
 #[tauri::command]
-fn load_workspace_cmd(state: State<'_, AppRuntime>) -> Result<WorkspaceBundle, String> {
-    let dir = current_data_dir(&state);
-    load_workspace(&dir)
+async fn load_workspace_cmd(app: AppHandle) -> Result<WorkspaceBundle, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppRuntime>();
+        let dir = current_data_dir(&state);
+        load_workspace(&dir)
+    })
+    .await
+    .map_err(|e| format!("Failed to load workspace: {e}"))?
 }
 
 /// 保存工作区数据分片；默认与磁盘记录做 LWW 合并并清理 3 天过期墓碑，`replace = Some(true)` 时执行全量覆盖
 #[tauri::command]
-fn save_shard_cmd(
+async fn save_shard_cmd(
     app: AppHandle,
     shard: String,
     payload_json: String,
     replace: Option<bool>,
-    state: State<'_, AppRuntime>,
 ) -> Result<SaveResult, String> {
-    let dir = current_data_dir(&state);
-    let res = {
-        let _guard = state.shard_lock.lock().unwrap();
-        save_shard_with_options(
-            &dir,
-            &shard,
-            &payload_json,
-            &state.tracker,
-            replace.unwrap_or(false),
-        )?
-    };
-    if let Some(mobile) = app.try_state::<MobileServerState>() {
-        mobile.broadcast_external_change(&shard);
-    }
-    Ok(res)
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppRuntime>();
+        let dir = current_data_dir(&state);
+        let res = {
+            let _guard = state.shard_lock.lock().unwrap();
+            save_shard_with_options(
+                &dir,
+                &shard,
+                &payload_json,
+                &state.tracker,
+                replace.unwrap_or(false),
+            )?
+        };
+        if let Some(mobile) = app.try_state::<MobileServerState>() {
+            mobile.broadcast_external_change(&shard);
+        }
+        Ok(res)
+    })
+    .await
+    .map_err(|e| format!("Failed to save shard: {e}"))?
 }
 
 /// 快捷记录浮窗原子追加单条待办或灵感（后端持统一写锁读盘前插，避免多窗口整片覆写）
@@ -475,22 +520,27 @@ fn list_snapshots_cmd(state: State<'_, AppRuntime>) -> Vec<SnapshotInfo> {
     list_snapshots(&dir)
 }
 
+/// 异步恢复指定日期的自动快照并通知移动端全量刷新
 #[tauri::command]
-fn restore_snapshot_cmd(
+async fn restore_snapshot_cmd(
     app: AppHandle,
     date_key: String,
-    state: State<'_, AppRuntime>,
 ) -> Result<WorkspaceBundle, String> {
-    let dir = current_data_dir(&state);
-    close_all_sticky_windows(&app, Some(&dir), Some(&state.tracker));
-    let bundle = {
-        let _guard = state.shard_lock.lock().unwrap();
-        restore_snapshot(&dir, &date_key, &state.tracker)?
-    };
-    if let Some(mobile) = app.try_state::<MobileServerState>() {
-        mobile.broadcast_external_change("workspace");
-    }
-    Ok(bundle)
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppRuntime>();
+        let dir = current_data_dir(&state);
+        close_all_sticky_windows(&app, Some(&dir), Some(&state.tracker));
+        let bundle = {
+            let _guard = state.shard_lock.lock().unwrap();
+            restore_snapshot(&dir, &date_key, &state.tracker)?
+        };
+        if let Some(mobile) = app.try_state::<MobileServerState>() {
+            mobile.broadcast_external_change("workspace");
+        }
+        Ok(bundle)
+    })
+    .await
+    .map_err(|e| format!("Failed to restore snapshot: {e}"))?
 }
 
 #[tauri::command]
@@ -515,6 +565,143 @@ async fn toggle_quick_capture_cmd(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 fn hide_quick_capture_cmd(app: AppHandle) -> Result<(), String> {
     hide_quick_capture_window(&app)
+}
+
+/// 根据配置开关延后 1.5 秒在后台按需预热已启用的隐藏浮窗；建窗前后实时核查开关，避免建窗期间关闭造成残留
+fn schedule_conditional_prewarm(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            let is_enabled = |pick: fn(&AppConfig) -> bool| -> bool {
+                app.try_state::<AppRuntime>()
+                    .and_then(|rt| rt.config.lock().ok().map(|cfg| pick(&cfg)))
+                    .unwrap_or(false)
+            };
+            if is_enabled(|c| c.quick_capture_enabled) {
+                let _ = ensure_quick_capture_window(&app);
+                if is_feature_still_disabled(&app, |c| c.quick_capture_enabled) {
+                    destroy_quick_capture_window(&app, |a| {
+                        is_feature_still_disabled(a, |c| c.quick_capture_enabled)
+                    });
+                }
+            }
+            if is_enabled(|c| c.clipboard_enabled) {
+                let _ = ensure_clothesline_window(&app);
+                if is_feature_still_disabled(&app, |c| c.clipboard_enabled) {
+                    destroy_clothesline_window(&app, |a| {
+                        is_feature_still_disabled(a, |c| c.clipboard_enabled)
+                    });
+                }
+            }
+            if is_enabled(|c| c.screenshot_enabled) {
+                let _ = ensure_screenshot_overlay_window(&app);
+                if is_feature_still_disabled(&app, |c| c.screenshot_enabled) {
+                    destroy_screenshot_overlay_window(&app, |a| {
+                        is_feature_still_disabled(a, |c| c.screenshot_enabled)
+                    });
+                }
+            }
+        })
+        .await;
+    });
+}
+
+/// 统一处理单个隐藏浮窗开关变更：开启时后台异步预热并在建窗后复查开关；关闭时先立即隐藏，延迟 40ms 后在主线程二次核查再安全销毁
+fn sync_single_prewarmed_window(
+    app: &AppHandle,
+    enabled: bool,
+    ensure_fn: fn(&AppHandle),
+    hide_fn: fn(&AppHandle),
+    destroy_fn: fn(&AppHandle, fn(&AppConfig) -> bool),
+    config_flag: fn(&AppConfig) -> bool,
+) {
+    let app_c = app.clone();
+    if enabled {
+        tauri::async_runtime::spawn_blocking(move || {
+            ensure_fn(&app_c);
+            // 后台建窗耗时可能超过 40ms：建窗完成后立即复查开关，若已被用户关闭则及时销毁回收
+            if is_feature_still_disabled(&app_c, config_flag) {
+                destroy_fn(&app_c, config_flag);
+            }
+        });
+    } else {
+        hide_fn(&app_c);
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            destroy_fn(&app_c, config_flag);
+        });
+    }
+}
+
+/// 核查配置中指定功能开关是否仍处于关闭态（供主线程销毁闭包内实时复核）
+fn is_feature_still_disabled(app: &AppHandle, config_flag: fn(&AppConfig) -> bool) -> bool {
+    app.try_state::<AppRuntime>()
+        .and_then(|rt| rt.config.lock().ok().map(|cfg| !config_flag(&cfg)))
+        .unwrap_or(false)
+}
+
+/// 响应功能开关变化：关闭时先隐藏再延迟 40ms 二次核查后安全销毁闲置隐藏窗，重开时后台异步预热
+fn sync_prewarmed_hidden_windows(
+    app: &AppHandle,
+    prev: &GlobalShortcutsSpec,
+    next: &GlobalShortcutsSpec,
+) {
+    if prev.quick_capture.1 != next.quick_capture.1 {
+        sync_single_prewarmed_window(
+            app,
+            next.quick_capture.1,
+            |a| {
+                let _ = ensure_quick_capture_window(a);
+            },
+            |a| {
+                let _ = hide_quick_capture_window(a);
+            },
+            |a, flag| {
+                destroy_quick_capture_window(a, move |app_inner| {
+                    is_feature_still_disabled(app_inner, flag)
+                });
+            },
+            |c| c.quick_capture_enabled,
+        );
+    }
+
+    if prev.clipboard.1 != next.clipboard.1 {
+        sync_single_prewarmed_window(
+            app,
+            next.clipboard.1,
+            |a| {
+                let _ = ensure_clothesline_window(a);
+            },
+            |a| {
+                let _ = hide_clothesline_window(a);
+            },
+            |a, flag| {
+                destroy_clothesline_window(a, move |app_inner| {
+                    is_feature_still_disabled(app_inner, flag)
+                });
+            },
+            |c| c.clipboard_enabled,
+        );
+    }
+
+    if prev.screenshot.1 != next.screenshot.1 {
+        sync_single_prewarmed_window(
+            app,
+            next.screenshot.1,
+            |a| {
+                let _ = ensure_screenshot_overlay_window(a);
+            },
+            |a| {
+                hide_screenshot_overlay(a, true);
+            },
+            |a, flag| {
+                destroy_screenshot_overlay_window(a, move |app_inner| {
+                    is_feature_still_disabled(app_inner, flag)
+                });
+            },
+            |c| c.screenshot_enabled,
+        );
+    }
 }
 
 fn read_shortcuts_spec(cfg: &AppConfig) -> GlobalShortcutsSpec {
@@ -587,15 +774,78 @@ fn cancel_screenshot_cmd(app: AppHandle) {
     hide_screenshot_overlay(&app, true);
 }
 
+/// 解码前端通过 `encodeURIComponent` 编码的 IPC 请求头字符串（零额外依赖）
+fn decode_percent_utf8(input: &str) -> Result<String, String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("IPC 请求头百分号编码不完整".to_string());
+            }
+            let hi = (bytes[i + 1] as char)
+                .to_digit(16)
+                .ok_or_else(|| "IPC 请求头百分号编码非法".to_string())?;
+            let lo = (bytes[i + 2] as char)
+                .to_digit(16)
+                .ok_or_else(|| "IPC 请求头百分号编码非法".to_string())?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|e| format!("IPC 请求头 UTF-8 解码失败：{e}"))
+}
+
+/// 读取原生二进制 IPC 请求中的原始字节载荷（拒绝 JSON 文本回退以防内存膨胀）
+fn extract_raw_ipc_bytes(request: &tauri::ipc::Request<'_>) -> Result<Vec<u8>, String> {
+    match request.body() {
+        tauri::ipc::InvokeBody::Raw(bytes) => Ok(bytes.clone()),
+        tauri::ipc::InvokeBody::Json(_) => {
+            Err("该接口仅接受原始二进制载荷（Uint8Array / ArrayBuffer）".to_string())
+        }
+    }
+}
+
+/// 读取并解码指定名称的 IPC 请求头
+fn extract_decoded_header(
+    request: &tauri::ipc::Request<'_>,
+    name: &str,
+) -> Result<String, String> {
+    let raw = request
+        .headers()
+        .get(name)
+        .ok_or_else(|| format!("缺少必要请求头：{name}"))?
+        .to_str()
+        .map_err(|e| format!("请求头 {name} 含非法字符：{e}"))?;
+    decode_percent_utf8(raw)
+}
+
+/// 校验原生二进制截图载荷非空且未超限（与剪贴板图片 20 MB 上限对齐）
+fn validate_screenshot_png_bytes(bytes: &[u8]) -> Result<(), String> {
+    if bytes.is_empty() {
+        return Err("截图图片内容为空".to_string());
+    }
+    if bytes.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+        return Err("截图图片超过 20 MB 上限".to_string());
+    }
+    Ok(())
+}
+
+/// 通过原生二进制 IPC 接收截图 PNG 原始字节并异步写入系统剪贴板与历史记录
 #[tauri::command]
-fn complete_screenshot_copy_cmd(
+async fn complete_screenshot_copy_cmd(
     app: AppHandle,
-    png_base64: String,
-    _width: u32,
-    _height: u32,
+    request: tauri::ipc::Request<'_>,
 ) -> Result<(), String> {
-    let bytes = decode_base64(&png_base64)?;
-    complete_screenshot_copy(&app, &bytes)
+    let bytes = extract_raw_ipc_bytes(&request)?;
+    validate_screenshot_png_bytes(&bytes)?;
+    tauri::async_runtime::spawn_blocking(move || complete_screenshot_copy(&app, &bytes))
+        .await
+        .map_err(|e| format!("Failed to copy screenshot: {e}"))?
 }
 
 #[tauri::command]
@@ -603,26 +853,48 @@ fn copy_screenshot_color_cmd(app: AppHandle, hex_color: String) -> Result<(), St
     copy_screenshot_color(&app, &hex_color)
 }
 
+/// 通过原生二进制 IPC 接收截图 PNG 原始字节并弹出系统保存对话框异步落盘
 #[tauri::command]
 async fn save_screenshot_file_cmd(
     app: AppHandle,
-    png_base64: String,
+    request: tauri::ipc::Request<'_>,
 ) -> Result<Option<String>, String> {
-    let bytes = decode_base64(&png_base64)?;
+    let bytes = extract_raw_ipc_bytes(&request)?;
+    validate_screenshot_png_bytes(&bytes)?;
     tauri::async_runtime::spawn_blocking(move || save_screenshot_file_blocking(&app, &bytes))
         .await
         .map_err(|e| format!("Failed to save screenshot file: {e}"))?
 }
 
+/// 通过原生二进制 IPC 接收截图 PNG 原始字节与逻辑几何头信息，创建屏幕置顶贴图窗
 #[tauri::command]
 async fn pin_screenshot_cmd(
     app: AppHandle,
-    png_base64: String,
-    width: u32,
-    height: u32,
-    rect: LogicalRect,
+    request: tauri::ipc::Request<'_>,
 ) -> Result<ScreenPinMeta, String> {
-    let bytes = decode_base64(&png_base64)?;
+    let bytes = extract_raw_ipc_bytes(&request)?;
+    validate_screenshot_png_bytes(&bytes)?;
+    let width: u32 = extract_decoded_header(&request, "x-width")?
+        .parse()
+        .map_err(|_| "无效的贴图宽度参数".to_string())?;
+    let height: u32 = extract_decoded_header(&request, "x-height")?
+        .parse()
+        .map_err(|_| "无效的贴图高度参数".to_string())?;
+    if width == 0 || height == 0 {
+        return Err("贴图像素尺寸必须大于 0".to_string());
+    }
+    let rect_json = extract_decoded_header(&request, "x-rect")?;
+    let rect: LogicalRect = serde_json::from_str(&rect_json)
+        .map_err(|e| format!("解析贴图逻辑坐标失败：{e}"))?;
+    if !rect.x.is_finite()
+        || !rect.y.is_finite()
+        || !rect.width.is_finite()
+        || !rect.height.is_finite()
+        || rect.width <= 0.0
+        || rect.height <= 0.0
+    {
+        return Err("贴图逻辑坐标参数无效".to_string());
+    }
     tauri::async_runtime::spawn_blocking(move || {
         pin_screenshot_blocking(&app, &bytes, width, height, rect)
     })
@@ -640,12 +912,20 @@ async fn pin_clipboard_image_cmd(
         .map_err(|e| format!("Failed to pin clipboard image: {e}"))?
 }
 
+/// 异步读取屏幕贴图原始 PNG 字节流并以二进制响应返回前端
 #[tauri::command]
-fn read_pin_image_cmd(
+async fn read_pin_image_cmd(
+    app: AppHandle,
     pin_id: String,
-    ss: State<'_, Arc<ScreenshotRuntime>>,
 ) -> Result<tauri::ipc::Response, String> {
-    let bytes = ss.read_pin_bytes(&pin_id)?;
+    let ss = app
+        .try_state::<Arc<ScreenshotRuntime>>()
+        .ok_or_else(|| "ScreenshotRuntime not initialized".to_string())?
+        .inner()
+        .clone();
+    let bytes = tauri::async_runtime::spawn_blocking(move || ss.read_pin_bytes(&pin_id))
+        .await
+        .map_err(|e| format!("Failed to read pin image: {e}"))??;
     Ok(tauri::ipc::Response::new(bytes))
 }
 
@@ -672,9 +952,12 @@ fn close_all_pin_windows_cmd(app: AppHandle) {
     close_all_pin_windows(&app);
 }
 
+/// 异步将屏幕贴图原图复制回系统剪贴板并记录剪贴板历史
 #[tauri::command]
-fn copy_pin_image_cmd(app: AppHandle, pin_id: String) -> Result<(), String> {
-    copy_pin_image(&app, &pin_id)
+async fn copy_pin_image_cmd(app: AppHandle, pin_id: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || copy_pin_image(&app, &pin_id))
+        .await
+        .map_err(|e| format!("Failed to copy pin image: {e}"))?
 }
 
 #[tauri::command]
@@ -720,13 +1003,37 @@ fn list_clipboard_items_cmd(cb: State<'_, Arc<ClipboardRuntime>>) -> Vec<Clipboa
     cb.list_items()
 }
 
+/// 异步读取剪贴板缓存图片或来源图标原始字节流
 #[tauri::command]
-fn read_clipboard_asset_cmd(
+async fn read_clipboard_asset_cmd(
+    app: AppHandle,
     rel_path: String,
-    cb: State<'_, Arc<ClipboardRuntime>>,
 ) -> Result<tauri::ipc::Response, String> {
-    let bytes = cb.read_asset_bytes(&rel_path)?;
+    let cb = app
+        .try_state::<Arc<ClipboardRuntime>>()
+        .ok_or_else(|| "Clipboard runtime not initialized".to_string())?
+        .inner()
+        .clone();
+    let bytes = tauri::async_runtime::spawn_blocking(move || cb.read_asset_bytes(&rel_path))
+        .await
+        .map_err(|e| format!("Failed to read clipboard asset: {e}"))??;
     Ok(tauri::ipc::Response::new(bytes))
+}
+
+/// 按需异步读取剪贴板条目的完整文本内容（供外置大文本预览弹窗加载全文）
+#[tauri::command]
+async fn read_clipboard_item_text_cmd(
+    app: AppHandle,
+    id: String,
+) -> Result<String, String> {
+    let cb = app
+        .try_state::<Arc<ClipboardRuntime>>()
+        .ok_or_else(|| "Clipboard runtime not initialized".to_string())?
+        .inner()
+        .clone();
+    tauri::async_runtime::spawn_blocking(move || cb.read_item_full_text(&id))
+        .await
+        .map_err(|e| format!("Failed to read clipboard item text: {e}"))?
 }
 
 #[tauri::command]
@@ -857,11 +1164,15 @@ fn update_quick_capture_shortcut_cmd(
 
     sync_all_global_shortcuts(&app, &prev, &next)?;
 
-    let mut guard = state.config.lock().unwrap();
-    guard.quick_capture_shortcut = trimmed;
-    guard.quick_capture_enabled = enabled;
-    save_app_config(&state.config_path, &guard)?;
-    Ok(guard.clone())
+    let updated_cfg = {
+        let mut guard = state.config.lock().unwrap();
+        guard.quick_capture_shortcut = trimmed;
+        guard.quick_capture_enabled = enabled;
+        save_app_config(&state.config_path, &guard)?;
+        guard.clone()
+    };
+    sync_prewarmed_hidden_windows(&app, &prev, &next);
+    Ok(updated_cfg)
 }
 
 #[tauri::command]
@@ -905,23 +1216,27 @@ fn update_clipboard_shortcut_cmd(
 
     sync_all_global_shortcuts(&app, &prev, &next)?;
 
-    let mut guard = state.config.lock().unwrap();
-    guard.clipboard_shortcut = trimmed;
-    guard.clipboard_enabled = enabled;
-    save_app_config(&state.config_path, &guard)?;
-    // 同步剪贴板运行态策略，确保关闭总开关后后台监听线程立即停止采集
+    let updated_cfg = {
+        let mut guard = state.config.lock().unwrap();
+        guard.clipboard_shortcut = trimmed;
+        guard.clipboard_enabled = enabled;
+        save_app_config(&state.config_path, &guard)?;
+        guard.clone()
+    };
+    // 释放配置锁后再同步剪贴板运行态策略与预热窗口，缩短持锁粒度
     if let Some(cb) = app.try_state::<Arc<ClipboardRuntime>>() {
         cb.sync_policy(
             &app,
             ClipboardPolicy {
-                enabled: guard.clipboard_enabled,
-                retention: guard.clipboard_retention.clone(),
-                max_size_mb: guard.clipboard_max_size_mb,
-                ignored_apps: guard.clipboard_ignored_apps.clone(),
+                enabled: updated_cfg.clipboard_enabled,
+                retention: updated_cfg.clipboard_retention.clone(),
+                max_size_mb: updated_cfg.clipboard_max_size_mb,
+                ignored_apps: updated_cfg.clipboard_ignored_apps.clone(),
             },
         );
     }
-    Ok(guard.clone())
+    sync_prewarmed_hidden_windows(&app, &prev, &next);
+    Ok(updated_cfg)
 }
 
 #[tauri::command]
@@ -941,11 +1256,15 @@ fn update_screenshot_shortcut_cmd(
 
     sync_all_global_shortcuts(&app, &prev, &next)?;
 
-    let mut guard = state.config.lock().unwrap();
-    guard.screenshot_shortcut = trimmed;
-    guard.screenshot_enabled = enabled;
-    save_app_config(&state.config_path, &guard)?;
-    Ok(guard.clone())
+    let updated_cfg = {
+        let mut guard = state.config.lock().unwrap();
+        guard.screenshot_shortcut = trimmed;
+        guard.screenshot_enabled = enabled;
+        save_app_config(&state.config_path, &guard)?;
+        guard.clone()
+    };
+    sync_prewarmed_hidden_windows(&app, &prev, &next);
+    Ok(updated_cfg)
 }
 
 #[tauri::command]
@@ -1072,22 +1391,34 @@ fn cancel_translation_download_cmd(
 
 /// 删除本地翻译语言包并向所有窗口广播缓存驱逐事件（通知截图窗口清理工作线程模型缓存）
 #[tauri::command]
-fn delete_translation_lang_pack_cmd(
+async fn delete_translation_lang_pack_cmd(
     app: AppHandle,
     lang: String,
-    tr: State<'_, Arc<TranslateRuntime>>,
 ) -> Result<(), String> {
-    tr.delete_lang_pack(&lang)?;
+    let tr = app
+        .try_state::<Arc<TranslateRuntime>>()
+        .ok_or_else(|| "TranslateRuntime not initialized".to_string())?
+        .inner()
+        .clone();
+    tr.delete_lang_pack(&lang).await?;
     let _ = app.emit("translate://pack-changed", lang);
     Ok(())
 }
 
+/// 异步读取离线翻译语言包模型或 WASM 运行时资产二进制流
 #[tauri::command]
-fn read_translation_asset_cmd(
+async fn read_translation_asset_cmd(
+    app: AppHandle,
     rel_path: String,
-    tr: State<'_, Arc<TranslateRuntime>>,
 ) -> Result<tauri::ipc::Response, String> {
-    let bytes = tr.read_asset_bytes(&rel_path)?;
+    let tr = app
+        .try_state::<Arc<TranslateRuntime>>()
+        .ok_or_else(|| "TranslateRuntime not initialized".to_string())?
+        .inner()
+        .clone();
+    let bytes = tauri::async_runtime::spawn_blocking(move || tr.read_asset_bytes(&rel_path))
+        .await
+        .map_err(|e| format!("Failed to read translation asset: {e}"))??;
     Ok(tauri::ipc::Response::new(bytes))
 }
 
@@ -1206,95 +1537,129 @@ fn delete_doc_entry_cmd(
 async fn import_md_files_cmd(
     app: AppHandle,
     target_dir_rel_path: String,
-    state: State<'_, AppRuntime>,
 ) -> Result<Vec<DocEntry>, String> {
-    let picked = app
-        .dialog()
-        .file()
-        .add_filter("Markdown", &["md", "markdown"])
-        .blocking_pick_files();
-    let Some(files) = picked else {
-        return Ok(vec![]);
-    };
-    let dir = current_data_dir(&state);
-    let mut imported = Vec::new();
-    for fp in files {
-        let src = PathBuf::from(fp.to_string());
-        if let Ok(entry) = import_md_file_into_dir(&dir, &src, &target_dir_rel_path, &state.tracker)
+    tauri::async_runtime::spawn_blocking(move || {
+        let picked = app
+            .dialog()
+            .file()
+            .add_filter("Markdown", &["md", "markdown"])
+            .blocking_pick_files();
+        let Some(files) = picked else {
+            return Ok(vec![]);
+        };
+        let state = app.state::<AppRuntime>();
+        let dir = current_data_dir(&state);
+        let mut imported = Vec::new();
         {
-            imported.push(entry);
+            let _guard = state.shard_lock.lock().unwrap();
+            for fp in files {
+                let src = PathBuf::from(fp.to_string());
+                if let Ok(entry) =
+                    import_md_file_into_dir(&dir, &src, &target_dir_rel_path, &state.tracker)
+                {
+                    imported.push(entry);
+                }
+            }
         }
-    }
-    Ok(imported)
+        if !imported.is_empty() {
+            if let Some(mobile) = app.try_state::<MobileServerState>() {
+                mobile.broadcast_external_change("docs");
+            }
+        }
+        Ok(imported)
+    })
+    .await
+    .map_err(|e| format!("Failed to import markdown files: {e}"))?
 }
 
 #[tauri::command]
 async fn import_md_folder_cmd(
     app: AppHandle,
     target_dir_rel_path: String,
-    state: State<'_, AppRuntime>,
 ) -> Result<Option<FolderImportResult>, String> {
-    let picked = app.dialog().file().blocking_pick_folder();
-    let Some(folder) = picked else {
-        return Ok(None);
-    };
-    let dir = current_data_dir(&state);
-    let src = PathBuf::from(folder.to_string());
-    let res = import_md_folder_into_dir(&dir, &src, &target_dir_rel_path, &state.tracker)?;
-    Ok(Some(res))
+    tauri::async_runtime::spawn_blocking(move || {
+        let picked = app.dialog().file().blocking_pick_folder();
+        let Some(folder) = picked else {
+            return Ok(None);
+        };
+        let state = app.state::<AppRuntime>();
+        let dir = current_data_dir(&state);
+        let src = PathBuf::from(folder.to_string());
+        let res = {
+            let _guard = state.shard_lock.lock().unwrap();
+            import_md_folder_into_dir(&dir, &src, &target_dir_rel_path, &state.tracker)?
+        };
+        if !res.imported_docs.is_empty() {
+            if let Some(mobile) = app.try_state::<MobileServerState>() {
+                mobile.broadcast_external_change("docs");
+            }
+        }
+        Ok(Some(res))
+    })
+    .await
+    .map_err(|e| format!("Failed to import markdown folder: {e}"))?
 }
 
+/// 异步批量导入外部拖入的 Markdown 文档与文件夹至知识库指定目录
 #[tauri::command]
-fn import_doc_paths_cmd(
+async fn import_doc_paths_cmd(
     app: AppHandle,
     paths: Vec<String>,
     target_dir_rel_path: String,
-    state: State<'_, AppRuntime>,
 ) -> Result<PathsImportResult, String> {
-    let dir = current_data_dir(&state);
-    let sources: Vec<PathBuf> = paths
-        .into_iter()
-        .map(|p| PathBuf::from(p.trim()))
-        .filter(|p| !p.as_os_str().is_empty())
-        .collect();
-    let res = {
-        let _guard = state.shard_lock.lock().unwrap();
-        import_doc_paths_into_dir(&dir, &sources, &target_dir_rel_path, &state.tracker)?
-    };
-    if !res.imported_docs.is_empty() {
-        if let Some(mobile) = app.try_state::<MobileServerState>() {
-            mobile.broadcast_external_change("docs");
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppRuntime>();
+        let dir = current_data_dir(&state);
+        let sources: Vec<PathBuf> = paths
+            .into_iter()
+            .map(|p| PathBuf::from(p.trim()))
+            .filter(|p| !p.as_os_str().is_empty())
+            .collect();
+        let res = {
+            let _guard = state.shard_lock.lock().unwrap();
+            import_doc_paths_into_dir(&dir, &sources, &target_dir_rel_path, &state.tracker)?
+        };
+        if !res.imported_docs.is_empty() {
+            if let Some(mobile) = app.try_state::<MobileServerState>() {
+                mobile.broadcast_external_change("docs");
+            }
         }
-    }
-    Ok(res)
+        Ok(res)
+    })
+    .await
+    .map_err(|e| format!("Failed to import doc paths: {e}"))?
 }
 
 #[tauri::command]
 async fn export_doc_file_cmd(
     app: AppHandle,
     rel_path: String,
-    state: State<'_, AppRuntime>,
 ) -> Result<Option<String>, String> {
-    let dir = current_data_dir(&state);
-    let file = read_doc_file(&dir, &rel_path)?;
-    let default_name = file
-        .rel_path
-        .rsplit('/')
-        .next()
-        .unwrap_or("document.md")
-        .to_string();
-    let picked = app
-        .dialog()
-        .file()
-        .set_file_name(&default_name)
-        .add_filter("Markdown", &["md"])
-        .blocking_save_file();
-    let Some(dest) = picked else {
-        return Ok(None);
-    };
-    let dest_path = PathBuf::from(dest.to_string());
-    storage::atomic_write_text(&dest_path, &file.content)?;
-    Ok(Some(dest_path.to_string_lossy().to_string()))
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppRuntime>();
+        let dir = current_data_dir(&state);
+        let file = read_doc_file(&dir, &rel_path)?;
+        let default_name = file
+            .rel_path
+            .rsplit('/')
+            .next()
+            .unwrap_or("document.md")
+            .to_string();
+        let picked = app
+            .dialog()
+            .file()
+            .set_file_name(&default_name)
+            .add_filter("Markdown", &["md"])
+            .blocking_save_file();
+        let Some(dest) = picked else {
+            return Ok(None);
+        };
+        let dest_path = PathBuf::from(dest.to_string());
+        storage::atomic_write_text(&dest_path, &file.content)?;
+        Ok(Some(dest_path.to_string_lossy().to_string()))
+    })
+    .await
+    .map_err(|e| format!("Failed to export doc file: {e}"))?
 }
 
 #[tauri::command]
@@ -1311,16 +1676,21 @@ async fn export_doc_pdf_cmd(
     } else {
         format!("{trimmed}.pdf")
     };
-    let picked = app
-        .dialog()
-        .file()
-        .set_file_name(&pdf_name)
-        .add_filter("PDF", &["pdf"])
-        .blocking_save_file();
-    let Some(dest) = picked else {
+    let app_for_dialog = app.clone();
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        app_for_dialog
+            .dialog()
+            .file()
+            .set_file_name(&pdf_name)
+            .add_filter("PDF", &["pdf"])
+            .blocking_save_file()
+            .map(|dest| PathBuf::from(dest.to_string()))
+    })
+    .await
+    .map_err(|e| format!("Failed to open PDF save dialog: {e}"))?;
+    let Some(mut dest_path) = picked else {
         return Ok(None);
     };
-    let mut dest_path = PathBuf::from(dest.to_string());
     if dest_path
         .extension()
         .and_then(|e| e.to_str())
@@ -1349,59 +1719,90 @@ fn reveal_doc_entry_cmd(
         .map_err(|e| format!("无法在系统中定位文件: {e}"))
 }
 
+/// 异步检索知识库增量内存搜索索引并返回相关性排序结果
 #[tauri::command]
-fn search_docs_cmd(
+async fn search_docs_cmd(
+    app: AppHandle,
     query: String,
-    state: State<'_, AppRuntime>,
 ) -> Result<Vec<DocSearchHit>, String> {
-    let dir = current_data_dir(&state);
-    search_docs(&dir, &query, 20)
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppRuntime>();
+        let dir = current_data_dir(&state);
+        search_docs(&dir, &query, 20)
+    })
+    .await
+    .map_err(|e| format!("Failed to search docs: {e}"))?
 }
 
 // ================= ATTACHMENT COMMANDS =================
 
 #[tauri::command]
 async fn pick_attachment_files_cmd(app: AppHandle, images_only: bool) -> Vec<String> {
-    let mut dialog = app.dialog().file();
-    if images_only {
-        dialog = dialog.add_filter(
-            "Images",
-            &["png", "jpg", "jpeg", "webp", "gif", "bmp", "svg", "heic"],
-        );
-    }
-    match dialog.blocking_pick_files() {
-        Some(files) => files.into_iter().map(|f| f.to_string()).collect(),
-        None => vec![],
-    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut dialog = app.dialog().file();
+        if images_only {
+            dialog = dialog.add_filter(
+                "Images",
+                &["png", "jpg", "jpeg", "webp", "gif", "bmp", "svg", "heic"],
+            );
+        }
+        match dialog.blocking_pick_files() {
+            Some(files) => files.into_iter().map(|f| f.to_string()).collect(),
+            None => vec![],
+        }
+    })
+    .await
+    .unwrap_or_default()
 }
 
+/// 异步导入本地文件到当前工作区附件目录
 #[tauri::command]
-fn import_attachment_file_cmd(
+async fn import_attachment_file_cmd(
+    app: AppHandle,
     source_path: String,
-    state: State<'_, AppRuntime>,
 ) -> Result<StoredAttachmentMeta, String> {
-    let dir = current_data_dir(&state);
-    import_attachment_file(&dir, &PathBuf::from(source_path))
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppRuntime>();
+        let dir = current_data_dir(&state);
+        import_attachment_file(&dir, &PathBuf::from(source_path))
+    })
+    .await
+    .map_err(|e| format!("Failed to import attachment file: {e}"))?
 }
 
+/// 通过原生二进制 IPC 保存附件原始字节流（消除 `Array.from(Uint8Array)` JSON 膨胀并异步卸载写盘）
 #[tauri::command]
-fn save_attachment_bytes_cmd(
-    file_name: String,
-    mime_type: String,
-    bytes: Vec<u8>,
+async fn save_attachment_bytes_cmd(
+    request: tauri::ipc::Request<'_>,
     state: State<'_, AppRuntime>,
 ) -> Result<StoredAttachmentMeta, String> {
+    let bytes = extract_raw_ipc_bytes(&request)?;
+    if bytes.is_empty() {
+        return Err("附件内容为空".to_string());
+    }
+    let file_name = extract_decoded_header(&request, "x-file-name")?;
+    let mime_type = extract_decoded_header(&request, "x-mime-type")?;
     let dir = current_data_dir(&state);
-    save_attachment_bytes(&dir, &file_name, &mime_type, &bytes)
+    tauri::async_runtime::spawn_blocking(move || {
+        save_attachment_bytes(&dir, &file_name, &mime_type, &bytes)
+    })
+    .await
+    .map_err(|e| format!("Failed to save attachment bytes: {e}"))?
 }
 
+/// 异步读取工作区附件并编码为 Data URL 返回前端渲染预览
 #[tauri::command]
-fn read_attachment_data_url_cmd(
+async fn read_attachment_data_url_cmd(
+    app: AppHandle,
     rel_path: String,
-    state: State<'_, AppRuntime>,
 ) -> Result<String, String> {
-    let dir = current_data_dir(&state);
-    read_attachment_data_url(&dir, &rel_path)
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppRuntime>();
+        let dir = current_data_dir(&state);
+        read_attachment_data_url(&dir, &rel_path)
+    })
+    .await
+    .map_err(|e| format!("Failed to read attachment data url: {e}"))?
 }
 
 #[tauri::command]
@@ -1447,66 +1848,100 @@ fn open_external_url_cmd(app: AppHandle, url: String) -> Result<(), String> {
         .map_err(|e| format!("Failed to open URL: {e}"))
 }
 
-/// 删除未再被知识库引用的附件物理文件（持统一写锁校验，避免与写盘竞态）
+/// 异步删除未再被知识库引用的附件物理文件（持统一写锁校验，避免阻塞异步工作池与写盘竞态）
 #[tauri::command]
-fn delete_attachment_file_cmd(
-    rel_path: String,
-    state: State<'_, AppRuntime>,
-) -> Result<(), String> {
-    let dir = current_data_dir(&state);
-    let _guard = state.shard_lock.lock().unwrap();
-    delete_attachment_file(&dir, &rel_path)
+async fn delete_attachment_file_cmd(app: AppHandle, rel_path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppRuntime>();
+        let dir = current_data_dir(&state);
+        let _guard = state.shard_lock.lock().unwrap();
+        delete_attachment_file(&dir, &rel_path)
+    })
+    .await
+    .map_err(|e| format!("Failed to delete attachment file: {e}"))?
 }
 
+/// 异步扫描并清理工作区中未被任何任务、灵感或知识库引用的孤立附件
 #[tauri::command]
-fn cleanup_orphan_attachments_cmd(
-    state: State<'_, AppRuntime>,
-) -> Result<OrphanCleanupResult, String> {
-    let dir = current_data_dir(&state);
-    cleanup_orphan_attachments(&dir)
+async fn cleanup_orphan_attachments_cmd(app: AppHandle) -> Result<OrphanCleanupResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppRuntime>();
+        let dir = current_data_dir(&state);
+        cleanup_orphan_attachments(&dir)
+    })
+    .await
+    .map_err(|e| format!("Failed to cleanup orphan attachments: {e}"))?
 }
 
+/// 异步检测并导入用户粘贴的本地文件路径至工作区附件目录
 #[tauri::command]
-fn try_import_local_path_cmd(
+async fn try_import_local_path_cmd(
+    app: AppHandle,
     raw_path: String,
-    state: State<'_, AppRuntime>,
 ) -> Result<Option<StoredAttachmentMeta>, String> {
-    let dir = current_data_dir(&state);
-    try_import_local_path(&dir, &raw_path)
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppRuntime>();
+        let dir = current_data_dir(&state);
+        try_import_local_path(&dir, &raw_path)
+    })
+    .await
+    .map_err(|e| format!("Failed to import local path: {e}"))?
 }
 
 // ================= GIT SYNC COMMANDS =================
 
+/// 按需异步获取当前工作区 Git 状态（`include_commits = Some(false)` 时跳过 `git log`）
 #[tauri::command]
-fn git_status_cmd(state: State<'_, AppRuntime>) -> GitStatus {
-    let dir = current_data_dir(&state);
-    get_git_status(&dir)
+async fn git_status_cmd(
+    app: AppHandle,
+    include_commits: Option<bool>,
+) -> Result<GitStatus, String> {
+    let include = include_commits.unwrap_or(true);
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppRuntime>();
+        let dir = current_data_dir(&state);
+        get_git_status_with_options(&dir, include)
+    })
+    .await
+    .map_err(|e| format!("Failed to read git status: {e}"))
 }
 
 #[tauri::command]
 async fn git_test_connection_cmd(
     remote_url: String,
     auth: GitAuth,
-) -> GitConnectionResult {
-    git_test_connection(&remote_url, &auth)
+) -> Result<GitConnectionResult, String> {
+    tauri::async_runtime::spawn_blocking(move || git_test_connection(&remote_url, &auth))
+        .await
+        .map_err(|e| format!("Failed to test git connection: {e}"))
 }
 
+/// 异步初始化当前工作区为 Git 仓库并绑定远端地址与分支
 #[tauri::command]
-fn git_init_bind_cmd(
+async fn git_init_bind_cmd(
+    app: AppHandle,
     remote_url: String,
     branch: String,
-    state: State<'_, AppRuntime>,
 ) -> Result<GitStatus, String> {
-    ensure_git_mode(&state)?;
-    let dir = current_data_dir(&state);
-    let st = git_init_bind(&dir, &remote_url, &branch)?;
-    {
-        let mut cfg = state.config.lock().unwrap();
-        cfg.git_remote_url = remote_url.trim().to_string();
-        cfg.git_branch = st.branch.clone();
-        let _ = save_app_config(&state.config_path, &cfg);
-    }
-    Ok(st)
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppRuntime>();
+        ensure_git_mode(&state)?;
+        let dir = current_data_dir(&state);
+        let st = git_init_bind(&dir, &remote_url, &branch)?;
+        {
+            let mut cfg = state.config.lock().unwrap();
+            cfg.git_remote_url = remote_url.trim().to_string();
+            if !st.is_detached && is_valid_git_branch_name(&st.branch) {
+                cfg.git_branch = st.branch.clone();
+            } else if is_valid_git_branch_name(&branch) {
+                cfg.git_branch = branch.trim().to_string();
+            }
+            let _ = save_app_config(&state.config_path, &cfg);
+        }
+        Ok(st)
+    })
+    .await
+    .map_err(|e| format!("Failed to bind git remote: {e}"))?
 }
 
 #[tauri::command]
@@ -1516,80 +1951,96 @@ async fn git_clone_into_dir_cmd(
     target_dir: String,
     branch: String,
     auth: GitAuth,
-    state: State<'_, AppRuntime>,
-    watcher_state: State<'_, WatcherState>,
 ) -> Result<WorkspaceBundle, String> {
-    let prev_dir = current_data_dir(&state);
-    let target = PathBuf::from(target_dir.trim());
-    let st = git_clone_into_dir(&remote_url, &target, &branch, &auth)?;
-    {
-        let mut cfg = state.config.lock().unwrap();
-        let target_str = target.to_string_lossy().to_string();
-        cfg.storage_mode = "git".to_string();
-        cfg.git_data_dir = target_str.clone();
-        if cfg.local_data_dir == target_str {
-            cfg.local_data_dir = derive_sibling_dir(&target, "Anchor-Local")
-                .to_string_lossy()
-                .to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppRuntime>();
+        let watcher_state = app.state::<WatcherState>();
+        let prev_dir = current_data_dir(&state);
+        let target = PathBuf::from(target_dir.trim());
+        let st = git_clone_into_dir(&remote_url, &target, &branch, &auth)?;
+        {
+            let mut cfg = state.config.lock().unwrap();
+            let target_str = target.to_string_lossy().to_string();
+            cfg.storage_mode = "git".to_string();
+            cfg.git_data_dir = target_str.clone();
+            if cfg.local_data_dir == target_str {
+                cfg.local_data_dir = derive_sibling_dir(&target, "Anchor-Local")
+                    .to_string_lossy()
+                    .to_string();
+            }
+            cfg.data_dir = target_str;
+            cfg.git_remote_url = remote_url.trim().to_string();
+            if !st.is_detached && is_valid_git_branch_name(&st.branch) {
+                cfg.git_branch = st.branch;
+            } else if is_valid_git_branch_name(&branch) {
+                cfg.git_branch = branch.trim().to_string();
+            }
+            cfg.git_auth_mode = auth.mode;
+            cfg.git_username = auth.username;
+            cfg.git_token = auth.token;
+            save_app_config(&state.config_path, &cfg)?;
         }
-        cfg.data_dir = target_str;
-        cfg.git_remote_url = remote_url.trim().to_string();
-        cfg.git_branch = st.branch;
-        cfg.git_auth_mode = auth.mode;
-        cfg.git_username = auth.username;
-        cfg.git_token = auth.token;
-        save_app_config(&state.config_path, &cfg)?;
-    }
-    if let Ok(mut w_guard) = watcher_state.0.lock() {
-        *w_guard = start_watcher(app.clone(), target.clone(), state.tracker.clone()).ok();
-    }
-    close_all_sticky_windows(&app, Some(&prev_dir), Some(&state.tracker));
-    if let Some(mobile) = app.try_state::<MobileServerState>() {
-        mobile.broadcast_external_change("workspace-switched");
-    }
-    load_workspace(&target)
+        if let Ok(mut w_guard) = watcher_state.0.lock() {
+            *w_guard = start_watcher(app.clone(), target.clone(), state.tracker.clone()).ok();
+        }
+        close_all_sticky_windows(&app, Some(&prev_dir), Some(&state.tracker));
+        if let Some(mobile) = app.try_state::<MobileServerState>() {
+            mobile.broadcast_external_change("workspace-switched");
+        }
+        load_workspace(&target)
+    })
+    .await
+    .map_err(|e| format!("Failed to clone git repo: {e}"))?
 }
 
+/// 异步拉取远端 Git 更新并按需执行 JSON 语义合并，通知前后端刷新文档与工作区
 #[tauri::command]
-async fn git_pull_prepare_cmd(
-    app: AppHandle,
-    state: State<'_, AppRuntime>,
-) -> Result<GitPullResult, String> {
-    ensure_git_mode(&state)?;
-    let dir = current_data_dir(&state);
-    let (branch, auth) = current_git_auth(&state);
-    let res = git_pull_prepare(&dir, &branch, &auth, &state.tracker)?;
-    // 拉取更新或变基冲突恢复文档后，主动通知主窗知识库与移动端刷新目录树和最新内容
-    if res.outcome == "updated" || res.outcome == "semantic_merge" {
-        let _ = app.emit_to("main", "workspace://docs-external-change", ());
-        if let Some(mobile) = app.try_state::<MobileServerState>() {
-            mobile.broadcast_external_change("docs");
-            mobile.broadcast_external_change("workspace-synced");
+async fn git_pull_prepare_cmd(app: AppHandle) -> Result<GitPullResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppRuntime>();
+        ensure_git_mode(&state)?;
+        let dir = current_data_dir(&state);
+        let (branch, auth) = current_git_auth(&state);
+        let res = git_pull_prepare(&dir, &branch, &auth, &state.tracker)?;
+        // 拉取更新或变基冲突恢复文档后，主动通知主窗知识库与移动端刷新目录树和最新内容
+        if res.outcome == "updated" || res.outcome == "semantic_merge" {
+            let _ = app.emit_to("main", "workspace://docs-external-change", ());
+            if let Some(mobile) = app.try_state::<MobileServerState>() {
+                mobile.broadcast_external_change("docs");
+                mobile.broadcast_external_change("workspace-synced");
+            }
         }
-    }
-    Ok(res)
+        Ok(res)
+    })
+    .await
+    .map_err(|e| format!("Failed to pull git remote: {e}"))?
 }
 
 #[tauri::command]
 async fn git_commit_and_push_cmd(
+    app: AppHandle,
     message: Option<String>,
-    state: State<'_, AppRuntime>,
 ) -> Result<GitPushResult, String> {
-    ensure_git_mode(&state)?;
-    let dir = current_data_dir(&state);
-    let (branch, auth) = current_git_auth(&state);
-    let res = git_commit_and_push(&dir, &branch, message.as_deref(), &auth)?;
-    {
-        let mut cfg = state.config.lock().unwrap();
-        cfg.git_last_sync_at = Some(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64,
-        );
-        let _ = save_app_config(&state.config_path, &cfg);
-    }
-    Ok(res)
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppRuntime>();
+        ensure_git_mode(&state)?;
+        let dir = current_data_dir(&state);
+        let (branch, auth) = current_git_auth(&state);
+        let res = git_commit_and_push(&dir, &branch, message.as_deref(), &auth)?;
+        {
+            let mut cfg = state.config.lock().unwrap();
+            cfg.git_last_sync_at = Some(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64,
+            );
+            let _ = save_app_config(&state.config_path, &cfg);
+        }
+        Ok(res)
+    })
+    .await
+    .map_err(|e| format!("Failed to commit and push git repo: {e}"))?
 }
 
 pub fn create_and_open_sticky_from_tray(app: &AppHandle) {
@@ -1913,6 +2364,7 @@ pub fn run() {
                     update_tray_mobile_status(&app_for_status, st.running);
                     let _ = app_for_status.emit_to("main", "mobile://status-changed", st);
                 }),
+                base_cache_dir.join("mobile-thumbs"),
             );
             app.manage(mobile_state);
 
@@ -1920,11 +2372,9 @@ pub fn run() {
                 app.manage(tray_state);
             }
 
-            // Pre-warm hidden floating Quick Capture, Clipboard Clothesline & Screenshot Overlay windows,
-            // start system clipboard monitor, and register all 4 global shortcuts
-            let _ = ensure_quick_capture_window(app.handle());
-            let _ = ensure_clothesline_window(app.handle());
-            let _ = ensure_screenshot_overlay_window(app.handle());
+            // 启动后延迟 1.5s 按配置开关条件预热隐藏浮窗（未开启功能不占用 WebView 内存），
+            // 同步启动剪贴板后台监听并注册 4 组全局快捷键
+            schedule_conditional_prewarm(app.handle().clone());
             start_clipboard_background_tasks(app.handle().clone(), clipboard_runtime);
             if let Err(err) = sync_all_global_shortcuts(
                 app.handle(),
@@ -2040,6 +2490,7 @@ pub fn run() {
             set_clipboard_blur_suppressed_cmd,
             list_clipboard_items_cmd,
             read_clipboard_asset_cmd,
+            read_clipboard_item_text_cmd,
             paste_clipboard_item_cmd,
             copy_clipboard_item_cmd,
             toggle_clipboard_favorite_cmd,
@@ -2142,6 +2593,9 @@ pub fn run() {
                     }
                 }
                 tauri::RunEvent::Exit => {
+                    if let Some(sticky) = app_handle.try_state::<StickyState>() {
+                        sticky.flush_bounds_now();
+                    }
                     if let Some(mobile) = app_handle.try_state::<MobileServerState>() {
                         let _ = mobile.stop();
                     }

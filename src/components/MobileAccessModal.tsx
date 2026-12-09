@@ -1,5 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import QRCode from 'qrcode';
+import { useShallow } from 'zustand/react/shallow';
 import {
   AlertTriangle,
   Check,
@@ -16,6 +17,51 @@ import { getDict } from '@/i18n';
 import { isTauriRuntime } from '@/services/storage';
 import { useWorkbenchStore } from '@/store/workbenchStore';
 
+/**
+ * 独立隔离的配对码倒计时徽章子组件：仅自身每秒刷新倒计时文案，避免整棵扫码弹窗与 SVG 二维码每秒重绘。
+ */
+function PairingCountdownBadge({
+  pairExpiresAt,
+  lang,
+  onExpired,
+}: {
+  pairExpiresAt: number | null;
+  lang: 'zh' | 'en';
+  onExpired: () => void;
+}) {
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  const onExpiredRef = useRef(onExpired);
+  onExpiredRef.current = onExpired;
+  const t = getDict(lang);
+
+  useEffect(() => {
+    if (!pairExpiresAt) return;
+    setNowTick(Date.now());
+    const id = setInterval(() => {
+      const now = Date.now();
+      setNowTick(now);
+      if (now >= pairExpiresAt) {
+        clearInterval(id);
+        onExpiredRef.current();
+      }
+    }, 1000);
+    return () => clearInterval(id);
+  }, [pairExpiresAt]);
+
+  return (
+    <div
+      className="inline-flex items-center gap-1.5 text-[12px] font-medium px-2.5 py-1 rounded-full whitespace-nowrap"
+      style={{
+        background: 'var(--accent-soft)',
+        color: 'var(--accent)',
+      }}
+    >
+      <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+      <span>{t.mobileQrCountdown(formatPairingCountdown(pairExpiresAt, nowTick))}</span>
+    </div>
+  );
+}
+
 function formatRelativeTime(ts: number, lang: 'zh' | 'en'): string {
   const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
   if (diffSec < 60) return lang === 'zh' ? '刚刚' : 'just now';
@@ -27,7 +73,8 @@ function formatRelativeTime(ts: number, lang: 'zh' | 'en'): string {
 
 export function MobileAccessModal() {
   const {
-    config,
+    lang,
+    configAutoStopMinutes,
     mobileModalOpen,
     mobileStatus,
     setMobileModalOpen,
@@ -38,32 +85,40 @@ export function MobileAccessModal() {
     refreshMobilePairing,
     revokeMobileSession,
     pushToast,
-  } = useWorkbenchStore();
+  } = useWorkbenchStore(
+    useShallow((s) => ({
+      lang: s.config.lang,
+      configAutoStopMinutes: s.config.mobileAutoStopMinutes,
+      mobileModalOpen: s.mobileModalOpen,
+      mobileStatus: s.mobileStatus,
+      setMobileModalOpen: s.setMobileModalOpen,
+      startMobileServer: s.startMobileServer,
+      stopMobileServer: s.stopMobileServer,
+      retryMobileTunnel: s.retryMobileTunnel,
+      updateMobileAutoStop: s.updateMobileAutoStop,
+      refreshMobilePairing: s.refreshMobilePairing,
+      revokeMobileSession: s.revokeMobileSession,
+      pushToast: s.pushToast,
+    })),
+  );
 
-  const t = getDict(config.lang);
+  const t = getDict(lang);
   const desktop = isTauriRuntime();
 
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [qrSvg, setQrSvg] = useState<string>('');
   const [copied, setCopied] = useState(false);
-  const [nowTick, setNowTick] = useState(() => Date.now());
+  const [expiredAt, setExpiredAt] = useState<number | null>(null);
 
   const running = !!mobileStatus?.running;
-  const autoStopMinutes =
-    mobileStatus?.autoStopMinutes ?? config.mobileAutoStopMinutes ?? 120;
+  const autoStopMinutes = mobileStatus?.autoStopMinutes ?? configAutoStopMinutes ?? 120;
   const sessions = mobileStatus?.sessions || [];
   const tunnel = mobileStatus?.tunnel;
 
-  useEffect(() => {
-    if (!mobileModalOpen || !running) return;
-    setNowTick(Date.now());
-    const id = setInterval(() => setNowTick(Date.now()), 1000);
-    return () => clearInterval(id);
-  }, [mobileModalOpen, running]);
-
+  const pairExpiresAt = mobileStatus?.pairExpiresAt ?? null;
   const pairExpired =
-    !!mobileStatus?.pairExpiresAt && nowTick >= mobileStatus.pairExpiresAt;
+    !!pairExpiresAt && (Date.now() >= pairExpiresAt || expiredAt === pairExpiresAt);
   const pairConsumed = !!mobileStatus?.pairConsumed;
   const activePairUrl =
     running && !pairExpired && !pairConsumed ? mobileStatus?.pairUrl || null : null;
@@ -165,7 +220,7 @@ export function MobileAccessModal() {
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-4"
-      style={{ background: 'var(--backdrop-mask)', backdropFilter: 'blur(8px)' }}
+      style={{ background: 'var(--backdrop-mask)' }}
       onClick={() => setMobileModalOpen(false)}
     >
       <div
@@ -306,20 +361,11 @@ export function MobileAccessModal() {
                     dangerouslySetInnerHTML={{ __html: qrSvg }}
                   />
                   <div className="flex-1 min-w-0 space-y-3 text-center sm:text-left">
-                    <div
-                      className="inline-flex items-center gap-1.5 text-[12px] font-medium px-2.5 py-1 rounded-full whitespace-nowrap"
-                      style={{
-                        background: 'var(--accent-soft)',
-                        color: 'var(--accent)',
-                      }}
-                    >
-                      <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
-                      <span>
-                        {t.mobileQrCountdown(
-                          formatPairingCountdown(mobileStatus?.pairExpiresAt ?? null, nowTick),
-                        )}
-                      </span>
-                    </div>
+                    <PairingCountdownBadge
+                      pairExpiresAt={pairExpiresAt}
+                      lang={lang}
+                      onExpired={() => setExpiredAt(pairExpiresAt)}
+                    />
                     <p className="text-[12.5px] leading-relaxed" style={{ color: 'var(--text-2)' }}>
                       {t.mobileQrHint}
                     </p>
@@ -453,7 +499,7 @@ export function MobileAccessModal() {
                         {s.deviceName}
                       </div>
                       <div className="text-[11px]" style={{ color: 'var(--text-3)' }}>
-                        {s.clientIp} · {formatRelativeTime(s.lastSeenAt, config.lang)}
+                        {s.clientIp} · {formatRelativeTime(s.lastSeenAt, lang)}
                       </div>
                     </div>
                     <button

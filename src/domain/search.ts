@@ -18,6 +18,9 @@ export interface SearchHit {
   matchedAttachment?: string;
 }
 
+const MARKDOWN_SYNTAX_HINT_RE = /[*_`#[\]()>~!-]/;
+
+/** 在附件列表中检索命中关键字的附件名或链接 */
 function findMatchingAttachment(atts: Attachment[] | undefined, q: string): string | undefined {
   if (!atts || !atts.length) return undefined;
   const hit = atts.find(
@@ -28,7 +31,7 @@ function findMatchingAttachment(atts: Attachment[] | undefined, q: string): stri
   return hit ? hit.name : undefined;
 }
 
-/** Cross-module instant search across Tasks, Projects, Notes, and Attachments. */
+/** 跨模块即时搜索：单遍遍历任务统计并惰性解析 Markdown 纯文本，降低长列表检索开销 */
 export function searchWorkspace(data: WorkspaceData, rawQuery: string, limit = 30): SearchHit[] {
   const q = rawQuery.trim().toLowerCase();
   if (!q) return [];
@@ -36,20 +39,25 @@ export function searchWorkspace(data: WorkspaceData, rawQuery: string, limit = 3
   const hits: SearchHit[] = [];
   const projects = data.projects.filter(isActive);
   const projMap = new Map(projects.map((p) => [p.id, p.name]));
+  const taskCountByProj = new Map<string, number>();
 
-  for (const t of data.tasks.filter(isActive)) {
+  for (const t of data.tasks) {
+    if (!isActive(t)) continue;
+    if (t.projectId) {
+      taskCountByProj.set(t.projectId, (taskCountByProj.get(t.projectId) || 0) + 1);
+    }
     const attHit = findMatchingAttachment(t.attachments, q);
     const projName = t.projectId ? projMap.get(t.projectId) || '' : '';
-    const scheduleLabel =
-      t.startDate && t.due && t.startDate !== t.due
-        ? `${t.startDate} → ${t.due}`
-        : t.due || t.startDate || '';
     if (
       t.title.toLowerCase().includes(q) ||
       t.note.toLowerCase().includes(q) ||
       projName.toLowerCase().includes(q) ||
       attHit
     ) {
+      let scheduleLabel = t.due || t.startDate || '';
+      if (t.startDate && t.due && t.startDate !== t.due) {
+        scheduleLabel = `${t.startDate} → ${t.due}`;
+      }
       hits.push({
         id: `task:${t.id}`,
         kind: 'task',
@@ -59,13 +67,6 @@ export function searchWorkspace(data: WorkspaceData, rawQuery: string, limit = 3
         subtitle: [scheduleLabel, projName].filter(Boolean).join(' · '),
         matchedAttachment: attHit,
       });
-    }
-  }
-
-  const taskCountByProj = new Map<string, number>();
-  for (const t of data.tasks.filter(isActive)) {
-    if (t.projectId) {
-      taskCountByProj.set(t.projectId, (taskCountByProj.get(t.projectId) || 0) + 1);
     }
   }
 
@@ -83,17 +84,21 @@ export function searchWorkspace(data: WorkspaceData, rawQuery: string, limit = 3
     }
   }
 
-  for (const n of data.notes.filter(isActive)) {
+  for (const n of data.notes) {
+    if (!isActive(n)) continue;
     const attHit = findMatchingAttachment(n.attachments, q);
     const tagStr = n.tags.join(' ');
-    const plain = markdownToPlainText(n.text);
-    if (
-      n.text.toLowerCase().includes(q) ||
-      plain.toLowerCase().includes(q) ||
-      tagStr.toLowerCase().includes(q) ||
-      attHit
-    ) {
-      const firstLine = plain.split(/\r?\n/)[0] || plain || n.text;
+    const rawMatched =
+      n.text.toLowerCase().includes(q) || tagStr.toLowerCase().includes(q) || Boolean(attHit);
+    let plain: string | null = null;
+    let matched = rawMatched;
+    if (!matched && MARKDOWN_SYNTAX_HINT_RE.test(n.text)) {
+      plain = markdownToPlainText(n.text);
+      matched = plain.toLowerCase().includes(q);
+    }
+    if (matched) {
+      const resolvedPlain = plain ?? markdownToPlainText(n.text);
+      const firstLine = resolvedPlain.split(/\r?\n/)[0] || resolvedPlain || n.text;
       hits.push({
         id: `note:${n.id}`,
         kind: 'note',
@@ -106,19 +111,27 @@ export function searchWorkspace(data: WorkspaceData, rawQuery: string, limit = 3
     }
   }
 
-  for (const s of (data.stickies || []).filter((item) => isActive(item) && !isStickyEmpty(item))) {
-    const plain = markdownToPlainText(s.content || '');
-    if (
-      s.title.toLowerCase().includes(q) ||
-      s.content.toLowerCase().includes(q) ||
-      plain.toLowerCase().includes(q)
-    ) {
-      const lines = plain
+  for (const s of data.stickies || []) {
+    if (!isActive(s) || isStickyEmpty(s)) continue;
+    const content = s.content || '';
+    const rawMatched =
+      s.title.toLowerCase().includes(q) || content.toLowerCase().includes(q);
+    let plain: string | null = null;
+    let matched = rawMatched;
+    if (!matched && MARKDOWN_SYNTAX_HINT_RE.test(content)) {
+      plain = markdownToPlainText(content);
+      matched = plain.toLowerCase().includes(q);
+    }
+    if (matched) {
+      const resolvedPlain = plain ?? markdownToPlainText(content);
+      const lines = resolvedPlain
         .split(/\r?\n/)
         .map((l) => l.trim())
         .filter(Boolean);
       const displayTitle = s.title.trim() || lines[0] || 'Sticky Note';
-      const subtitle = s.title.trim() ? lines.join(' · ').slice(0, 80) : lines.slice(1).join(' · ').slice(0, 80);
+      const subtitle = s.title.trim()
+        ? lines.join(' · ').slice(0, 80)
+        : lines.slice(1).join(' · ').slice(0, 80);
       hits.push({
         id: `sticky:${s.id}`,
         kind: 'sticky',

@@ -135,7 +135,27 @@ export function MobileScheduleTab({
   };
 
   const lunarInfo = zh ? getLunarDate(selectedYmd) : null;
-  const rows = compactWeek ? [weekDates] : monthWeeks;
+  const rows = useMemo(
+    () => (compactWeek ? [weekDates] : monthWeeks),
+    [compactWeek, weekDates, monthWeeks],
+  );
+  // 预计算月/周历单元格日期数字、当月标记与农历文案，避免点选日期时重复解析 42 格
+  const gridCells = useMemo(
+    () =>
+      rows.map((week) =>
+        week.map((ymd) => {
+          const d = parseLocalDate(ymd);
+          const lunar = zh ? getLunarDate(ymd) : null;
+          return {
+            ymd,
+            dayNum: d.getDate(),
+            inMonth: d.getMonth() === viewMonth,
+            lunarShort: lunar ? lunar.shortLabel : null,
+          };
+        }),
+      ),
+    [rows, viewMonth, zh],
+  );
   const monthTitle = zh
     ? `${viewYear}年${viewMonth + 1}月`
     : selectedDate.toLocaleString('en-US', { year: 'numeric', month: 'long' });
@@ -212,15 +232,13 @@ export function MobileScheduleTab({
 
         {/* Day cells */}
         <div className="space-y-1">
-          {rows.map((week, rIdx) => (
+          {gridCells.map((week, rIdx) => (
             <div key={rIdx} className="grid grid-cols-7 gap-0.5">
-              {week.map((ymd) => {
-                const d = parseLocalDate(ymd);
-                const inMonth = d.getMonth() === viewMonth;
+              {week.map((cell) => {
+                const { ymd, dayNum, inMonth, lunarShort } = cell;
                 const isSelected = ymd === selectedYmd;
                 const isToday = ymd === today;
                 const count = dateTaskDots.get(ymd) || 0;
-                const lunar = zh ? getLunarDate(ymd) : null;
                 return (
                   <button
                     key={ymd}
@@ -245,15 +263,15 @@ export function MobileScheduleTab({
                         : 'none',
                     }}
                   >
-                    <span className="text-[13px] font-semibold leading-none">{d.getDate()}</span>
-                    {lunar && (
+                    <span className="text-[13px] font-semibold leading-none">{dayNum}</span>
+                    {lunarShort && (
                       <span
                         className="text-[9.5px] leading-tight mt-0.5 truncate max-w-full"
                         style={{
                           opacity: isSelected ? 0.9 : 0.65,
                         }}
                       >
-                        {lunar.shortLabel}
+                        {lunarShort}
                       </span>
                     )}
                     <span

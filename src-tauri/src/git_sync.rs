@@ -47,10 +47,45 @@ pub struct GitStatus {
     pub is_repo: bool,
     pub remote_url: String,
     pub branch: String,
+    /// 当前仓库是否处于分离头指针（detached HEAD）状态，与可执行分支名严格隔离
+    #[serde(default)]
+    pub is_detached: bool,
     pub dirty_count: usize,
     pub ahead: usize,
     pub behind: usize,
     pub recent_commits: Vec<GitCommitInfo>,
+}
+
+/// 判断字符串是否为合法的可执行 Git 分支名（屏蔽空串、前导短横线、空白、控制字符、非法引用格式及分离头指针展示文案）
+pub fn is_valid_git_branch_name(branch: &str) -> bool {
+    let trimmed = branch.trim();
+    if trimmed.is_empty()
+        || trimmed == "(detached)"
+        || trimmed.eq_ignore_ascii_case("HEAD")
+        || trimmed.starts_with("HEAD ")
+        || trimmed.starts_with('-')
+        || trimmed.starts_with('/')
+        || trimmed.ends_with('/')
+        || trimmed.ends_with('.')
+        || trimmed.contains("//")
+        || trimmed.contains("..")
+        || trimmed.contains("@{")
+    {
+        return false;
+    }
+    if trimmed.chars().any(|c| {
+        c.is_whitespace()
+            || c.is_control()
+            || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+    }) {
+        return false;
+    }
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg.starts_with('.') || seg.ends_with(".lock") {
+            return false;
+        }
+    }
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -371,7 +406,66 @@ fn ensure_git_identity(data_dir: &Path) {
     }
 }
 
+/// 解析 `git status --porcelain=v2 --branch` 输出，一次提取分支名、脏文件数、ahead/behind、是否空仓与是否分离头指针
+fn parse_porcelain_v2_branch_output(output: &str) -> (String, usize, Option<(usize, usize)>, bool, bool) {
+    let mut branch = String::new();
+    let mut dirty_count = 0usize;
+    let mut ab: Option<(usize, usize)> = None;
+    let mut is_initial = false;
+    let mut is_detached = false;
+
+    for line in output.lines() {
+        if let Some(rest) = line.strip_prefix("# branch.oid ") {
+            if rest.trim() == "(initial)" {
+                is_initial = true;
+            }
+        } else if let Some(rest) = line.strip_prefix("# branch.head ") {
+            let trimmed = rest.trim();
+            if trimmed == "(detached)" {
+                // 分离头指针状态仅通过 is_detached 标识表达，保持 branch 为空避免污染持久化配置与同步命令
+                is_detached = true;
+            } else if !trimmed.is_empty() {
+                branch = trimmed.to_string();
+            }
+        } else if let Some(rest) = line.strip_prefix("# branch.ab ") {
+            let mut parts = rest.split_whitespace();
+            if let (Some(a_str), Some(b_str)) = (parts.next(), parts.next()) {
+                let ahead = a_str.trim_start_matches('+').parse::<usize>().ok();
+                let behind = b_str.trim_start_matches('-').parse::<usize>().ok();
+                if let (Some(a), Some(b)) = (ahead, behind) {
+                    ab = Some((a, b));
+                }
+            }
+        } else if !line.starts_with('#') && !line.trim().is_empty() {
+            dirty_count += 1;
+        }
+    }
+
+    if !is_detached && branch.is_empty() {
+        branch = "main".to_string();
+    }
+    (branch, dirty_count, ab, is_initial, is_detached)
+}
+
+/// 读取并解析工作区 `git status --porcelain=v2 --branch` 原始状态（供写路径严格校验，失败时直接透传错误）
+fn read_porcelain_v2_branch_status(
+    data_dir: &Path,
+) -> Result<(String, usize, Option<(usize, usize)>, bool, bool), String> {
+    let out = run_git(
+        Some(data_dir),
+        &["status", "--porcelain=v2", "--branch"],
+        None,
+    )?;
+    Ok(parse_porcelain_v2_branch_output(&out))
+}
+
+/// 读取当前工作区 Git 完整状态（包含最近 10 条提交日志）
 pub fn get_git_status(data_dir: &Path) -> GitStatus {
+    get_git_status_with_options(data_dir, true)
+}
+
+/// 按需读取当前工作区 Git 状态：合并分支/脏文件/超前落后为单次 `status --porcelain=v2 --branch`，可选跳过 `git log`
+pub fn get_git_status_with_options(data_dir: &Path, include_commits: bool) -> GitStatus {
     let Some((_bin, git_version)) = resolve_git_binary_and_version() else {
         return GitStatus {
             git_available: false,
@@ -379,6 +473,7 @@ pub fn get_git_status(data_dir: &Path) -> GitStatus {
             is_repo: false,
             remote_url: String::new(),
             branch: "main".to_string(),
+            is_detached: false,
             dirty_count: 0,
             ahead: 0,
             behind: 0,
@@ -398,6 +493,7 @@ pub fn get_git_status(data_dir: &Path) -> GitStatus {
             is_repo: false,
             remote_url: String::new(),
             branch: "main".to_string(),
+            is_detached: false,
             dirty_count: 0,
             ahead: 0,
             behind: 0,
@@ -409,62 +505,69 @@ pub fn get_git_status(data_dir: &Path) -> GitStatus {
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
 
-    let branch = run_git(Some(data_dir), &["symbolic-ref", "--short", "HEAD"], None)
-        .or_else(|_| run_git(Some(data_dir), &["rev-parse", "--abbrev-ref", "HEAD"], None))
-        .map(|s| {
-            let b = s.trim();
-            if b.is_empty() || b == "HEAD" {
-                "main".to_string()
-            } else {
-                b.to_string()
-            }
+    let (branch, dirty_count, parsed_ab, is_initial, is_detached) =
+        read_porcelain_v2_branch_status(data_dir)
+            .unwrap_or_else(|_| ("main".to_string(), 0, None, false, false));
+
+    let (ahead, behind) = match parsed_ab {
+        Some(ab) => ab,
+        // 无上游跟踪分支但已绑定远端、非空仓且非分离头指针时，回退查 HEAD...origin/{branch} 保持与既有行为一致
+        None if !remote_url.is_empty() && !is_initial && !is_detached => run_git(
+            Some(data_dir),
+            &[
+                "rev-list",
+                "--left-right",
+                "--count",
+                &format!("HEAD...origin/{branch}"),
+            ],
+            None,
+        )
+        .ok()
+        .and_then(|s| {
+            let mut parts = s.split_whitespace();
+            let a = parts.next()?.parse::<usize>().ok()?;
+            let b = parts.next()?.parse::<usize>().ok()?;
+            Some((a, b))
         })
-        .unwrap_or_else(|_| "main".to_string());
+        .unwrap_or((0, 0)),
+        None => (0, 0),
+    };
 
-    let dirty_count = run_git(Some(data_dir), &["status", "--porcelain"], None)
-        .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
-        .unwrap_or(0);
-
-    let (ahead, behind) = run_git(
-        Some(data_dir),
-        &[
-            "rev-list",
-            "--left-right",
-            "--count",
-            &format!("HEAD...origin/{branch}"),
-        ],
-        None,
-    )
-    .ok()
-    .and_then(|s| {
-        let mut parts = s.split_whitespace();
-        let a = parts.next()?.parse::<usize>().ok()?;
-        let b = parts.next()?.parse::<usize>().ok()?;
-        Some((a, b))
-    })
-    .unwrap_or((0, 0));
-
-    let recent_commits = run_git(
-        Some(data_dir),
-        &["log", "-n", "10", "--pretty=format:%h%x1f%s%x1f%ad", "--date=format:%Y-%m-%d %H:%M"],
-        None,
-    )
-    .ok()
-    .map(|out| {
-        out.lines()
-            .filter_map(|line| {
-                let mut p = line.split('\x1f');
-                let hash = p.next()?.trim().to_string();
-                let message = p.next()?.trim().to_string();
-                let date = p.next()?.trim().to_string();
-                if hash.is_empty() {
-                    return None;
-                }
-                Some(GitCommitInfo { hash, message, date })
-            })
-            .collect()
-    })
-    .unwrap_or_default();
+    let recent_commits = if include_commits {
+        run_git(
+            Some(data_dir),
+            &[
+                "log",
+                "-n",
+                "10",
+                "--pretty=format:%h%x1f%s%x1f%ad",
+                "--date=format:%Y-%m-%d %H:%M",
+            ],
+            None,
+        )
+        .ok()
+        .map(|out| {
+            out.lines()
+                .filter_map(|line| {
+                    let mut p = line.split('\x1f');
+                    let hash = p.next()?.trim().to_string();
+                    let message = p.next()?.trim().to_string();
+                    let date = p.next()?.trim().to_string();
+                    if hash.is_empty() {
+                        return None;
+                    }
+                    Some(GitCommitInfo {
+                        hash,
+                        message,
+                        date,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
 
     GitStatus {
         git_available: true,
@@ -472,6 +575,7 @@ pub fn get_git_status(data_dir: &Path) -> GitStatus {
         is_repo: true,
         remote_url,
         branch,
+        is_detached,
         dirty_count,
         ahead,
         behind,
@@ -519,10 +623,15 @@ pub fn git_init_bind(data_dir: &Path, remote_url: &str, branch: &str) -> Result<
     if url.is_empty() {
         return Err("Git 仓库地址不能为空".to_string());
     }
-    let target_branch = if branch.trim().is_empty() {
+    let raw_branch = branch.trim();
+    let target_branch = if raw_branch.is_empty() {
         "main"
+    } else if is_valid_git_branch_name(raw_branch) {
+        raw_branch
     } else {
-        branch.trim()
+        return Err(format!(
+            "无效的同步分支名：{raw_branch}，请填写合法分支名（如 main）"
+        ));
     };
 
     fs::create_dir_all(data_dir)
@@ -530,11 +639,12 @@ pub fn git_init_bind(data_dir: &Path, remote_url: &str, branch: &str) -> Result<
 
     if !data_dir.join(".git").exists() {
         run_git(Some(data_dir), &["init"], None)?;
-        let _ = run_git(
+        run_git(
             Some(data_dir),
             &["symbolic-ref", "HEAD", &format!("refs/heads/{target_branch}")],
             None,
-        );
+        )
+        .map_err(|e| format!("初始化默认分支 {target_branch} 失败：{e}"))?;
     }
 
     ensure_data_gitignore(data_dir)?;
@@ -576,18 +686,25 @@ pub fn git_clone_into_dir(
             .map_err(|e| format!("Failed to create target dir: {e}"))?;
     }
 
+    let raw_branch = branch.trim();
+    if !raw_branch.is_empty() && !is_valid_git_branch_name(raw_branch) {
+        return Err(format!(
+            "无效的同步分支名：{raw_branch}，请填写合法分支名（如 main）"
+        ));
+    }
+
     let target_str = target_dir.to_string_lossy().to_string();
     let mut args = vec!["clone"];
-    if !branch.trim().is_empty() {
+    if !raw_branch.is_empty() {
         args.push("--branch");
-        args.push(branch.trim());
+        args.push(raw_branch);
     }
     args.push(url);
     args.push(&target_str);
 
     // If specified branch doesn't exist yet (e.g. empty repo), fallback to plain clone
     if let Err(first_err) = run_git(None, &args, Some(auth)) {
-        if !branch.trim().is_empty() {
+        if !raw_branch.is_empty() {
             run_git(None, &["clone", url, &target_str], Some(auth))
                 .map_err(|_| first_err)?;
         } else {
@@ -931,10 +1048,20 @@ pub fn git_pull_prepare(
     ensure_data_gitignore(data_dir)?;
     ensure_git_identity(data_dir);
 
-    let active_branch = if branch.trim().is_empty() {
-        get_git_status(data_dir).branch
-    } else {
+    let (current_branch, _, _, _, is_detached) = read_porcelain_v2_branch_status(data_dir)
+        .map_err(|e| format!("读取当前 Git 仓库状态失败：{e}"))?;
+    if is_detached {
+        return Err(
+            "当前 Git 仓库处于分离头指针（detached HEAD）状态，请先切回正常分支（如 main）后再拉取同步"
+                .to_string(),
+        );
+    }
+    let active_branch = if is_valid_git_branch_name(branch) {
         branch.trim().to_string()
+    } else if is_valid_git_branch_name(&current_branch) {
+        current_branch
+    } else {
+        return Err("未检测到有效的同步分支名，请在设置页填写合法分支（如 main）".to_string());
     };
 
     let local_bundle = load_workspace(data_dir)?;
@@ -1091,18 +1218,49 @@ pub fn git_commit_and_push(
     ensure_data_gitignore(data_dir)?;
     ensure_git_identity(data_dir);
 
-    let active_branch = if branch.trim().is_empty() {
-        get_git_status(data_dir).branch
-    } else {
+    let (current_branch, _, _, _, is_detached) = read_porcelain_v2_branch_status(data_dir)
+        .map_err(|e| format!("读取当前 Git 仓库状态失败：{e}"))?;
+    if is_detached {
+        return Err(
+            "当前 Git 仓库处于分离头指针（detached HEAD）状态，请先切回正常分支（如 main）后再提交推送"
+                .to_string(),
+        );
+    }
+    let active_branch = if is_valid_git_branch_name(branch) {
         branch.trim().to_string()
+    } else if is_valid_git_branch_name(&current_branch) {
+        current_branch.clone()
+    } else {
+        return Err("未检测到有效的同步分支名，请在设置页填写合法分支（如 main）".to_string());
     };
 
     // Ensure local branch name matches configured target branch
     let head_exists = run_git(Some(data_dir), &["rev-parse", "--verify", "HEAD"], None).is_ok();
-    if head_exists {
-        let cur = get_git_status(data_dir).branch;
-        if cur != active_branch {
-            let _ = run_git(Some(data_dir), &["branch", "-M", &active_branch], None);
+    if current_branch != active_branch {
+        if head_exists {
+            // 先检测目标本地分支是否已存在，拒绝强制覆盖已有分支；不存在时改用非强制重命名
+            let target_ref = format!("refs/heads/{active_branch}");
+            let target_exists = run_git(
+                Some(data_dir),
+                &["rev-parse", "--verify", "--quiet", &target_ref],
+                None,
+            )
+            .is_ok();
+            if target_exists {
+                return Err(format!(
+                    "当前位于分支 {current_branch}，且本地已存在同名分支 {active_branch}；为防止覆盖本地分支，请手动切换分支或在设置页调整同步分支后再提交推送"
+                ));
+            }
+            run_git(Some(data_dir), &["branch", "-m", &active_branch], None)
+                .map_err(|e| format!("重命名本地分支至 {active_branch} 失败：{e}"))?;
+        } else {
+            // 空仓库尚无提交时先对齐初始分支引用，避免首个提交落到默认旧分支导致后续推送失败
+            run_git(
+                Some(data_dir),
+                &["symbolic-ref", "HEAD", &format!("refs/heads/{active_branch}")],
+                None,
+            )
+            .map_err(|e| format!("初始化默认分支 {active_branch} 失败：{e}"))?;
         }
     }
 

@@ -1,3 +1,4 @@
+import { useMemo } from 'react';
 import {
   ArrowUpCircle,
   BarChart3,
@@ -15,6 +16,7 @@ import {
   StickyNote,
   Zap,
 } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { isActive, type ViewKey } from '@/domain/types';
 import { isStickyEmpty } from '@/domain/stickies';
 import { todayStr, weekdayLabel } from '@/domain/date';
@@ -37,8 +39,14 @@ function shortFolderName(dir: string): string {
 
 export function Sidebar() {
   const {
-    config,
-    data,
+    lang,
+    dataDir,
+    storageMode,
+    quickCaptureShortcut,
+    tasks,
+    projects,
+    notes,
+    stickies,
     view,
     setView,
     setCommandPaletteOpen,
@@ -55,32 +63,92 @@ export function Sidebar() {
     relaunchToApplyUpdate,
     mobileStatus,
     setMobileModalOpen,
-  } = useWorkbenchStore();
-  const t = getDict(config.lang);
+  } = useWorkbenchStore(
+    useShallow((s) => ({
+      lang: s.config.lang,
+      dataDir: s.config.dataDir,
+      storageMode: s.config.storageMode,
+      quickCaptureShortcut: s.config.quickCaptureShortcut,
+      tasks: s.data.tasks,
+      projects: s.data.projects,
+      notes: s.data.notes,
+      stickies: s.data.stickies,
+      view: s.view,
+      setView: s.setView,
+      setCommandPaletteOpen: s.setCommandPaletteOpen,
+      openQuickCapture: s.openQuickCapture,
+      syncStatus: s.syncStatus,
+      lastError: s.lastError,
+      retryFailedWrites: s.retryFailedWrites,
+      gitStatus: s.gitStatus,
+      gitSyncState: s.gitSyncState,
+      gitLastError: s.gitLastError,
+      syncGitNow: s.syncGitNow,
+      updateState: s.updateState,
+      setUpdateModalOpen: s.setUpdateModalOpen,
+      relaunchToApplyUpdate: s.relaunchToApplyUpdate,
+      mobileStatus: s.mobileStatus,
+      setMobileModalOpen: s.setMobileModalOpen,
+    })),
+  );
+  const t = getDict(lang);
   const today = todayStr();
   const macPad = isMacDesktop();
 
-  const activeTasks = data.tasks.filter(isActive);
-  const activeProjects = data.projects.filter(isActive);
-  const activeNotes = data.notes.filter(isActive);
-  const activeStickies = (data.stickies || []).filter((s) => isActive(s) && !isStickyEmpty(s));
+  // 单遍遍历聚合侧栏待办统计，替代原有 8 轮数组过滤并按引用记忆化缓存
+  const taskStats = useMemo(() => {
+    let openTodayCount = 0;
+    let overdueCount = 0;
+    let inProgressCount = 0;
+    let scheduledTodayCount = 0;
+    for (const k of tasks) {
+      if (!isActive(k) || k.done) continue;
+      if (!k.due || k.due <= today) {
+        openTodayCount += 1;
+      }
+      if (k.due && k.due < today) {
+        overdueCount += 1;
+      }
+      if (k.status === 'doing' || k.status === 'confirm') {
+        inProgressCount += 1;
+      }
+      const range = getTaskDateRange(k);
+      if (range && range.start <= today && range.end >= today) {
+        scheduledTodayCount += 1;
+      }
+    }
+    return { openTodayCount, overdueCount, inProgressCount, scheduledTodayCount };
+  }, [tasks, today]);
 
-  const openTodayCount = activeTasks.filter(
-    (k) => !k.done && (!k.due || k.due <= today),
-  ).length;
-  const overdueCount = activeTasks.filter((k) => !k.done && !!k.due && k.due < today).length;
-  const inProgressCount = activeTasks.filter(
-    (k) => !k.done && (k.status === 'doing' || k.status === 'confirm'),
-  ).length;
-  const scheduledTodayCount = activeTasks.filter((k) => {
-    if (k.done) return false;
-    const range = getTaskDateRange(k);
-    return !!range && range.start <= today && range.end >= today;
-  }).length;
+  const activeProjectsCount = useMemo(() => {
+    let count = 0;
+    for (const p of projects) {
+      if (isActive(p)) count += 1;
+    }
+    return count;
+  }, [projects]);
+
+  const activeNotesCount = useMemo(() => {
+    let count = 0;
+    for (const n of notes) {
+      if (isActive(n)) count += 1;
+    }
+    return count;
+  }, [notes]);
+
+  const activeStickiesCount = useMemo(() => {
+    let count = 0;
+    for (const item of stickies || []) {
+      if (isActive(item) && !isStickyEmpty(item)) count += 1;
+    }
+    return count;
+  }, [stickies]);
+
+  const { openTodayCount, overdueCount, inProgressCount, scheduledTodayCount } = taskStats;
 
   const now = new Date();
   const dateSubtitle =
-    config.lang === 'zh'
+    lang === 'zh'
       ? `${now.getMonth() + 1}月${now.getDate()}日 · ${weekdayLabel(today, 'zh')}`
       : `${now.toLocaleString('en-US', { month: 'short' })} ${now.getDate()} · ${weekdayLabel(today, 'en')}`;
 
@@ -120,7 +188,7 @@ export function Sidebar() {
           key: 'projects',
           name: t.navProjects,
           icon: FolderKanban,
-          badge: activeProjects.length || undefined,
+          badge: activeProjectsCount || undefined,
         },
       ],
     },
@@ -136,13 +204,13 @@ export function Sidebar() {
           key: 'notes',
           name: t.navNotes,
           icon: Lightbulb,
-          badge: activeNotes.length || undefined,
+          badge: activeNotesCount || undefined,
         },
         {
           key: 'stickies',
           name: t.navStickies,
           icon: StickyNote,
-          badge: activeStickies.length || undefined,
+          badge: activeStickiesCount || undefined,
         },
       ],
     },
@@ -155,19 +223,15 @@ export function Sidebar() {
     },
   ];
 
-  const dotColor =
-    syncStatus === 'error'
-      ? 'var(--status-red)'
-      : syncStatus === 'saving'
-        ? 'var(--status-orange)'
-        : 'var(--status-green)';
-
-  const statusText =
-    syncStatus === 'error'
-      ? t.syncError
-      : syncStatus === 'saving'
-        ? t.syncSaving
-        : `${t.syncSaved} · ${shortFolderName(config.dataDir)}`;
+  let dotColor = 'var(--status-green)';
+  let statusText = `${t.syncSaved} · ${shortFolderName(dataDir)}`;
+  if (syncStatus === 'error') {
+    dotColor = 'var(--status-red)';
+    statusText = t.syncError;
+  } else if (syncStatus === 'saving') {
+    dotColor = 'var(--status-orange)';
+    statusText = t.syncSaving;
+  }
 
   return (
     <aside
@@ -210,7 +274,7 @@ export function Sidebar() {
           <button
             type="button"
             onClick={() => void openQuickCapture()}
-            title={`${t.qcTestBtn} (${config.quickCaptureShortcut})`}
+            title={`${t.qcTestBtn} (${quickCaptureShortcut})`}
             className="w-7 h-7 rounded-[9px] inline-flex items-center justify-center ap-ease hover:scale-105 shrink-0"
             style={{
               background: 'color-mix(in srgb, var(--accent) 14%, var(--bg-card))',
@@ -378,7 +442,7 @@ export function Sidebar() {
           )}
         </button>
 
-        {config.storageMode === 'git' && gitStatus?.isRepo && gitStatus.remoteUrl && (
+        {storageMode === 'git' && gitStatus?.isRepo && gitStatus.remoteUrl && (
           <button
             type="button"
             disabled={gitSyncState === 'syncing'}
@@ -417,7 +481,7 @@ export function Sidebar() {
               setView('settings');
             }
           }}
-          title={lastError || config.dataDir}
+          title={lastError || dataDir}
           className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-[8px] text-[12px] ap-ease hover:bg-[var(--bg-subtle-hover)]"
           style={{ color: syncStatus === 'error' ? 'var(--status-red)' : 'var(--text-3)' }}
         >

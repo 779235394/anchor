@@ -1,33 +1,7 @@
-@import "tailwindcss";
-@import "./tokens.css";
+@import "./base-shared.css";
 
-@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
-
+/* 桌面端透明浮窗与便签窗口根节点透明覆写（保留在 @layer base 确保首帧无底色闪现） */
 @layer base {
-  * {
-    box-sizing: border-box;
-  }
-
-  html,
-  body,
-  #root {
-    margin: 0;
-    padding: 0;
-    height: 100%;
-    overflow: hidden;
-    background-color: var(--bg-canvas);
-    background-image: var(--bg-canvas-glow);
-    background-repeat: no-repeat;
-    color: var(--text-1);
-    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC",
-      "Segoe UI Variable", "Microsoft YaHei UI", sans-serif;
-    font-size: 14px;
-    line-height: 1.5;
-    font-variant-numeric: tabular-nums;
-    -webkit-font-smoothing: antialiased;
-    -moz-osx-font-smoothing: grayscale;
-  }
-
   html.ap-sticky-root,
   html.ap-sticky-root body,
   html.ap-sticky-root #root,
@@ -38,54 +12,16 @@
     background-color: transparent !important;
     background-image: none !important;
   }
-
-  button,
-  input,
-  select,
-  textarea {
-    font-family: inherit;
-    color: inherit;
-  }
-
-  button {
-    cursor: pointer;
-  }
 }
 
-/* Scrollbar styling */
-::-webkit-scrollbar {
-  width: 9px;
-  height: 9px;
-}
-::-webkit-scrollbar-track {
-  background: transparent;
-}
-::-webkit-scrollbar-thumb {
-  background: color-mix(in srgb, var(--text-4) 55%, transparent);
-  border-radius: 999px;
-  border: 2.5px solid transparent;
-  background-clip: content-box;
-}
-::-webkit-scrollbar-thumb:hover {
-  background: color-mix(in srgb, var(--text-3) 75%, transparent);
-  border: 2px solid transparent;
-  background-clip: content-box;
-}
-
-/* Shared Porcelain & Obsidian Glass Controls (in @layer components so Tailwind utilities can override spacing) */
+/* 桌面端独有玻璃控件与富文本排版样式（移动端不加载此文件） */
 @layer components {
-  .ap-ease {
-    transition: all 180ms cubic-bezier(0.22, 1, 0.36, 1);
-  }
-
-  /* Inset Floating Workspace Shell (Main desktop glass canvas) */
+  /* 嵌入式浮空工作区容器（背后仅为静态渐变画布，移除冗余全屏 backdrop-filter 降低 GPU 合成开销） */
   .ap-workspace-shell {
     background: var(--bg-shell);
     border: 1px solid var(--bg-shell-border);
     border-radius: 16px;
     box-shadow: var(--shadow-shell);
-    -webkit-backdrop-filter: var(--glass-blur-md);
-    backdrop-filter: var(--glass-blur-md);
   }
 
   /* Scroll-Behind Frosted Header (cards blur smoothly underneath on scroll) */
@@ -127,47 +63,17 @@
     border-color: var(--hairline);
   }
 
-  /* L1 Frosted Structural Layers */
+  /* L1 静态侧栏与看板/项目列（移除嵌套 backdrop-filter 降低合成层负载，保留通透底色与高光描边） */
   .ap-glass-l1 {
     background: var(--bg-sidebar);
-    -webkit-backdrop-filter: var(--glass-blur-md);
-    backdrop-filter: var(--glass-blur-md);
   }
 
   .ap-glass-col {
     background: var(--bg-column);
-    -webkit-backdrop-filter: var(--glass-blur-md);
-    backdrop-filter: var(--glass-blur-md);
     box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.55);
   }
   :root[data-theme="dark"] .ap-glass-col {
     box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07);
-  }
-
-  /* L3 Floating Interactive Layer (drawers, menus, bubble toolbars, bulk bar) */
-  .ap-glass-float {
-    background: var(--bg-elevated);
-    -webkit-backdrop-filter: var(--glass-blur-lg);
-    backdrop-filter: var(--glass-blur-lg);
-    border: 1px solid var(--hairline);
-    box-shadow: var(--shadow-float);
-  }
-
-  /* L4 System Floating Island / Modal Surface */
-  .ap-glass-modal {
-    background: var(--bg-elevated);
-    -webkit-backdrop-filter: var(--glass-blur-lg);
-    backdrop-filter: var(--glass-blur-lg);
-    border: 1px solid var(--hairline);
-    box-shadow: var(--shadow-modal);
-  }
-
-  /* L2 Porcelain / Obsidian Card Surface (intentionally no backdrop-filter for 60fps scrolling) */
-  .ap-card {
-    background: var(--bg-card);
-    border: 1px solid var(--hairline);
-    border-radius: 14px;
-    box-shadow: var(--shadow-card);
   }
 
   .ap-card-interactive {
@@ -217,41 +123,10 @@
     font-family: inherit;
   }
 
-  /* Subtle Glossy Progress Fill */
-  .ap-progress-bar {
-    position: relative;
-    overflow: hidden;
-  }
-  .ap-progress-bar::after {
-    content: "";
-    position: absolute;
-    inset: 0;
-    background: linear-gradient(180deg, rgba(255, 255, 255, 0.28) 0%, transparent 65%);
-    pointer-events: none;
-  }
-
   .ap-divide > * + * {
     border-top: 1px solid var(--hairline-soft);
   }
 
-  .ap-input {
-    background-color: var(--bg-subtle);
-    color: var(--text-1);
-    border: 1px solid transparent;
-    border-radius: 9px;
-    padding: 8px 11px;
-    font-size: 13.5px;
-    outline: none;
-    transition: background-color 150ms ease, border-color 150ms ease, box-shadow 150ms ease;
-  }
-  .ap-input:hover {
-    background-color: var(--bg-subtle-hover);
-  }
-  .ap-input:focus {
-    background-color: var(--bg-card);
-    border-color: var(--accent);
-    box-shadow: 0 0 0 3px var(--accent-soft);
-  }
   .ap-inspector-enter .ap-input {
     background-color: var(--bg-card);
     border-color: var(--hairline);
@@ -259,43 +134,6 @@
   .ap-inspector-enter .ap-input:hover {
     background-color: var(--bg-card);
     border-color: color-mix(in srgb, var(--text-3) 35%, transparent);
-  }
-  .ap-input::placeholder {
-    color: var(--text-4);
-  }
-
-  select.ap-input {
-    appearance: none;
-    -webkit-appearance: none;
-    cursor: pointer;
-    padding-right: 28px;
-    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%238e8e93' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
-    background-repeat: no-repeat;
-    background-position: right 9px center;
-    background-size: 13px 13px;
-  }
-
-  .ap-btn {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    gap: 6px;
-    padding: 7.5px 13px;
-    border-radius: 9px;
-    font-size: 13px;
-    font-weight: 500;
-    background: var(--bg-subtle);
-    color: var(--text-1);
-    border: 1px solid var(--hairline-soft);
-    transition: all 160ms cubic-bezier(0.22, 1, 0.36, 1);
-    white-space: nowrap;
-  }
-  .ap-btn:hover {
-    background: var(--bg-subtle-hover);
-    border-color: var(--hairline);
-  }
-  .ap-btn:active {
-    transform: scale(0.98);
   }
 
   .ap-sticky-editor .ProseMirror {
@@ -310,64 +148,6 @@
   .ap-sticky-editor .ProseMirror ul[data-type="taskList"] {
     padding-left: 0;
     margin: 0.3em 0;
-  }
-
-  .ap-btn-primary {
-    background: linear-gradient(
-      180deg,
-      color-mix(in srgb, #ffffff 10%, var(--accent)) 0%,
-      var(--accent) 100%
-    );
-    color: #ffffff;
-    border-color: color-mix(in srgb, #000000 8%, var(--accent));
-    box-shadow:
-      0 2px 6px color-mix(in srgb, var(--accent) 28%, transparent),
-      0 1px 2px color-mix(in srgb, var(--accent) 22%, transparent),
-      inset 0 1px 0 rgba(255, 255, 255, 0.26);
-    font-weight: 550;
-  }
-  .ap-btn-primary:hover {
-    background: linear-gradient(
-      180deg,
-      color-mix(in srgb, #ffffff 15%, var(--accent-hover)) 0%,
-      var(--accent-hover) 100%
-    );
-    color: #ffffff;
-    border-color: color-mix(in srgb, #000000 10%, var(--accent-hover));
-    box-shadow:
-      0 4px 12px color-mix(in srgb, var(--accent) 34%, transparent),
-      0 1px 2px color-mix(in srgb, var(--accent) 24%, transparent),
-      inset 0 1px 0 rgba(255, 255, 255, 0.30);
-  }
-
-  .ap-btn-danger {
-    background: var(--status-red-soft);
-    color: var(--status-red);
-    border-color: color-mix(in srgb, var(--status-red) 18%, transparent);
-    font-weight: 550;
-  }
-  .ap-btn-danger:hover {
-    background: color-mix(in srgb, var(--status-red) 18%, transparent);
-    color: var(--status-red);
-    border-color: color-mix(in srgb, var(--status-red) 28%, transparent);
-  }
-
-  .ap-btn-sm {
-    padding: 5.5px 10.5px;
-    font-size: 12.5px;
-    border-radius: 8px;
-  }
-
-  .ap-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    padding: 2px 8.5px;
-    border-radius: 9999px;
-    font-size: 11.5px;
-    font-weight: 500;
-    line-height: 1.4;
-    white-space: nowrap;
   }
 
   /* Apple Clarity Rich-Text Prose (TipTap Editor & RichTextView) */
@@ -509,7 +289,7 @@
     background: transparent;
     cursor: pointer;
     position: relative;
-    transition: all 140ms ease;
+    transition: background-color 140ms ease, border-color 140ms ease;
   }
   .ap-prose ul[data-type="taskList"] li > label input[type="checkbox"]:hover {
     border-color: var(--accent);
@@ -669,37 +449,9 @@
   animation: slideInRight 190ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-@keyframes toastUp {
-  from {
-    opacity: 0;
-    transform: translateY(10px) scale(0.96);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0) scale(1);
-  }
-}
-
-.ap-toast-enter {
-  animation: toastUp 200ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-@layer components {
-  .ap-ocr-line-span::selection {
-    background: rgba(37, 99, 235, 0.42);
-    color: transparent;
-  }
-  .ap-translated-select-span::selection {
-    background: rgba(37, 99, 235, 0.32);
-    color: transparent;
-  }
-}
-
 @media (prefers-reduced-motion: reduce) {
-  .ap-ease,
   .ap-card-interactive,
-  .ap-inspector-enter,
-  .ap-toast-enter {
+  .ap-inspector-enter {
     animation: none !important;
     transition: none !important;
     transform: none !important;

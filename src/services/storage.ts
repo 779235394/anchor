@@ -13,19 +13,19 @@ import {
 import { todayStr } from '@/domain/date';
 import type { DocEntry, DocFileContent, DocSearchHit } from '@/domain/docs';
 import { getBaseName, normalizeDocRelPath } from '@/domain/docs';
-import {
-  demoDocsCreateFolder,
-  demoDocsList,
-  demoDocsRead,
-  demoDocsSearch,
-  demoDocsWrite,
-  getDemoConfig,
-  getDemoMobileServerStatus,
-  isWebsiteDemoMode,
-  loadDemoWorkspace,
-  saveDemoConfig,
-  saveDemoWorkspace,
-} from '@/services/demoBridge';
+import { isWebsiteDemoMode } from '@/services/demoMode';
+
+let demoBridgePromise: Promise<typeof import('./demoBridge')> | null = null;
+
+/**
+ * 仅在官网演示模式下动态加载演示数据与桥接模块，确保桌面端主包零加载演示代码。
+ */
+function loadDemoBridge(): Promise<typeof import('./demoBridge')> {
+  if (!demoBridgePromise) {
+    demoBridgePromise = import('./demoBridge');
+  }
+  return demoBridgePromise;
+}
 import type {
   AppConfig,
   Attachment,
@@ -190,7 +190,8 @@ export const storageApi = {
       };
     }
     if (isWebsiteDemoMode()) {
-      return getDemoConfig(DEFAULT_WEB_CONFIG);
+      const demo = await loadDemoBridge();
+      return demo.getDemoConfig(DEFAULT_WEB_CONFIG);
     }
     try {
       const raw = localStorage.getItem(WEB_CONFIG_KEY);
@@ -213,7 +214,8 @@ export const storageApi = {
       return invoke<AppConfig>('save_app_config_cmd', { config });
     }
     if (isWebsiteDemoMode()) {
-      return saveDemoConfig(config);
+      const demo = await loadDemoBridge();
+      return demo.saveDemoConfig(config);
     }
     localStorage.setItem(WEB_CONFIG_KEY, JSON.stringify(config));
     return config;
@@ -280,7 +282,8 @@ export const storageApi = {
       return hydrateBundle(raw);
     }
     if (isWebsiteDemoMode()) {
-      return loadDemoWorkspace(DEFAULT_WEB_CONFIG);
+      const demo = await loadDemoBridge();
+      return demo.loadDemoWorkspace(DEFAULT_WEB_CONFIG);
     }
     try {
       const raw = localStorage.getItem(WEB_DATA_KEY);
@@ -312,28 +315,35 @@ export const storageApi = {
     }
   },
 
-  /** 保存数据分片；默认走后端记录级 LWW 合并，传入 `opts.replace = true` 时执行全量覆盖 */
+  /** 保存数据分片；默认走后端记录级 LWW 合并，传入 `opts.replace = true` 时执行全量覆盖，并返回当日是否新建快照 */
   async saveShard(
     shard: string,
     payload: unknown,
     fullWebFallback?: WorkspaceData,
     opts?: { replace?: boolean },
-  ): Promise<void> {
+  ): Promise<{ snapshotCreated?: boolean }> {
     if (isTauriRuntime()) {
-      await invoke('save_shard_cmd', {
-        shard,
-        payloadJson: JSON.stringify(payload),
-        replace: opts?.replace ?? false,
-      });
-      return;
+      const res = await invoke<{ shard: string; savedAt: number; snapshotCreated?: boolean }>(
+        'save_shard_cmd',
+        {
+          shard,
+          payloadJson: JSON.stringify(payload),
+          replace: opts?.replace ?? false,
+        },
+      );
+      return { snapshotCreated: Boolean(res?.snapshotCreated) };
     }
     if (isWebsiteDemoMode()) {
-      if (fullWebFallback) saveDemoWorkspace(fullWebFallback);
-      return;
+      if (fullWebFallback) {
+        const demo = await loadDemoBridge();
+        demo.saveDemoWorkspace(fullWebFallback);
+      }
+      return { snapshotCreated: false };
     }
     if (fullWebFallback) {
       localStorage.setItem(WEB_DATA_KEY, JSON.stringify(fullWebFallback));
     }
+    return { snapshotCreated: false };
   },
 
   /** 快捷记录浮窗原子追加单条待办或灵感至后端分片（持统一写锁，防止多窗覆写） */
@@ -405,7 +415,8 @@ export const storageApi = {
       return invoke<DocEntry[]>('list_docs_tree_cmd');
     }
     if (isWebsiteDemoMode()) {
-      return demoDocsList(DEFAULT_WEB_CONFIG);
+      const demo = await loadDemoBridge();
+      return demo.demoDocsList(DEFAULT_WEB_CONFIG);
     }
     return browserDocsList();
   },
@@ -415,7 +426,8 @@ export const storageApi = {
       return invoke<DocFileContent>('read_doc_file_cmd', { relPath });
     }
     if (isWebsiteDemoMode()) {
-      return demoDocsRead(relPath, DEFAULT_WEB_CONFIG);
+      const demo = await loadDemoBridge();
+      return demo.demoDocsRead(relPath, DEFAULT_WEB_CONFIG);
     }
     return browserDocsRead(relPath);
   },
@@ -425,7 +437,8 @@ export const storageApi = {
       return invoke<DocFileContent>('write_doc_file_cmd', { relPath, content });
     }
     if (isWebsiteDemoMode()) {
-      return demoDocsWrite(relPath, content, DEFAULT_WEB_CONFIG);
+      const demo = await loadDemoBridge();
+      return demo.demoDocsWrite(relPath, content, DEFAULT_WEB_CONFIG);
     }
     return browserDocsWrite(relPath, content);
   },
@@ -435,7 +448,8 @@ export const storageApi = {
       return invoke<DocEntry>('create_doc_folder_cmd', { relPath });
     }
     if (isWebsiteDemoMode()) {
-      return demoDocsCreateFolder(relPath, DEFAULT_WEB_CONFIG);
+      const demo = await loadDemoBridge();
+      return demo.demoDocsCreateFolder(relPath, DEFAULT_WEB_CONFIG);
     }
     return browserDocsCreateFolder(relPath);
   },
@@ -533,7 +547,8 @@ export const storageApi = {
       return invoke<DocSearchHit[]>('search_docs_cmd', { query });
     }
     if (isWebsiteDemoMode()) {
-      return demoDocsSearch(query, DEFAULT_WEB_CONFIG);
+      const demo = await loadDemoBridge();
+      return demo.demoDocsSearch(query, DEFAULT_WEB_CONFIG);
     }
     return browserDocsSearch(query);
   },
@@ -752,16 +767,18 @@ export const storageApi = {
     return invoke<StoredAttachmentMeta | null>('try_import_local_path_cmd', { rawPath });
   },
 
+  /** 以原生二进制 IPC 保存附件原始字节（跳过 JSON 数字数组膨胀） */
   async saveAttachmentBytes(
     fileName: string,
     mimeType: string,
     bytes: Uint8Array,
   ): Promise<StoredAttachmentMeta> {
     if (isTauriRuntime()) {
-      return invoke<StoredAttachmentMeta>('save_attachment_bytes_cmd', {
-        fileName,
-        mimeType,
-        bytes: Array.from(bytes),
+      return invoke<StoredAttachmentMeta>('save_attachment_bytes_cmd', bytes, {
+        headers: {
+          'x-file-name': encodeURIComponent(fileName),
+          'x-mime-type': encodeURIComponent(mimeType),
+        },
       });
     }
     return {
@@ -824,9 +841,10 @@ export const storageApi = {
   },
 
   // ================= GIT SYNC =================
-  async gitStatus(): Promise<GitStatus> {
+  /** 读取当前工作区 Git 状态（可选是否附带最近提交日志） */
+  async gitStatus(includeCommits = true): Promise<GitStatus> {
     if (isTauriRuntime()) {
-      return invoke<GitStatus>('git_status_cmd');
+      return invoke<GitStatus>('git_status_cmd', { includeCommits });
     }
     return {
       gitAvailable: false,
@@ -834,6 +852,7 @@ export const storageApi = {
       isRepo: false,
       remoteUrl: '',
       branch: 'main',
+      isDetached: false,
       dirtyCount: 0,
       ahead: 0,
       behind: 0,
@@ -937,7 +956,8 @@ export const storageApi = {
       return invoke<MobileServerStatus>('get_mobile_server_status_cmd');
     }
     if (isWebsiteDemoMode()) {
-      return getDemoMobileServerStatus();
+      const demo = await loadDemoBridge();
+      return demo.getDemoMobileServerStatus();
     }
     return {
       running: false,

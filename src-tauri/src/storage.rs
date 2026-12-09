@@ -359,6 +359,9 @@ pub struct SnapshotInfo {
 pub struct SaveResult {
     pub shard: String,
     pub saved_at: u64,
+    /// 本次保存是否首次创建了当日快照目录（为 `false` 时前端无需重复枚举 `.snapshots/`）
+    #[serde(default)]
+    pub snapshot_created: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -545,16 +548,18 @@ pub fn shard_to_rel_path(shard: &str) -> Result<PathBuf, String> {
     }
 }
 
-pub fn ensure_daily_snapshot(data_dir: &Path) -> Result<(), String> {
+/// 确保当日快照已存在；仅当本次实际新建了当日快照目录时返回 `Ok(true)`
+pub fn ensure_daily_snapshot(data_dir: &Path) -> Result<bool, String> {
     let today_key = Local::now().format("%Y-%m-%d").to_string();
     ensure_daily_snapshot_for_date(data_dir, &today_key)
 }
 
-pub fn ensure_daily_snapshot_for_date(data_dir: &Path, date_key: &str) -> Result<(), String> {
+/// 为指定日期确保快照存在；若已存在或工作区为空则返回 `Ok(false)`，实际新建时返回 `Ok(true)`
+pub fn ensure_daily_snapshot_for_date(data_dir: &Path, date_key: &str) -> Result<bool, String> {
     let snapshots_root = data_dir.join(".snapshots");
     let snap_dir = snapshots_root.join(date_key);
     if snap_dir.exists() {
-        return Ok(());
+        return Ok(false);
     }
 
     let top_shards = [
@@ -576,7 +581,7 @@ pub fn ensure_daily_snapshot_for_date(data_dir: &Path, date_key: &str) -> Result
             .unwrap_or(false);
 
     if !has_any {
-        return Ok(());
+        return Ok(false);
     }
 
     fs::create_dir_all(&snap_dir)
@@ -607,7 +612,7 @@ pub fn ensure_daily_snapshot_for_date(data_dir: &Path, date_key: &str) -> Result
     }
 
     prune_old_snapshots(&snapshots_root, MAX_SNAPSHOTS);
-    Ok(())
+    Ok(true)
 }
 
 fn is_date_snapshot_name(name: &str) -> bool {
@@ -1004,7 +1009,7 @@ pub fn save_shard_with_options(
     let parsed: Value = serde_json::from_str(payload_json)
         .map_err(|e| format!("Invalid JSON payload for shard {shard}: {e}"))?;
 
-    let _ = ensure_daily_snapshot(data_dir);
+    let snapshot_created = ensure_daily_snapshot(data_dir).unwrap_or(false);
 
     let full_path = data_dir.join(rel_path);
     let final_val = if replace {
@@ -1027,6 +1032,7 @@ pub fn save_shard_with_options(
     Ok(SaveResult {
         shard: shard.to_string(),
         saved_at: unix_secs(),
+        snapshot_created,
     })
 }
 
@@ -1050,7 +1056,7 @@ pub fn append_shard_item(
         .ok_or_else(|| "Quick capture item missing valid id".to_string())?
         .to_string();
 
-    let _ = ensure_daily_snapshot(data_dir);
+    let snapshot_created = ensure_daily_snapshot(data_dir).unwrap_or(false);
     let full_path = data_dir.join(rel_path);
 
     let existing_arr = fs::read_to_string(&full_path)
@@ -1084,6 +1090,7 @@ pub fn append_shard_item(
     Ok(SaveResult {
         shard: shard.to_string(),
         saved_at: unix_secs(),
+        snapshot_created,
     })
 }
 

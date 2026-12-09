@@ -85,6 +85,12 @@ export const clipboardApi = {
     return invoke<ClipboardItem[]>('list_clipboard_items_cmd');
   },
 
+  /** 按需读取剪贴板条目完整原文（用于外置大文本详情预览） */
+  async readItemText(id: string): Promise<string> {
+    if (!isTauriRuntime() || !id) return '';
+    return invoke<string>('read_clipboard_item_text_cmd', { id });
+  },
+
   async readAssetUrl(relPath: string): Promise<string | null> {
     if (!isTauriRuntime() || !relPath) return null;
     const cached = assetUrlCache.get(relPath);
@@ -194,6 +200,12 @@ export const clipboardApi = {
   async onShown(cb: (payload: { paused: boolean }) => void): Promise<UnlistenFn> {
     if (!isTauriRuntime()) return () => {};
     return listen<{ paused: boolean }>('clipboard://shown', (e) => cb(e.payload));
+  },
+
+  /** 监听晾衣绳浮窗隐藏事件（用于立即停帧、停定时器并进入零空转休眠） */
+  async onHidden(cb: () => void): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) return () => {};
+    return listen('clipboard://hidden', () => cb());
   },
 
   async onUpdated(cb: (stats: ClipboardStats) => void): Promise<UnlistenFn> {

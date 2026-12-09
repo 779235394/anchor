@@ -10,7 +10,7 @@ pub const QUICK_CAPTURE_LABEL: &str = "quick-capture";
 mod macos_panel {
     use super::QUICK_CAPTURE_LABEL;
     use objc2_app_kit::{NSScreen, NSWindowCollectionBehavior, NSWindowStyleMask};
-    use tauri::{AppHandle, Emitter, WebviewWindow};
+    use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
     use tauri_nspanel::{tauri_panel, ManagerExt, PanelHandle, PanelLevel, WebviewWindowExt};
 
     tauri_panel! {
@@ -116,6 +116,30 @@ mod macos_panel {
             let _ = win.hide();
         }
     }
+
+    /// 在主线程安全销毁闲置隐藏的快捷记录 NSPanel（先确认当前不可见，再 `panel.to_window()` 还原 NSWindow 并 `destroy()`）
+    pub fn destroy_panel_on_main(app: &AppHandle) {
+        let win_to_destroy = if let Ok(panel) = app.get_webview_panel(QUICK_CAPTURE_LABEL) {
+            if panel.is_visible() {
+                return;
+            }
+            panel.hide();
+            let converted = panel.to_window();
+            drop(panel);
+            converted
+        } else if let Some(win) = app.get_webview_window(QUICK_CAPTURE_LABEL) {
+            if win.is_visible().unwrap_or(false) {
+                return;
+            }
+            Some(win)
+        } else {
+            None
+        };
+        if let Some(win) = win_to_destroy {
+            let _ = win.hide();
+            let _ = win.destroy();
+        }
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -137,7 +161,16 @@ fn position_spotlight_window(win: &WebviewWindow) {
     }
 }
 
+/// 串行化快捷记录窗口创建，避免延迟预热与全局热键并发建窗触发重名冲突
+static QUICK_CAPTURE_WINDOW_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
+    std::sync::OnceLock::new();
+
 pub fn ensure_quick_capture_window(app: &AppHandle) -> Result<WebviewWindow, String> {
+    let _create_guard = QUICK_CAPTURE_WINDOW_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
     if let Some(win) = app.get_webview_window(QUICK_CAPTURE_LABEL) {
         #[cfg(not(target_os = "macos"))]
         {
@@ -231,6 +264,36 @@ pub fn hide_quick_capture_window(app: &AppHandle) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// 关闭快捷记录功能开关时，在主线程二次核查开关仍关闭且窗口处于隐藏状态后安全销毁渲染窗口，释放 WebView 内存
+pub fn destroy_quick_capture_window(
+    app: &AppHandle,
+    should_destroy: impl FnOnce(&AppHandle) -> bool + Send + 'static,
+) {
+    if app.get_webview_window(QUICK_CAPTURE_LABEL).is_none() {
+        return;
+    }
+    let app_clone = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if !should_destroy(&app_clone) {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            macos_panel::destroy_panel_on_main(&app_clone);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            if let Some(win) = app_clone.get_webview_window(QUICK_CAPTURE_LABEL) {
+                if win.is_visible().unwrap_or(false) {
+                    return;
+                }
+                let _ = win.hide();
+                let _ = win.destroy();
+            }
+        }
+    });
 }
 
 pub fn register_global_shortcut(app: &AppHandle, shortcut_str: &str) -> Result<(), String> {

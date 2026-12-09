@@ -29,7 +29,7 @@ import { createEmptyWorkspace, normalizeTask } from '@/domain/merge';
 import type { DocEntry } from '@/domain/docs';
 import { todayStr } from '@/domain/date';
 import { extractPairTokenFromSearch, mergeMobileShardItems } from '@/domain/mobileSync';
-import { mobileApi, MobileApiError } from './api';
+import { mobileApi, MOBILE_TAB_CLIENT_ID, MobileApiError } from './api';
 import { MobileTasksTab } from './MobileTasksTab';
 import { MobileScheduleTab } from './MobileScheduleTab';
 import { MobileKnowledgeTab } from './MobileKnowledgeTab';
@@ -128,7 +128,7 @@ export function MobileApp() {
       if (err instanceof MobileApiError && err.status === 401) {
         setPhase('unauthenticated');
         setAuthError(
-          zh
+          zhRef.current
             ? '会话已失效或已被电脑端断开，请重新扫描桌面端二维码。'
             : 'Session expired or revoked on desktop. Please scan a fresh QR code.',
         );
@@ -138,7 +138,7 @@ export function MobileApp() {
     } finally {
       if (!silent) setRefreshing(false);
     }
-  }, [showToast, zh]);
+  }, [showToast]);
 
   const refreshDocsTree = useCallback(async () => {
     try {
@@ -223,16 +223,63 @@ export function MobileApp() {
     let hadConnectedOnce = false;
     let checkingAuth = false;
 
+    /** 按 SSE 脏分片集合执行增量拉取，仅在整库切换或全量变更时回退至 bootstrap */
     const flushDirtyEvents = () => {
       const pending = new Set(dirtyEventsRef.current);
       dirtyEventsRef.current.clear();
       if (pending.size === 0) return;
-      const needsDocs = pending.has('docs');
-      const needsBootstrap = Array.from(pending).some((k) => k !== 'docs');
-      if (needsBootstrap) {
+
+      const needsFullBootstrap =
+        pending.has('all') ||
+        pending.has('workspace') ||
+        pending.has('workspace-switched') ||
+        pending.has('workspace-synced');
+
+      if (needsFullBootstrap) {
         void loadBootstrap(true);
+        return;
       }
-      if (needsDocs) {
+
+      if (pending.has('tasks')) {
+        void mobileApi
+          .getShard<Task[]>('tasks')
+          .then((res) => {
+            if (disposed || !Array.isArray(res.data)) return;
+            setWorkspace((prev) => ({
+              ...prev,
+              tasks: res.data.map((t) => normalizeTask(t)),
+            }));
+          })
+          .catch(() => {});
+      }
+      if (pending.has('projects')) {
+        void mobileApi
+          .getShard<Project[]>('projects')
+          .then((res) => {
+            if (disposed || !Array.isArray(res.data)) return;
+            setWorkspace((prev) => ({ ...prev, projects: res.data }));
+          })
+          .catch(() => {});
+      }
+      if (pending.has('notes')) {
+        void mobileApi
+          .getShard<Note[]>('notes')
+          .then((res) => {
+            if (disposed || !Array.isArray(res.data)) return;
+            setWorkspace((prev) => ({ ...prev, notes: res.data }));
+          })
+          .catch(() => {});
+      }
+      if (pending.has('meta')) {
+        void mobileApi
+          .getShard<WorkspaceData['meta']>('meta')
+          .then((res) => {
+            if (disposed || !res.data || typeof res.data !== 'object') return;
+            setWorkspace((prev) => ({ ...prev, meta: res.data }));
+          })
+          .catch(() => {});
+      }
+      if (pending.has('docs')) {
         void refreshDocsTree();
       }
     };
@@ -310,7 +357,18 @@ export function MobileApp() {
 
       nextEs.addEventListener('sync', (ev) => {
         if (disposed || es !== nextEs) return;
-        const kind = String((ev as MessageEvent).data || '');
+        const raw = String((ev as MessageEvent).data || '');
+        let kind = raw;
+        let origin = '';
+        if (raw.startsWith('{')) {
+          try {
+            const parsed = JSON.parse(raw) as { kind?: unknown; origin?: unknown };
+            if (typeof parsed.kind === 'string') kind = parsed.kind;
+            if (typeof parsed.origin === 'string') origin = parsed.origin;
+          } catch {
+            // 保留原始文本作为事件类型
+          }
+        }
         if (kind === 'auth-revoked' || kind.startsWith('auth-revoked:')) {
           const targetId = kind.startsWith('auth-revoked:') ? kind.slice('auth-revoked:'.length) : '';
           const myId = sessionIdRef.current || '';
@@ -326,6 +384,10 @@ export function MobileApp() {
               ? '当前设备已被电脑端断开连接，请重新扫码配对。'
               : 'This device was disconnected from desktop. Scan a fresh QR code to reconnect.',
           );
+          return;
+        }
+        // 本标签页自身发起的写入已在接口返回时局部合并，跳过回环重拉
+        if (origin && origin === MOBILE_TAB_CLIENT_ID) {
           return;
         }
         dirtyEventsRef.current.add(kind || 'all');

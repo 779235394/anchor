@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
+import '@/styles/global.css';
 import {
   Calendar,
   Check,
@@ -80,7 +82,15 @@ interface QuickCaptureProps {
 }
 
 export function QuickCaptureWindow({ standalone = false, onClose }: QuickCaptureProps) {
-  const store = useWorkbenchStore();
+  const store = useWorkbenchStore(
+    useShallow((s) => ({
+      config: s.config,
+      projects: s.data.projects,
+      addNote: s.addNote,
+      addTask: s.addTask,
+      pushToast: s.pushToast,
+    })),
+  );
 
   const [cfg, setCfg] = useState<AppConfig>(store.config);
   const [projects, setProjects] = useState<Project[]>([]);
@@ -117,9 +127,7 @@ export function QuickCaptureWindow({ standalone = false, onClose }: QuickCapture
 
   const effectiveConfig = standalone ? cfg : store.config;
   const zh = effectiveConfig.lang === 'zh';
-  const activeProjects = standalone
-    ? projects
-    : store.data.projects.filter(isActive);
+  const activeProjects = standalone ? projects : store.projects.filter(isActive);
   const t = getDict(effectiveConfig.lang);
   const today = todayStr();
 
@@ -907,7 +915,7 @@ export function QuickCaptureWindow({ standalone = false, onClose }: QuickCapture
   return (
     <div
       className="fixed inset-0 z-50 flex items-start justify-center pt-[14vh] px-4"
-      style={{ background: 'var(--backdrop-mask)', backdropFilter: 'blur(8px)' }}
+      style={{ background: 'var(--backdrop-mask)' }}
       onClick={dismiss}
     >
       {cardBody}

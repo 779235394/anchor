@@ -32,6 +32,8 @@ pub struct TrayState {
     pub lang: Mutex<String>,
     pub status_item: Mutex<Option<MenuItem<tauri::Wry>>>,
     pub quit_item: Mutex<Option<MenuItem<tauri::Wry>>>,
+    /// 记录上次生效的托盘统计与语言，避免统计未变时重复更新系统菜单项
+    pub last_badge: Mutex<Option<(usize, usize, String)>>,
 }
 
 pub fn show_main_window<R: Runtime>(app: &AppHandle<R>) {
@@ -208,6 +210,7 @@ pub fn setup_tray(app: &AppHandle<tauri::Wry>) -> Result<TrayState, Box<dyn std:
         lang: Mutex::new("zh".to_string()),
         status_item: Mutex::new(Some(status_item)),
         quit_item: Mutex::new(Some(quit_item)),
+        last_badge: Mutex::new(None),
     })
 }
 
@@ -302,22 +305,24 @@ pub fn update_tray_mobile_status(app: &AppHandle<tauri::Wry>, running: bool) {
     }
 }
 
+/// 差量同步系统托盘角标与右键菜单：三元组未变化时直接跳过，语言未变化时仅更新状态项与角标
 pub fn update_tray_badge(app: &AppHandle<tauri::Wry>, open_today: usize, overdue: usize, lang: &str) {
     let en = lang == "en";
-    let open_label = if en { "Open Anchor" } else { "打开 Anchor 锚点" };
-    let qc_label = if en {
-        "Quick Capture (Note / Task)"
-    } else {
-        "快捷记录（灵感 / 待办）"
-    };
-    let sticky_label = if en { "New Sticky Note" } else { "新建桌面便签" };
-    let screenshot_label = if en { "Area Screenshot" } else { "区域截图" };
-    let clipboard_label = if en {
-        "Clipboard History (Clothesline)"
-    } else {
-        "剪贴板历史（晾衣绳）"
-    };
-    let quit_label = if en { "Quit Anchor" } else { "退出 Anchor" };
+    let norm_lang = if en { "en" } else { "zh" };
+
+    let mut lang_changed = true;
+    if let Some(state) = app.try_state::<TrayState>() {
+        if let Ok(mut last) = state.last_badge.lock() {
+            if let Some((prev_open, prev_overdue, prev_lang)) = last.as_ref() {
+                if *prev_open == open_today && *prev_overdue == overdue && prev_lang == norm_lang {
+                    return;
+                }
+                lang_changed = prev_lang != norm_lang;
+            }
+            *last = Some((open_today, overdue, norm_lang.to_string()));
+        }
+    }
+
     let status_text = if en {
         if overdue > 0 {
             format!("Today: {open_today} · Overdue: {overdue}")
@@ -331,65 +336,82 @@ pub fn update_tray_badge(app: &AppHandle<tauri::Wry>, open_today: usize, overdue
     };
 
     if let Some(state) = app.try_state::<TrayState>() {
-        if let Ok(mut guard) = state.lang.lock() {
-            *guard = if en { "en".to_string() } else { "zh".to_string() };
-        }
-        let mobile_running = state
-            .mobile_running
-            .lock()
-            .map(|v| *v)
-            .unwrap_or(false);
-        if let Ok(guard) = state.open_item.lock() {
-            if let Some(item) = guard.as_ref() {
-                let _ = item.set_text(open_label);
+        if lang_changed {
+            if let Ok(mut guard) = state.lang.lock() {
+                *guard = norm_lang.to_string();
             }
-        }
-        if let Ok(guard) = state.quick_capture_item.lock() {
-            if let Some(item) = guard.as_ref() {
-                let _ = item.set_text(qc_label);
+            let open_label = if en { "Open Anchor" } else { "打开 Anchor 锚点" };
+            let qc_label = if en {
+                "Quick Capture (Note / Task)"
+            } else {
+                "快捷记录（灵感 / 待办）"
+            };
+            let sticky_label = if en { "New Sticky Note" } else { "新建桌面便签" };
+            let screenshot_label = if en { "Area Screenshot" } else { "区域截图" };
+            let clipboard_label = if en {
+                "Clipboard History (Clothesline)"
+            } else {
+                "剪贴板历史（晾衣绳）"
+            };
+            let quit_label = if en { "Quit Anchor" } else { "退出 Anchor" };
+            let mobile_running = state
+                .mobile_running
+                .lock()
+                .map(|v| *v)
+                .unwrap_or(false);
+            let cb_paused = state.clipboard_paused.lock().map(|v| *v).unwrap_or(false);
+            let pin_count = state.open_pin_count.lock().map(|v| *v).unwrap_or(0);
+
+            if let Ok(guard) = state.open_item.lock() {
+                if let Some(item) = guard.as_ref() {
+                    let _ = item.set_text(open_label);
+                }
             }
-        }
-        if let Ok(guard) = state.new_sticky_item.lock() {
-            if let Some(item) = guard.as_ref() {
-                let _ = item.set_text(sticky_label);
+            if let Ok(guard) = state.quick_capture_item.lock() {
+                if let Some(item) = guard.as_ref() {
+                    let _ = item.set_text(qc_label);
+                }
             }
-        }
-        let cb_paused = state.clipboard_paused.lock().map(|v| *v).unwrap_or(false);
-        let pin_count = state.open_pin_count.lock().map(|v| *v).unwrap_or(0);
-        if let Ok(guard) = state.screenshot_item.lock() {
-            if let Some(item) = guard.as_ref() {
-                let _ = item.set_text(screenshot_label);
+            if let Ok(guard) = state.new_sticky_item.lock() {
+                if let Some(item) = guard.as_ref() {
+                    let _ = item.set_text(sticky_label);
+                }
             }
-        }
-        if let Ok(guard) = state.clipboard_item.lock() {
-            if let Some(item) = guard.as_ref() {
-                let _ = item.set_text(clipboard_label);
+            if let Ok(guard) = state.screenshot_item.lock() {
+                if let Some(item) = guard.as_ref() {
+                    let _ = item.set_text(screenshot_label);
+                }
             }
-        }
-        if let Ok(guard) = state.clipboard_pause_item.lock() {
-            if let Some(item) = guard.as_ref() {
-                let _ = item.set_text(format_clipboard_pause_label(cb_paused, en));
+            if let Ok(guard) = state.clipboard_item.lock() {
+                if let Some(item) = guard.as_ref() {
+                    let _ = item.set_text(clipboard_label);
+                }
             }
-        }
-        if let Ok(guard) = state.close_all_pins_item.lock() {
-            if let Some(item) = guard.as_ref() {
-                let _ = item.set_text(format_close_pins_label(pin_count, en));
-                let _ = item.set_enabled(pin_count > 0);
+            if let Ok(guard) = state.clipboard_pause_item.lock() {
+                if let Some(item) = guard.as_ref() {
+                    let _ = item.set_text(format_clipboard_pause_label(cb_paused, en));
+                }
             }
-        }
-        if let Ok(guard) = state.mobile_item.lock() {
-            if let Some(item) = guard.as_ref() {
-                let _ = item.set_text(format_mobile_menu_label(mobile_running, en));
+            if let Ok(guard) = state.close_all_pins_item.lock() {
+                if let Some(item) = guard.as_ref() {
+                    let _ = item.set_text(format_close_pins_label(pin_count, en));
+                    let _ = item.set_enabled(pin_count > 0);
+                }
+            }
+            if let Ok(guard) = state.mobile_item.lock() {
+                if let Some(item) = guard.as_ref() {
+                    let _ = item.set_text(format_mobile_menu_label(mobile_running, en));
+                }
+            }
+            if let Ok(guard) = state.quit_item.lock() {
+                if let Some(item) = guard.as_ref() {
+                    let _ = item.set_text(quit_label);
+                }
             }
         }
         if let Ok(guard) = state.status_item.lock() {
             if let Some(item) = guard.as_ref() {
                 let _ = item.set_text(&status_text);
-            }
-        }
-        if let Ok(guard) = state.quit_item.lock() {
-            if let Some(item) = guard.as_ref() {
-                let _ = item.set_text(quit_label);
             }
         }
     }

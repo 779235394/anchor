@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
 import {
   AlertTriangle,
   BookOpen,
@@ -55,8 +56,17 @@ function formatItemTime(ts: number | null | undefined, singleDay: boolean): stri
 }
 
 export function ReviewView() {
-  const { config, data, openDoc, pushToast } = useWorkbenchStore();
-  const t = getDict(config.lang);
+  const { lang, dataDir, storageMode, data, openDoc, pushToast } = useWorkbenchStore(
+    useShallow((s) => ({
+      lang: s.config.lang,
+      dataDir: s.config.dataDir,
+      storageMode: s.config.storageMode,
+      data: s.data,
+      openDoc: s.openDoc,
+      pushToast: s.pushToast,
+    })),
+  );
+  const t = getDict(lang);
   const today = todayStr();
 
   const [granularity, setGranularity] = useState<ReviewGranularity>('week');
@@ -86,7 +96,7 @@ export function ReviewView() {
     return () => {
       cancelled = true;
     };
-  }, [config.dataDir, config.storageMode, lastSavedDocPath]);
+  }, [dataDir, storageMode, lastSavedDocPath]);
 
   const period = useMemo(
     () =>
@@ -96,9 +106,9 @@ export function ReviewView() {
         offset,
         customStart,
         customEnd,
-        lang: config.lang,
+        lang,
       }),
-    [granularity, today, offset, customStart, customEnd, config.lang],
+    [granularity, today, offset, customStart, customEnd, lang],
   );
 
   const review = useMemo(
@@ -155,7 +165,7 @@ export function ReviewView() {
   };
 
   const handleCopyMd = async () => {
-    const md = generateReviewMarkdown(review, data, today, config.lang);
+    const md = generateReviewMarkdown(review, data, today, lang);
     const markCopied = () => {
       setCopiedFlag(true);
       setTimeout(() => setCopiedFlag(false), 1800);
@@ -188,11 +198,11 @@ export function ReviewView() {
   const handleSaveMd = async () => {
     if (savingDoc) return;
     setSavingDoc(true);
-    const md = generateReviewMarkdown(review, data, today, config.lang);
+    const md = generateReviewMarkdown(review, data, today, lang);
     try {
       const existing = await storageApi.listDocsTree();
       const existingFiles = existing.filter((e) => !e.isDir).map((e) => e.relPath);
-      const { folderRelPath, baseTitle } = resolveReviewDocTarget(period, config.lang);
+      const { folderRelPath, baseTitle } = resolveReviewDocTarget(period, lang);
       const { relPath } = resolveUniqueDocRelPath(existingFiles, folderRelPath, baseTitle);
       await storageApi.writeDocFile(relPath, md);
       setLastSavedDocPath(relPath);
@@ -521,7 +531,7 @@ export function ReviewView() {
                           <div className="min-w-0 flex-1 space-y-0.5">
                             <div className="flex flex-wrap items-center gap-1.5">
                               <span className="font-medium" style={{ color: 'var(--text-1)' }}>
-                                {getTaskDisplayTitle(task, config.lang)}
+                                {getTaskDisplayTitle(task, lang)}
                               </span>
                               <span
                                 className="text-[10.5px] font-medium px-1.5 py-[1px] rounded-[6px]"
@@ -615,13 +625,13 @@ export function ReviewView() {
                               className="ap-pill shrink-0 text-[10.5px]"
                               style={{ background: stStyle.soft, color: stStyle.color }}
                             >
-                              {taskStatusLabel(st, config.lang)}
+                              {taskStatusLabel(st, lang)}
                             </span>
                             <span
                               className={`truncate font-medium ${st === 'done' ? 'line-through opacity-65' : ''}`}
                               style={{ color: 'var(--text-1)' }}
                             >
-                              {getTaskDisplayTitle(task, config.lang)}
+                              {getTaskDisplayTitle(task, lang)}
                             </span>
                             {proj && projColor && (
                               <span
@@ -782,7 +792,7 @@ export function ReviewView() {
                             ))}
                           </div>
                           <span className="text-[11px]" style={{ color: 'var(--text-3)' }}>
-                            {formatClock(note.createdAt, config.lang, today)}
+                            {formatClock(note.createdAt, lang, today)}
                           </span>
                         </div>
                       </div>
@@ -1028,7 +1038,7 @@ export function ReviewView() {
                           </span>
                         )}
                         <span style={{ color: 'var(--status-red)' }}>
-                          {config.lang === 'zh' ? `逾期 ${od} 天` : `${od}d overdue`}
+                          {lang === 'zh' ? `逾期 ${od} 天` : `${od}d overdue`}
                         </span>
                         {k.rolls > 0 && (
                           <span style={{ color: 'var(--status-orange)' }}>
