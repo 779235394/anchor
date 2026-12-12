@@ -35,6 +35,7 @@ import {
 } from '@/domain/screenshotOcr';
 import type { ClipboardRetention } from '@/domain/types';
 import { ShortcutRecorder } from '@/components/ShortcutRecorder';
+import { ConfirmDialog } from '@/components/Dialogs';
 import { clipboardApi } from '@/services/clipboard';
 import { screenshotApi } from '@/services/screenshot';
 import { screenshotOcrApi } from '@/services/screenshotOcr';
@@ -43,8 +44,10 @@ import {
   defaultScreenshotShortcut,
   isMacPlatform,
   isTauriRuntime,
+  storageApi,
 } from '@/services/storage';
-import { useWorkbenchStore } from '@/store/workbenchStore';
+import { flushRegisteredBeforeHooks, useWorkbenchStore } from '@/store/workbenchStore';
+import { isImeComposing, useDialogA11y } from '@/hooks/useDialogA11y';
 
 function TogglePill({
   checked,
@@ -92,8 +95,11 @@ export const ClipboardAndScreenshotSettingsCard: React.FC = () => {
   const [stats, setStats] = useState<ClipboardStats | null>(null);
   const [perms, setPerms] = useState<MacosPermissionsStatus | null>(null);
   const [resettingKind, setResettingKind] = useState<'screen' | 'accessibility' | null>(null);
+  const [confirmScreenReset, setConfirmScreenReset] = useState(false);
   const [relaunching, setRelaunching] = useState(false);
   const [clearModalOpen, setClearModalOpen] = useState(false);
+
+  useDialogA11y(clearModalOpen, () => setClearModalOpen(false));
   const [clearIncludeFavorites, setClearIncludeFavorites] = useState(false);
   const [manualAppInput, setManualAppInput] = useState('');
   const [translateInfo, setTranslateInfo] = useState<TranslationEngineInfo | null>(null);
@@ -277,22 +283,33 @@ export const ClipboardAndScreenshotSettingsCard: React.FC = () => {
     window.setTimeout(() => void refreshStatsAndPerms(), 600);
   };
 
-  const handleResetPermission = async (kind: 'screen' | 'accessibility') => {
+  /** 执行重置 macOS 权限前先完成全窗（含知识库与桌面便签）草稿刷盘 */
+  const executeResetPermission = async (kind: 'screen' | 'accessibility') => {
     if (!desktop || resettingKind) return;
     setResettingKind(kind);
     try {
+      await flushRegisteredBeforeHooks();
       await flushPendingWrites();
+      try {
+        await storageApi.flushAllWindows(false);
+      } catch {
+        // 跨窗刷盘异常不阻断权限重置
+      }
       await clipboardApi.resetMacosPermission(kind);
       await refreshStatsAndPerms();
-      pushToast(
-        kind === 'screen'
-          ? zh
+      if (kind === 'screen') {
+        pushToast(
+          zh
             ? '已清除旧版屏幕录制权限记录，请重新点击「弹出授权」或在系统设置中开启后重启 Anchor'
-            : 'Cleared stale Screen Recording record. Click Request or re-enable in System Settings, then relaunch Anchor.'
-          : zh
+            : 'Cleared stale Screen Recording record. Click Request or re-enable in System Settings, then relaunch Anchor.',
+        );
+      } else {
+        pushToast(
+          zh
             ? '已清除旧版辅助功能权限记录，请重新点击「弹出授权」或在系统设置中开启'
             : 'Cleared stale Accessibility record. Click Request or re-enable in System Settings.',
-      );
+        );
+      }
     } catch (err) {
       pushToast(err instanceof Error ? err.message : String(err));
     } finally {
@@ -300,11 +317,35 @@ export const ClipboardAndScreenshotSettingsCard: React.FC = () => {
     }
   };
 
+  /** 点击重置权限按钮：屏幕录制权限重置可能触发 macOS 强杀进程，需先弹窗二次确认 */
+  const handleResetPermission = (kind: 'screen' | 'accessibility') => {
+    if (!desktop || resettingKind) return;
+    if (kind === 'screen') {
+      setConfirmScreenReset(true);
+      return;
+    }
+    void executeResetPermission(kind);
+  };
+
+  /** 重启应用使权限生效前先执行全窗刷盘并停掉移动端服务，防止丢稿与端口残留 */
   const handleRelaunchForPermissions = async () => {
     if (!desktop || relaunching) return;
     setRelaunching(true);
     try {
+      await flushRegisteredBeforeHooks();
       await flushPendingWrites();
+      try {
+        await storageApi.flushAllWindows(false);
+      } catch {
+        // 忽略跨窗刷盘异常继续重启
+      }
+      if (useWorkbenchStore.getState().mobileStatus?.running) {
+        try {
+          await storageApi.stopMobileServer();
+        } catch {
+          // 忽略停服异常继续重启
+        }
+      }
       await relaunch();
     } catch {
       setRelaunching(false);
@@ -553,6 +594,7 @@ export const ClipboardAndScreenshotSettingsCard: React.FC = () => {
               value={manualAppInput}
               onChange={(e) => setManualAppInput(e.target.value)}
               onKeyDown={(e) => {
+                if (isImeComposing(e)) return;
                 if (e.key === 'Enter') {
                   e.preventDefault();
                   void handleAddManualIgnored();
@@ -1018,8 +1060,14 @@ export const ClipboardAndScreenshotSettingsCard: React.FC = () => {
         <div
           className="fixed inset-0 z-50 flex items-center justify-center p-4"
           style={{ background: 'rgba(15, 23, 42, 0.42)' }}
+          onClick={() => setClearModalOpen(false)}
         >
-          <div className="ap-card w-full max-w-[400px] p-5 space-y-3.5 shadow-2xl">
+          <div
+            role="dialog"
+            aria-modal="true"
+            className="ap-card w-full max-w-[400px] p-5 space-y-3.5 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="text-[15px] font-semibold">
               {zh ? '确认一键清理剪贴板缓存？' : 'Clear Clipboard Cache?'}
             </div>
@@ -1059,6 +1107,23 @@ export const ClipboardAndScreenshotSettingsCard: React.FC = () => {
           </div>
         </div>
       )}
+      <ConfirmDialog
+        open={confirmScreenReset}
+        title={zh ? '确认重置「屏幕录制」权限记录？' : 'Reset Screen Recording Record?'}
+        body={
+          zh
+            ? 'macOS 在重置屏幕录制权限时可能会立即终止当前应用进程。继续前会自动保存知识库与全部桌面便签草稿；若应用退出请重新打开并授权。'
+            : 'macOS may immediately terminate the app when resetting Screen Recording permission. All drafts and sticky notes will be flushed first.'
+        }
+        confirmLabel={zh ? '保存并重置' : 'Save & Reset'}
+        cancelLabel={zh ? '取消' : 'Cancel'}
+        danger
+        onConfirm={() => {
+          setConfirmScreenReset(false);
+          void executeResetPermission('screen');
+        }}
+        onCancel={() => setConfirmScreenReset(false)}
+      />
     </section>
   );
 };

@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
   Calendar,
@@ -6,6 +6,7 @@ import {
   Edit3,
   FolderPlus,
   Image as ImageIcon,
+  Paperclip,
   Plus,
   Search,
   Trash2,
@@ -25,23 +26,26 @@ import {
   getProjectColorMeta,
   pickNextProjectColor,
 } from '@/domain/projectColor';
-import { todayStr } from '@/domain/date';
 import { getTaskDisplayTitle, getTaskSecondaryPreview } from '@/domain/taskContent';
-import { mobileApi } from './api';
+import { formatMobileApiError, mobileApi } from './api';
+import type { MobileConfirmOptions } from './MobileConfirmDialog';
 
 type TasksSubView = 'list' | 'board' | 'projects';
-type ListFilter = 'today' | 'open' | 'all';
+type ListFilter = 'today' | 'overdue' | 'open' | 'all';
 
 interface MobileTasksTabProps {
   lang: Lang;
+  today: string;
   tasks: Task[];
   projects: Project[];
+  externalProjectFilter?: { projectId: string; seq: number } | null;
   onTaskUpdated: (task: Task) => void;
   onProjectUpdated: (project: Project) => void;
   onProjectDeleted: (projectId: string) => void;
   onEditTask: (task: Task) => void;
   onNewTask: (opts?: { due?: string; projectId?: string; status?: TaskStatus }) => void;
   onToast: (msg: string, tone?: 'ok' | 'err') => void;
+  requestConfirm: (options: MobileConfirmOptions) => Promise<boolean>;
 }
 
 const STATUS_META: Record<
@@ -63,23 +67,36 @@ const PRIO_COLORS: Record<Priority, string> = {
 
 export function MobileTasksTab({
   lang,
+  today,
   tasks,
   projects,
+  externalProjectFilter,
   onTaskUpdated,
   onProjectUpdated,
   onProjectDeleted,
   onEditTask,
   onNewTask,
   onToast,
+  requestConfirm,
 }: MobileTasksTabProps) {
   const zh = lang !== 'en';
-  const today = todayStr();
 
   const [subView, setSubView] = useState<TasksSubView>('list');
   const [listFilter, setListFilter] = useState<ListFilter>('today');
   const [projectFilter, setProjectFilter] = useState<string>('');
   const [boardStatus, setBoardStatus] = useState<TaskStatus>('todo');
   const [query, setQuery] = useState('');
+  const [busyTaskIds, setBusyTaskIds] = useState<Record<string, boolean>>({});
+  const busyTaskRef = useRef<Set<string>>(new Set());
+
+  // 响应全局搜索点击项目：切回待办列表并按该项目展示全部任务
+  useEffect(() => {
+    if (!externalProjectFilter?.projectId) return;
+    setSubView('list');
+    setListFilter('all');
+    setProjectFilter(externalProjectFilter.projectId);
+    setQuery('');
+  }, [externalProjectFilter]);
 
   // Project create / edit sheet state
   const [projModal, setProjModal] = useState<{
@@ -92,6 +109,16 @@ export function MobileTasksTab({
 
   const projectMap = useMemo(() => new Map(projects.map((p) => [p.id, p])), [projects]);
 
+  const overdueCount = useMemo(
+    () =>
+      tasks.filter((t) => {
+        if (projectFilter && t.projectId !== projectFilter) return false;
+        const open = !t.done && t.status !== 'done';
+        return open && !!t.due && t.due < today;
+      }).length,
+    [tasks, projectFilter, today],
+  );
+
   const filteredListTasks = useMemo(() => {
     const q = query.trim().toLowerCase();
     return tasks
@@ -101,11 +128,14 @@ export function MobileTasksTab({
           const open = !t.done && t.status !== 'done';
           if (!open) return false;
           if (t.due && t.due > today) return false;
+        } else if (listFilter === 'overdue') {
+          const open = !t.done && t.status !== 'done';
+          if (!open || !t.due || t.due >= today) return false;
         } else if (listFilter === 'open') {
           if (t.done || t.status === 'done') return false;
         }
         if (q) {
-          const hay = `${t.title}\n${t.note}`.toLowerCase();
+          const hay = `${t.title}\n${getTaskDisplayTitle(t, lang)}\n${t.note}`.toLowerCase();
           if (!hay.includes(q)) return false;
         }
         return true;
@@ -117,14 +147,14 @@ export function MobileTasksTab({
         if (a.prio !== b.prio) return a.prio - b.prio;
         return (b.updatedAt || 0) - (a.updatedAt || 0);
       });
-  }, [tasks, projectFilter, listFilter, query, today]);
+  }, [tasks, projectFilter, listFilter, query, today, lang]);
 
   const boardBuckets = useMemo(() => {
     const q = query.trim().toLowerCase();
     const map: Record<TaskStatus, Task[]> = { todo: [], doing: [], confirm: [], done: [] };
     for (const t of tasks) {
       if (projectFilter && t.projectId !== projectFilter) continue;
-      if (q && !`${t.title}\n${t.note}`.toLowerCase().includes(q)) continue;
+      if (q && !`${t.title}\n${getTaskDisplayTitle(t, lang)}\n${t.note}`.toLowerCase().includes(q)) continue;
       const st: TaskStatus = t.status || (t.done ? 'done' : 'todo');
       map[st].push(t);
     }
@@ -132,25 +162,35 @@ export function MobileTasksTab({
       map[st].sort((a, b) => a.prio - b.prio || (b.updatedAt || 0) - (a.updatedAt || 0));
     }
     return map;
-  }, [tasks, projectFilter, query]);
+  }, [tasks, projectFilter, query, lang]);
 
-  const handleToggleDone = async (task: Task) => {
-    const nextDone = !(task.done || task.status === 'done');
+  /** 对单条任务加并发防重锁执行更新，杜绝高频连点导致状态反转错乱 */
+  const runTaskMutation = async (taskId: string, fn: () => Promise<Task>) => {
+    if (busyTaskRef.current.has(taskId)) return;
+    busyTaskRef.current.add(taskId);
+    setBusyTaskIds((prev) => ({ ...prev, [taskId]: true }));
     try {
-      const saved = await mobileApi.updateTask(task.id, { done: nextDone });
+      const saved = await fn();
       onTaskUpdated(saved);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), 'err');
+      onToast(formatMobileApiError(err, lang), 'err');
+    } finally {
+      busyTaskRef.current.delete(taskId);
+      setBusyTaskIds((prev) => {
+        const next = { ...prev };
+        delete next[taskId];
+        return next;
+      });
     }
   };
 
+  const handleToggleDone = async (task: Task) => {
+    const nextDone = !(task.done || task.status === 'done');
+    await runTaskMutation(task.id, () => mobileApi.updateTask(task.id, { done: nextDone }));
+  };
+
   const handleMoveStatus = async (task: Task, nextStatus: TaskStatus) => {
-    try {
-      const saved = await mobileApi.updateTask(task.id, { status: nextStatus });
-      onTaskUpdated(saved);
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), 'err');
-    }
+    await runTaskMutation(task.id, () => mobileApi.updateTask(task.id, { status: nextStatus }));
   };
 
   const openNewProject = () => {
@@ -196,11 +236,14 @@ export function MobileTasksTab({
   };
 
   const handleDeleteProject = async (proj: Project) => {
-    const ok = window.confirm(
-      zh
-        ? `确认删除项目「${proj.name}」？关联待办将保留并变为未分类。`
-        : `Delete project "${proj.name}"? Tasks will be kept as uncategorized.`,
-    );
+    const ok = await requestConfirm({
+      title: zh ? `删除项目「${proj.name}」？` : `Delete project "${proj.name}"?`,
+      body: zh
+        ? '关联待办将保留并变为未分类，此操作不可撤销。'
+        : 'Linked tasks will be kept as uncategorized. This cannot be undone.',
+      confirmLabel: zh ? '删除项目' : 'Delete',
+      danger: true,
+    });
     if (!ok) return;
     try {
       await mobileApi.deleteProject(proj.id);
@@ -208,12 +251,13 @@ export function MobileTasksTab({
       onProjectDeleted(proj.id);
       onToast(zh ? '项目已删除' : 'Project deleted', 'ok');
     } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), 'err');
+      onToast(formatMobileApiError(err, lang), 'err');
     }
   };
 
   const renderTaskRow = (task: Task, showFlowBtn = false) => {
     const done = task.done || task.status === 'done';
+    const busy = !!busyTaskIds[task.id];
     const st: TaskStatus = task.status || (done ? 'done' : 'todo');
     const overdue = !done && !!task.due && task.due < today;
     const proj = task.projectId ? projectMap.get(task.projectId) : undefined;
@@ -221,18 +265,20 @@ export function MobileTasksTab({
     const displayTitle = getTaskDisplayTitle(task, lang);
     const notePreview = getTaskSecondaryPreview(task);
     const imgCount = (task.attachments || []).filter((a) => a.kind === 'image').length;
+    const otherAttCount = (task.attachments || []).filter((a) => a.kind !== 'image').length;
     const flowMeta = STATUS_META[st];
 
     return (
       <div
         key={task.id}
-        className="ap-card px-3 py-2.5 flex items-start gap-2.5"
+        className="ap-card px-3 py-2.5 flex items-start gap-2"
       >
         <button
           type="button"
+          disabled={busy}
           onClick={() => void handleToggleDone(task)}
-          className="w-8 h-8 -ml-1 -mt-0.5 flex items-center justify-center shrink-0"
-          aria-label="Toggle task"
+          className="w-10 h-10 -ml-2 -mt-1 flex items-center justify-center shrink-0 disabled:opacity-50"
+          aria-label={zh ? '切换任务完成状态' : 'Toggle task completion'}
         >
           <span
             className="w-[21px] h-[21px] rounded-full inline-flex items-center justify-center transition-colors"
@@ -309,6 +355,15 @@ export function MobileTasksTab({
                 {imgCount}
               </span>
             )}
+            {otherAttCount > 0 && (
+              <span
+                className="px-1.5 py-0.5 rounded-[6px] inline-flex items-center gap-0.5"
+                style={{ background: 'var(--bg-subtle)', color: 'var(--text-3)' }}
+              >
+                <Paperclip className="w-3 h-3" />
+                {otherAttCount}
+              </span>
+            )}
           </div>
 
           {showFlowBtn && flowMeta.next && (
@@ -318,11 +373,12 @@ export function MobileTasksTab({
                   <button
                     key={target}
                     type="button"
+                    disabled={busy}
                     onClick={(e) => {
                       e.stopPropagation();
                       void handleMoveStatus(task, target);
                     }}
-                    className="px-2 py-1 rounded-[7px] text-[11px] font-medium"
+                    className="px-2 py-1 rounded-[7px] text-[11px] font-medium disabled:opacity-50"
                     style={{
                       background: target === flowMeta.next ? 'var(--accent-soft)' : 'var(--bg-subtle)',
                       color: target === flowMeta.next ? 'var(--accent)' : 'var(--text-3)',
@@ -408,24 +464,34 @@ export function MobileTasksTab({
               <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
                 {(
                   [
-                    { key: 'today', label: zh ? '今日' : 'Today' },
-                    { key: 'open', label: zh ? '未完成' : 'Open' },
-                    { key: 'all', label: zh ? '全部' : 'All' },
+                    { key: 'today', label: zh ? '今日' : 'Today', badge: 0 },
+                    { key: 'overdue', label: zh ? '逾期' : 'Overdue', badge: overdueCount },
+                    { key: 'open', label: zh ? '未完成' : 'Open', badge: 0 },
+                    { key: 'all', label: zh ? '全部' : 'All', badge: 0 },
                   ] as const
                 ).map((f) => {
                   const active = listFilter === f.key;
+                  let bg = 'var(--bg-subtle)';
+                  let fg = 'var(--text-2)';
+                  if (active) {
+                    bg = f.key === 'overdue' ? 'var(--status-red)' : 'var(--accent)';
+                    fg = '#ffffff';
+                  } else if (f.key === 'overdue' && f.badge > 0) {
+                    bg = 'var(--status-red-soft)';
+                    fg = 'var(--status-red)';
+                  }
                   return (
                     <button
                       key={f.key}
                       type="button"
                       onClick={() => setListFilter(f.key)}
-                      className="px-3 py-1 rounded-full text-[12.5px] font-medium shrink-0"
-                      style={{
-                        background: active ? 'var(--accent)' : 'var(--bg-subtle)',
-                        color: active ? '#ffffff' : 'var(--text-2)',
-                      }}
+                      className="px-3 py-1 rounded-full text-[12.5px] font-medium shrink-0 inline-flex items-center gap-1"
+                      style={{ background: bg, color: fg }}
                     >
-                      {f.label}
+                      <span>{f.label}</span>
+                      {f.badge > 0 && (
+                        <span className="text-[11px] font-semibold opacity-90">{f.badge}</span>
+                      )}
                     </button>
                   );
                 })}
@@ -567,7 +633,7 @@ export function MobileTasksTab({
                         onClick={() => onNewTask({ projectId: p.id })}
                         className="p-1.5 rounded-[8px]"
                         style={{ background: meta.soft, color: meta.dot }}
-                        aria-label="Add task in project"
+                        aria-label={zh ? '在项目中新建待办' : 'Add task in project'}
                       >
                         <Plus className="w-3.5 h-3.5" />
                       </button>
@@ -576,7 +642,7 @@ export function MobileTasksTab({
                         onClick={() => openEditProject(p)}
                         className="p-1.5 rounded-[8px]"
                         style={{ background: 'var(--bg-subtle)', color: 'var(--text-2)' }}
-                        aria-label="Edit project"
+                        aria-label={zh ? '编辑项目' : 'Edit project'}
                       >
                         <Edit3 className="w-3.5 h-3.5" />
                       </button>
@@ -585,7 +651,7 @@ export function MobileTasksTab({
                         onClick={() => void handleDeleteProject(p)}
                         className="p-1.5 rounded-[8px]"
                         style={{ background: 'var(--status-red-soft)', color: 'var(--status-red)' }}
-                        aria-label="Delete project"
+                        aria-label={zh ? '删除项目' : 'Delete project'}
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>
@@ -604,18 +670,24 @@ export function MobileTasksTab({
                             >
                               <button
                                 type="button"
+                                disabled={!!busyTaskIds[t.id]}
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   void handleToggleDone(t);
                                 }}
-                                className="w-4 h-4 rounded-full inline-flex items-center justify-center shrink-0"
-                                style={{
-                                  background: done ? meta.dot : 'transparent',
-                                  border: `1.5px solid ${meta.dot}`,
-                                  color: '#ffffff',
-                                }}
+                                className="w-8 h-8 -ml-1.5 -my-1 inline-flex items-center justify-center shrink-0 disabled:opacity-50"
+                                aria-label={zh ? '切换任务完成状态' : 'Toggle task completion'}
                               >
-                                {done && <Check className="w-2.5 h-2.5" strokeWidth={3} />}
+                                <span
+                                  className="w-4 h-4 rounded-full inline-flex items-center justify-center"
+                                  style={{
+                                    background: done ? meta.dot : 'transparent',
+                                    border: `1.5px solid ${meta.dot}`,
+                                    color: '#ffffff',
+                                  }}
+                                >
+                                  {done && <Check className="w-2.5 h-2.5" strokeWidth={3} />}
+                                </span>
                               </button>
                               <span
                                 className={`text-[13px] flex-1 truncate ${done ? 'line-through opacity-55' : ''}`}
@@ -663,11 +735,11 @@ export function MobileTasksTab({
               status: subView === 'board' ? boardStatus : 'todo',
             })
           }
-          className="ap-btn-primary fixed right-5 bottom-[84px] z-30 w-13 h-13 rounded-full inline-flex items-center justify-center"
+          className="ap-btn-primary fixed right-5 m-fab-bottom z-30 w-13 h-13 rounded-full inline-flex items-center justify-center"
           style={{
             boxShadow: '0 6px 20px color-mix(in srgb, var(--accent) 40%, transparent)',
           }}
-          aria-label="New task"
+          aria-label={zh ? '新建待办' : 'New task'}
         >
           <Plus className="w-6 h-6" />
         </button>
@@ -681,17 +753,16 @@ export function MobileTasksTab({
           onClick={() => setProjModal((s) => ({ ...s, open: false }))}
         >
           <div
+            role="dialog"
+            aria-modal="true"
             className="w-full max-w-[360px] rounded-[16px] p-4 space-y-4 ap-glass-modal"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="text-[15px] font-semibold" style={{ color: 'var(--text-1)' }}>
-              {projModal.editing
-                ? zh
-                  ? '编辑项目'
-                  : 'Edit Project'
-                : zh
-                  ? '新建项目'
-                  : 'New Project'}
+              {(() => {
+                if (projModal.editing) return zh ? '编辑项目' : 'Edit Project';
+                return zh ? '新建项目' : 'New Project';
+              })()}
             </div>
             <input
               type="text"

@@ -19,13 +19,13 @@ import {
   humanDate,
   monthEnd,
   shiftDate,
-  todayStr,
   weekEnd,
 } from '@/domain/date';
 import { getDict, taskStatusLabel } from '@/i18n';
 import { formatTimeRange } from '@/domain/schedule';
 import { registerNativeDropZone } from '@/services/storage';
-import { useWorkbenchStore } from '@/store/workbenchStore';
+import { useWorkbenchStore, type TaskSegKey } from '@/store/workbenchStore';
+import { isImeComposing } from '@/hooks/useDialogA11y';
 import { useProgressiveList } from '@/hooks/useProgressiveList';
 import { CircularCheck, PRIO_COLORS } from '@/components/CircularCheck';
 import { SegmentedControl } from '@/components/SegmentedControl';
@@ -41,7 +41,46 @@ import {
 } from '@/components/AttachmentPanel';
 import { RichTextEditor, type RichTextEditorHandle } from '@/components/RichTextEditor';
 
-type TaskSeg = 'today' | 'overdue' | 'week' | 'month' | 'all' | 'done';
+type TaskSeg = TaskSegKey;
+
+/** 判断单条任务是否命中指定任务分段（与列表过滤口径保持一致） */
+function doesTaskMatchSeg(
+  task: Task,
+  seg: TaskSeg,
+  today: string,
+  wEnd: string,
+  mEnd: string,
+): boolean {
+  if (seg === 'all') return true;
+  if (seg === 'done') return task.done;
+  if (seg === 'today') {
+    if (!task.done && (!task.due || task.due <= today)) return true;
+    return !!(task.done && task.doneAt && formatDate(new Date(task.doneAt)) === today);
+  }
+  if (seg === 'overdue') return !task.done && !!task.due && task.due < today;
+  if (seg === 'week') return !task.done && !!task.due && task.due > today && task.due <= wEnd;
+  if (seg === 'month') return !task.done && !!task.due && task.due > wEnd && task.due <= mEnd;
+  return true;
+}
+
+/** 为新创建的任务解析最匹配展示分段，用于当前分段无法展示该任务时的自动跳转 */
+function resolveMatchingTaskSeg(task: Task, today: string, wEnd: string, mEnd: string): TaskSeg {
+  if (task.done) return 'done';
+  if (!task.due || task.due <= today) return 'today';
+  if (task.due <= wEnd) return 'week';
+  if (task.due <= mEnd) return 'month';
+  return 'all';
+}
+
+/** 根据任务分段获取双语文案名称 */
+function taskSegLabel(seg: TaskSeg, t: ReturnType<typeof getDict>): string {
+  if (seg === 'today') return t.segToday;
+  if (seg === 'overdue') return t.segOverdue;
+  if (seg === 'week') return t.segWeek;
+  if (seg === 'month') return t.segMonth;
+  if (seg === 'done') return t.segDone;
+  return t.segAll;
+}
 
 interface ProjectTaskGroup {
   key: string; // project.id or '__none'
@@ -152,6 +191,15 @@ const TaskQuickAddCard = memo(function TaskQuickAddCard({
     [onSubmitTask, quickAttachments, quickContent, quickDue, quickPrio, quickProjectId],
   );
 
+  // 响应 Cmd/Ctrl+N 语义新建事件，直接聚焦顶部待办编辑器
+  useEffect(() => {
+    const onNewItem = () => {
+      quickNoteRef.current?.focus();
+    };
+    window.addEventListener('anchor:new-item', onNewItem);
+    return () => window.removeEventListener('anchor:new-item', onNewItem);
+  }, []);
+
   /** 循环切换待办优先级 P1 -> P4 */
   const cyclePrio = useCallback(() => {
     setQuickPrio((p) => ((p % 4) + 1) as Priority);
@@ -166,7 +214,11 @@ const TaskQuickAddCard = memo(function TaskQuickAddCard({
           setQuickDragOver(true);
         }
       }}
-      onDragLeave={() => setQuickDragOver(false)}
+      onDragLeave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+          setQuickDragOver(false);
+        }
+      }}
       onDrop={(e) => {
         if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
           e.preventDefault();
@@ -202,7 +254,6 @@ const TaskQuickAddCard = memo(function TaskQuickAddCard({
         {/* Unified Single-Box Task Rich Editor (First line auto-derives display title) */}
         <div className="px-3.5 py-2.5 space-y-2.5">
           <RichTextEditor
-            id="quick-capture-input"
             editorRef={quickNoteRef}
             variant="plain"
             showToolbar
@@ -494,6 +545,7 @@ function formatDeleteTaskConfirmBody(target: Task | null, lang: Lang): string {
 /** 待办主视图：左侧分组待办列表（支持渐进加载）与右侧常驻详情编辑器 */
 export function TasksView() {
   const {
+    today,
     lang,
     storageMode,
     tasks,
@@ -501,6 +553,8 @@ export function TasksView() {
     hasAnyActiveNote,
     gitStatus,
     inspector,
+    tasksViewState,
+    patchViewState,
     setView,
     openInspector,
     taskProjectFilter,
@@ -514,6 +568,7 @@ export function TasksView() {
     pushToast,
   } = useWorkbenchStore(
     useShallow((s) => ({
+      today: s.today,
       lang: s.config.lang,
       storageMode: s.config.storageMode,
       tasks: s.data.tasks,
@@ -521,6 +576,8 @@ export function TasksView() {
       hasAnyActiveNote: s.data.notes.some(isActive),
       gitStatus: s.gitStatus,
       inspector: s.inspector,
+      tasksViewState: s.viewState.tasks,
+      patchViewState: s.patchViewState,
       setView: s.setView,
       openInspector: s.openInspector,
       taskProjectFilter: s.taskProjectFilter,
@@ -536,18 +593,27 @@ export function TasksView() {
   );
 
   const t = getDict(lang);
-  const today = todayStr();
   const wEnd = weekEnd(today, 0);
   const mEnd = monthEnd(today);
 
-  const [seg, setSeg] = useState<TaskSeg>('today');
+  const seg = tasksViewState.seg;
+  const collapsedGroups = tasksViewState.collapsedGroups;
+  const setSeg = useCallback(
+    (nextSeg: TaskSeg) => patchViewState('tasks', { seg: nextSeg }),
+    [patchViewState],
+  );
 
   // Inline per-project quick add & collapse state
   const [groupAddKey, setGroupAddKey] = useState<string | null>(null);
   const [groupAddTitle, setGroupAddTitle] = useState('');
-  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+  /** 标记是否由用户在视图内主动切换了筛选条件，用以区分外部跳转携带 inspector 的场景 */
+  const filterChangedByUserRef = useRef(false);
+  /** 记录已对齐过外部定位的 inspector 任务编号，避免用户手动切换分段时又被拉回 */
+  const lastAlignedInspectorIdRef = useRef<string | null>(null);
   /** 记录本会话在当前视图新建的任务编号，保证新建任务不受渐进截断隐藏 */
   const [recentlyCreatedIds, setRecentlyCreatedIds] = useState<Set<string>>(() => new Set());
+  /** 标记由自动切换分段触发的下一次重置跳过清空 recentlyCreatedIds */
+  const skipNextRecentClearRef = useRef(false);
 
   const [confirmRollAll, setConfirmRollAll] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
@@ -621,8 +687,12 @@ export function TasksView() {
     });
   }, [activeTasks, seg, taskProjectFilter, today, wEnd, mEnd]);
 
-  // 切换筛选条件时清空历史新建免截断标记，避免长期使用无限堆积
+  // 切换筛选条件时清空历史新建免截断标记，避免长期使用无限堆积（自动因新建任务切分段时保留本次标记）
   useEffect(() => {
+    if (skipNextRecentClearRef.current) {
+      skipNextRecentClearRef.current = false;
+      return;
+    }
     setRecentlyCreatedIds((prev) => (prev.size > 0 ? new Set() : prev));
   }, [seg, taskProjectFilter]);
 
@@ -758,26 +828,92 @@ export function TasksView() {
 
   const hasMoreTasks = !expandedAllTasks && visibleTasksCount < totalFilteredCount;
 
+  // 外部带入 inspector 定位任务时自动调整分段与项目筛选确保目标可见；用户主动切筛选时若当前选中不在新列表中则清空选中
+  useEffect(() => {
+    if (filterChangedByUserRef.current) {
+      filterChangedByUserRef.current = false;
+      if (inspector?.kind === 'task' && !filteredTasks.some((k) => k.id === inspector.id)) {
+        openInspector(null);
+      }
+      return;
+    }
+    if (inspector?.kind !== 'task') {
+      lastAlignedInspectorIdRef.current = null;
+      return;
+    }
+    if (lastAlignedInspectorIdRef.current === inspector.id) return;
+    const target = activeTasks.find((k) => k.id === inspector.id);
+    if (!target) return;
+    lastAlignedInspectorIdRef.current = inspector.id;
+    if (!doesTaskMatchSeg(target, seg, today, wEnd, mEnd)) {
+      setSeg(resolveMatchingTaskSeg(target, today, wEnd, mEnd));
+    }
+    if (taskProjectFilter === '__none' && target.projectId) {
+      setTaskProjectFilter('');
+    } else if (taskProjectFilter && taskProjectFilter !== '__none' && target.projectId !== taskProjectFilter) {
+      setTaskProjectFilter('');
+    }
+  }, [
+    inspector,
+    activeTasks,
+    filteredTasks,
+    seg,
+    taskProjectFilter,
+    today,
+    wEnd,
+    mEnd,
+    openInspector,
+    setSeg,
+    setTaskProjectFilter,
+  ]);
+
   // Keep a valid task selected in the permanent right detail pane whenever the list has items
   const selectedTask = useMemo(() => {
     if (inspector?.kind === 'task') {
-      const exact = activeTasks.find((k) => k.id === inspector.id);
+      const exact = filteredTasks.find((k) => k.id === inspector.id);
       if (exact) return exact;
+      const fallbackActive = activeTasks.find((k) => k.id === inspector.id);
+      if (fallbackActive) return fallbackActive;
     }
     return filteredTasks[0] || null;
   }, [inspector, activeTasks, filteredTasks]);
 
-  /** 根据当前任务分段推导快速录入默认截止日期 */
+  /** 根据当前任务分段推导快速录入默认截止日期，周日与月末自动钳位避免跨周或跨月 */
   const defaultDueForSeg = useCallback(
     (targetSeg: TaskSeg): string => {
-      if (targetSeg === 'week') return shiftDate(today, 1);
-      if (targetSeg === 'month') return shiftDate(wEnd, 1);
+      if (targetSeg === 'week') {
+        const nextDay = shiftDate(today, 1);
+        return nextDay <= wEnd ? nextDay : today;
+      }
+      if (targetSeg === 'month') {
+        const nextAfterWeek = shiftDate(wEnd, 1);
+        if (nextAfterWeek <= mEnd) return nextAfterWeek;
+        const nextDay = shiftDate(today, 1);
+        if (nextDay <= mEnd) return nextDay;
+        return today;
+      }
       return today;
     },
-    [today, wEnd],
+    [today, wEnd, mEnd],
   );
 
   const quickDefaultDue = useMemo(() => defaultDueForSeg(seg), [defaultDueForSeg, seg]);
+
+  /** 若新创建的任务落在当前分段之外，则自动切换到匹配分段并弹出轻量提示 */
+  const ensureCreatedTaskVisibleInSeg = useCallback(
+    (created: Task) => {
+      if (doesTaskMatchSeg(created, seg, today, wEnd, mEnd)) return;
+      const targetSeg = resolveMatchingTaskSeg(created, today, wEnd, mEnd);
+      skipNextRecentClearRef.current = true;
+      setSeg(targetSeg);
+      const label = taskSegLabel(targetSeg, t);
+      pushToast(
+        lang === 'zh' ? `已创建并切换至「${label}」分段` : `Created and switched to "${label}"`,
+        'info',
+      );
+    },
+    [seg, today, wEnd, mEnd, t, lang, pushToast],
+  );
 
   /** 提交顶部快速录入待办并立即免截断置入列表且打开右侧详情 */
   const handleQuickAddSubmit = useCallback(
@@ -795,9 +931,10 @@ export function TasksView() {
         next.add(created.id);
         return next;
       });
+      ensureCreatedTaskVisibleInSeg(created);
       openInspector({ kind: 'task', id: created.id });
     },
-    [addTask, openInspector],
+    [addTask, ensureCreatedTaskVisibleInSeg, openInspector],
   );
 
   /** 在指定项目分组内快速新建待办并确保新条目立即可见 */
@@ -815,6 +952,7 @@ export function TasksView() {
       next.add(created.id);
       return next;
     });
+    ensureCreatedTaskVisibleInSeg(created);
     setGroupAddTitle('');
     setGroupAddKey(null);
     openInspector({ kind: 'task', id: created.id });
@@ -822,7 +960,12 @@ export function TasksView() {
 
   /** 切换单个项目分组的折叠展开状态 */
   const toggleGroupCollapsed = (key: string) => {
-    setCollapsedGroups((prev) => ({ ...prev, [key]: !prev[key] }));
+    patchViewState('tasks', {
+      collapsedGroups: {
+        ...collapsedGroups,
+        [key]: !collapsedGroups[key],
+      },
+    });
   };
 
   /** 选中单条待办并在右侧详情抽屉展示 */
@@ -886,6 +1029,7 @@ export function TasksView() {
             <SegmentedControl<TaskSeg>
               value={seg}
               onChange={(nextSeg) => {
+                filterChangedByUserRef.current = true;
                 setSeg(nextSeg);
               }}
               options={[
@@ -904,7 +1048,10 @@ export function TasksView() {
             <div className="flex items-center gap-1.5 flex-wrap">
               <button
                 type="button"
-                onClick={() => setTaskProjectFilter('')}
+                onClick={() => {
+                  filterChangedByUserRef.current = true;
+                  setTaskProjectFilter('');
+                }}
                 className="ap-pill ap-ease"
                 style={{
                   background: !taskProjectFilter ? 'var(--accent)' : 'var(--bg-subtle)',
@@ -920,7 +1067,10 @@ export function TasksView() {
                   <button
                     key={p.id}
                     type="button"
-                    onClick={() => setTaskProjectFilter(on ? '' : p.id)}
+                    onClick={() => {
+                      filterChangedByUserRef.current = true;
+                      setTaskProjectFilter(on ? '' : p.id);
+                    }}
                     className="ap-pill ap-ease"
                     style={{
                       background: on ? c.dot : 'var(--bg-subtle)',
@@ -937,9 +1087,10 @@ export function TasksView() {
               })}
               <button
                 type="button"
-                onClick={() =>
-                  setTaskProjectFilter(taskProjectFilter === '__none' ? '' : '__none')
-                }
+                onClick={() => {
+                  filterChangedByUserRef.current = true;
+                  setTaskProjectFilter(taskProjectFilter === '__none' ? '' : '__none');
+                }}
                 className="ap-pill ap-ease"
                 style={{
                   background: taskProjectFilter === '__none' ? 'var(--accent)' : 'var(--bg-subtle)',
@@ -1078,7 +1229,9 @@ export function TasksView() {
                           value={groupAddTitle}
                           onChange={(e) => setGroupAddTitle(e.target.value)}
                           onKeyDown={(e) => {
+                            if (isImeComposing(e)) return;
                             if (e.key === 'Escape') {
+                              e.stopPropagation();
                               setGroupAddKey(null);
                               setGroupAddTitle('');
                             }

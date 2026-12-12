@@ -1,6 +1,18 @@
-import { memo, useCallback, useMemo, useRef, useState } from 'react';
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MutableRefObject,
+} from 'react';
 import {
   BookMarked,
+  CheckSquare,
+  Download,
+  ExternalLink,
+  FileText,
   ImagePlus,
   Loader2,
   Plus,
@@ -9,7 +21,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import type { Attachment, Lang, Note } from '@/domain/types';
+import type { Attachment, Lang, Note, Task } from '@/domain/types';
 import {
   buildConsolidatedNotesMarkdown,
   resolveUniqueDocRelPath,
@@ -21,20 +33,36 @@ import {
   attachmentRelPathToMobileThumbUrl,
   attachmentRelPathToMobileUrl,
 } from '@/domain/mobileSync';
-import { todayStr } from '@/domain/date';
+import { buildTaskFieldsFromContent } from '@/domain/taskContent';
 import { useProgressiveList } from '@/hooks/useProgressiveList';
-import { mobileApi } from './api';
+import { formatMobileApiError, mobileApi } from './api';
+import type { MobileConfirmOptions } from './MobileConfirmDialog';
+
+/** 校验外链协议是否安全（仅允许 http / https） */
+function safeHttpUrl(raw?: string): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  return null;
+}
 
 interface MobileNotesTabProps {
   lang: Lang;
+  today: string;
   notes: Note[];
   docsTree: DocEntry[];
+  externalOpenNoteId?: string | null;
+  onConsumeExternalOpenNote?: () => void;
   onNoteSaved: (note: Note) => void;
   onNoteDeleted: (note: Note) => void;
+  onTaskCreated: (task: Task) => void;
   onRefreshDocsTree: () => Promise<void>;
   onOpenDocInKnowledge: (relPath: string) => void;
   onPreviewImage: (url: string) => void;
   onToast: (msg: string, tone?: 'ok' | 'err') => void;
+  requestConfirm: (options: MobileConfirmOptions) => Promise<boolean>;
+  onEditorOpenChange?: (open: boolean) => void;
+  backHandlerRef?: MutableRefObject<(() => void) | null>;
 }
 
 /** 格式化灵感创建时间（月-日 时:分） */
@@ -61,15 +89,17 @@ interface MobileNoteCardProps {
   onEdit: (note: Note) => void;
   onPreviewImage: (url: string) => void;
   onConsolidate: (note: Note) => void;
+  onConvertToTask: (note: Note) => void;
 }
 
-/** 移动端单条灵感卡片：记忆化 Markdown 解析结果并启用原生懒加载图片与内容可见性裁剪 */
+/** 移动端单条灵感卡片：记忆化 Markdown 解析结果并支持图片缩略图、非图文件下载与安全外链胶囊 */
 const MobileNoteCard = memo(function MobileNoteCard({
   note,
   zh,
   onEdit,
   onPreviewImage,
   onConsolidate,
+  onConvertToTask,
 }: MobileNoteCardProps) {
   const html = useMemo(() => {
     if (!note.text.trim()) return '';
@@ -89,6 +119,12 @@ const MobileNoteCard = memo(function MobileNoteCard({
           fullUrl: attachmentRelPathToMobileUrl(a.relPath!) || '',
         }))
         .filter((a) => !!a.fullUrl),
+    [note.attachments],
+  );
+
+  const nonImgAttachments = useMemo(
+    () =>
+      (note.attachments || []).filter((a) => a.kind === 'file' || a.kind === 'link'),
     [note.attachments],
   );
 
@@ -123,6 +159,60 @@ const MobileNoteCard = memo(function MobileNoteCard({
         </div>
       )}
 
+      {nonImgAttachments.length > 0 && (
+        <div className="flex flex-wrap gap-1.5">
+          {nonImgAttachments.map((att) => {
+            const fileUrl =
+              att.kind === 'file' && att.relPath
+                ? attachmentRelPathToMobileUrl(att.relPath)
+                : null;
+            const linkUrl = att.kind === 'link' ? safeHttpUrl(att.url) : null;
+            if (fileUrl) {
+              return (
+                <a
+                  key={att.id}
+                  href={fileUrl}
+                  download={att.name}
+                  onClick={(e) => e.stopPropagation()}
+                  className="px-2.5 py-1 rounded-[8px] text-[11.5px] font-medium inline-flex items-center gap-1 max-w-full"
+                  style={{ background: 'var(--bg-subtle)', color: 'var(--text-2)' }}
+                >
+                  <FileText className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent)' }} />
+                  <span className="truncate max-w-[160px]">{att.name}</span>
+                  <Download className="w-3 h-3 shrink-0" style={{ color: 'var(--accent)' }} />
+                </a>
+              );
+            }
+            if (linkUrl) {
+              return (
+                <a
+                  key={att.id}
+                  href={linkUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={(e) => e.stopPropagation()}
+                  className="px-2.5 py-1 rounded-[8px] text-[11.5px] font-medium inline-flex items-center gap-1 max-w-full"
+                  style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+                >
+                  <ExternalLink className="w-3 h-3 shrink-0" />
+                  <span className="truncate max-w-[180px]">{att.name || linkUrl}</span>
+                </a>
+              );
+            }
+            return (
+              <span
+                key={att.id}
+                className="px-2.5 py-1 rounded-[8px] text-[11.5px] inline-flex items-center gap-1"
+                style={{ background: 'var(--bg-subtle)', color: 'var(--text-3)' }}
+              >
+                <FileText className="w-3 h-3 shrink-0" />
+                <span className="truncate max-w-[160px]">{att.name}</span>
+              </span>
+            );
+          })}
+        </div>
+      )}
+
       <div className="flex items-center justify-between gap-2 pt-1">
         <div className="flex flex-wrap items-center gap-1 min-w-0">
           <span className="text-[11px]" style={{ color: 'var(--text-3)' }}>
@@ -138,35 +228,57 @@ const MobileNoteCard = memo(function MobileNoteCard({
             </span>
           ))}
         </div>
-        <button
-          type="button"
-          onClick={(e) => {
-            e.stopPropagation();
-            onConsolidate(note);
-          }}
-          className="px-2 py-1 rounded-[8px] text-[11px] font-medium inline-flex items-center gap-1 shrink-0"
-          style={{ background: 'var(--bg-subtle)', color: 'var(--text-2)' }}
-          title={zh ? '沉淀到知识库' : 'Save to Docs'}
-        >
-          <BookMarked className="w-3 h-3" />
-          {zh ? '存知识库' : 'To Doc'}
-        </button>
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onConvertToTask(note);
+            }}
+            className="px-2 py-1 rounded-[8px] text-[11px] font-medium inline-flex items-center gap-1"
+            style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+            title={zh ? '转为今日待办' : 'Convert to Today Task'}
+          >
+            <CheckSquare className="w-3 h-3" />
+            {zh ? '转待办' : 'To Task'}
+          </button>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onConsolidate(note);
+            }}
+            className="px-2 py-1 rounded-[8px] text-[11px] font-medium inline-flex items-center gap-1"
+            style={{ background: 'var(--bg-subtle)', color: 'var(--text-2)' }}
+            title={zh ? '沉淀到知识库' : 'Save to Docs'}
+          >
+            <BookMarked className="w-3 h-3" />
+            {zh ? '存知识库' : 'To Doc'}
+          </button>
+        </div>
       </div>
     </div>
   );
 });
 
-/** 移动端灵感页签：支持检索、标签过滤、渐进分批渲染与底部弹出编辑器 */
+/** 移动端灵感页签：支持检索、标签过滤、渐进分批渲染、转今日待办与防丢稿底部弹出编辑器 */
 export function MobileNotesTab({
   lang,
+  today,
   notes,
   docsTree,
+  externalOpenNoteId,
+  onConsumeExternalOpenNote,
   onNoteSaved,
   onNoteDeleted,
+  onTaskCreated,
   onRefreshDocsTree,
   onOpenDocInKnowledge,
   onPreviewImage,
   onToast,
+  requestConfirm,
+  onEditorOpenChange,
+  backHandlerRef,
 }: MobileNotesTabProps) {
   const zh = lang !== 'en';
   const [query, setQuery] = useState('');
@@ -180,7 +292,9 @@ export function MobileNotesTab({
   const [draftAttachments, setDraftAttachments] = useState<Attachment[]>([]);
   const [saving, setSaving] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [uploadPercent, setUploadPercent] = useState(0);
   const fileRef = useRef<HTMLInputElement | null>(null);
+  const initialDraftRef = useRef({ text: '', tags: '', attIds: '' });
 
   const allTags = useMemo(() => {
     const counts = new Map<string, number>();
@@ -222,21 +336,86 @@ export function MobileNotesTab({
   });
 
   const openNew = () => {
+    const initTags = selectedTag ? `#${selectedTag}` : '';
+    initialDraftRef.current = { text: '', tags: initTags, attIds: '' };
     setEditingNote(null);
     setDraftText('');
-    setDraftTags(selectedTag ? `#${selectedTag}` : '');
+    setDraftTags(initTags);
     setDraftAttachments([]);
     setEditorOpen(true);
   };
 
   /** 打开既有灵感的编辑弹窗并回填文本、标签与附件 */
   const openEdit = useCallback((note: Note) => {
+    const initTags = (note.tags || []).map((t) => `#${t}`).join(' ');
+    const initAtts = note.attachments || [];
+    initialDraftRef.current = {
+      text: note.text,
+      tags: initTags,
+      attIds: initAtts.map((a) => a.id).join(','),
+    };
     setEditingNote(note);
     setDraftText(note.text);
-    setDraftTags((note.tags || []).map((t) => `#${t}`).join(' '));
-    setDraftAttachments(note.attachments || []);
+    setDraftTags(initTags);
+    setDraftAttachments(initAtts);
     setEditorOpen(true);
   }, []);
+
+  // 响应全局搜索跳转并直接打开目标灵感编辑抽屉
+  useEffect(() => {
+    if (!externalOpenNoteId) return;
+    const found = notes.find((n) => n.id === externalOpenNoteId);
+    onConsumeExternalOpenNote?.();
+    if (found) {
+      setQuery('');
+      setSelectedTag('');
+      openEdit(found);
+    }
+  }, [externalOpenNoteId, notes, onConsumeExternalOpenNote, openEdit]);
+
+  const isEditorDirty = useMemo(() => {
+    if (!editorOpen) return false;
+    const init = initialDraftRef.current;
+    return (
+      draftText !== init.text ||
+      draftTags !== init.tags ||
+      draftAttachments.map((a) => a.id).join(',') !== init.attIds
+    );
+  }, [editorOpen, draftText, draftTags, draftAttachments]);
+
+  /** 关闭灵感编辑抽屉前校验是否有未保存修改，防止误点遮罩丢稿 */
+  const handleRequestCloseEditor = useCallback(async () => {
+    if (saving) return;
+    if (isEditorDirty) {
+      const ok = await requestConfirm({
+        title: zh ? '放弃未保存的灵感？' : 'Discard unsaved note?',
+        body: zh
+          ? '当前灵感内容尚未保存，关闭后修改将丢失。'
+          : 'Your changes to this note have not been saved yet.',
+        confirmLabel: zh ? '放弃修改' : 'Discard',
+        cancelLabel: zh ? '继续编辑' : 'Keep Editing',
+        danger: true,
+      });
+      if (!ok) return;
+    }
+    setEditorOpen(false);
+  }, [saving, isEditorDirty, requestConfirm, zh]);
+
+  useEffect(() => {
+    onEditorOpenChange?.(editorOpen);
+  }, [editorOpen, onEditorOpenChange]);
+
+  useEffect(() => {
+    if (!backHandlerRef) return;
+    backHandlerRef.current = editorOpen
+      ? () => {
+          void handleRequestCloseEditor();
+        }
+      : null;
+    return () => {
+      backHandlerRef.current = null;
+    };
+  }, [backHandlerRef, editorOpen, handleRequestCloseEditor]);
 
   /** 将输入的标签字符串规范化并去重（最多 6 个） */
   const parseTagList = (raw: string): string[] => {
@@ -269,43 +448,79 @@ export function MobileNotesTab({
       onNoteSaved(saved);
       setEditorOpen(false);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), 'err');
+      onToast(formatMobileApiError(err, lang), 'err');
     } finally {
       setSaving(false);
     }
   };
 
   const handleDelete = async (note: Note) => {
-    if (!window.confirm(zh ? '确认删除这条灵感？' : 'Delete this note?')) return;
+    const ok = await requestConfirm({
+      title: zh ? '删除这条灵感？' : 'Delete this note?',
+      body: zh ? '删除后无法恢复。' : 'This action cannot be undone.',
+      confirmLabel: zh ? '删除灵感' : 'Delete',
+      danger: true,
+    });
+    if (!ok) return;
     try {
       const deleted = await mobileApi.deleteNote(note.id);
       onNoteDeleted(deleted);
       if (editingNote?.id === note.id) setEditorOpen(false);
       onToast(zh ? '灵感已删除' : 'Note deleted', 'ok');
     } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), 'err');
+      onToast(formatMobileApiError(err, lang), 'err');
     }
   };
 
   const handleUpload = async (file: File | undefined) => {
     if (!file) return;
     setUploading(true);
+    setUploadPercent(0);
     try {
-      const att = await mobileApi.uploadImage(file);
+      const att = await mobileApi.uploadImage(file, {
+        onProgress: (pct) => setUploadPercent(pct),
+      });
       setDraftAttachments((prev) => [...prev, att]);
       onToast(zh ? '图片已上传' : 'Photo uploaded', 'ok');
     } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), 'err');
+      onToast(formatMobileApiError(err, lang), 'err');
     } finally {
       setUploading(false);
+      setUploadPercent(0);
       if (fileRef.current) fileRef.current.value = '';
     }
   };
 
+  /** 将单条灵感快速转为一条今日待办（保留正文与全部附件） */
+  const handleConvertToTask = useCallback(
+    async (note: Note) => {
+      const atts = note.attachments || [];
+      const { title, note: cleanNote } = buildTaskFieldsFromContent(note.text, atts, true);
+      if (!title && !cleanNote && atts.length === 0) {
+        onToast(zh ? '灵感内容为空，无法转为待办' : 'Note is empty', 'err');
+        return;
+      }
+      try {
+        const created = await mobileApi.createTask({
+          title,
+          note: cleanNote,
+          prio: 2,
+          status: 'todo',
+          due: today,
+          attachments: atts,
+        });
+        onTaskCreated(created);
+        onToast(zh ? '已转为今日待办' : 'Converted to today’s task', 'ok');
+      } catch (err) {
+        onToast(formatMobileApiError(err, lang), 'err');
+      }
+    },
+    [today, lang, zh, onTaskCreated, onToast],
+  );
+
   /** 将单条灵感一键沉淀为知识库 Markdown 文档并生成唯一路径 */
   const handleConsolidateToDoc = useCallback(
     async (note: Note) => {
-      const today = todayStr();
       const suggested = suggestConsolidatedDocTitle([note], today, lang);
       const { relPath } = resolveUniqueDocRelPath(
         docsTree.filter((e) => !e.isDir).map((e) => e.relPath),
@@ -324,10 +539,10 @@ export function MobileNotesTab({
         onToast(zh ? `已沉淀至知识库：${relPath}` : `Saved to Docs: ${relPath}`, 'ok');
         onOpenDocInKnowledge(relPath);
       } catch (err) {
-        onToast(err instanceof Error ? err.message : String(err), 'err');
+        onToast(formatMobileApiError(err, lang), 'err');
       }
     },
-    [docsTree, lang, onOpenDocInKnowledge, onRefreshDocsTree, onToast, zh],
+    [docsTree, today, lang, onOpenDocInKnowledge, onRefreshDocsTree, onToast, zh],
   );
 
   /** 触发单张灵感卡片沉淀到知识库文档的稳定回调 */
@@ -336,6 +551,14 @@ export function MobileNotesTab({
       void handleConsolidateToDoc(note);
     },
     [handleConsolidateToDoc],
+  );
+
+  /** 触发单张灵感卡片转为今日待办的稳定回调 */
+  const handleCardConvertToTask = useCallback(
+    (note: Note) => {
+      void handleConvertToTask(note);
+    },
+    [handleConvertToTask],
   );
 
   return (
@@ -416,6 +639,7 @@ export function MobileNotesTab({
                 onEdit={openEdit}
                 onPreviewImage={onPreviewImage}
                 onConsolidate={handleCardConsolidate}
+                onConvertToTask={handleCardConvertToTask}
               />
             ))}
 
@@ -441,11 +665,11 @@ export function MobileNotesTab({
       <button
         type="button"
         onClick={openNew}
-        className="ap-btn-primary fixed right-5 bottom-[84px] z-30 w-13 h-13 rounded-full inline-flex items-center justify-center"
+        className="ap-btn-primary fixed right-5 m-fab-bottom z-30 w-13 h-13 rounded-full inline-flex items-center justify-center"
         style={{
           boxShadow: '0 6px 20px color-mix(in srgb, var(--accent) 40%, transparent)',
         }}
-        aria-label="New note"
+        aria-label={zh ? '新建灵感' : 'New note'}
       >
         <Plus className="w-6 h-6" />
       </button>
@@ -455,9 +679,11 @@ export function MobileNotesTab({
         <div
           className="fixed inset-0 z-50 flex flex-col justify-end"
           style={{ background: 'var(--backdrop-mask)' }}
-          onClick={() => setEditorOpen(false)}
+          onClick={() => void handleRequestCloseEditor()}
         >
           <div
+            role="dialog"
+            aria-modal="true"
             className="w-full max-h-[90vh] rounded-t-[20px] flex flex-col overflow-hidden ap-glass-modal"
             style={{ borderBottom: 'none', borderLeft: 'none', borderRight: 'none' }}
             onClick={(e) => e.stopPropagation()}
@@ -468,7 +694,7 @@ export function MobileNotesTab({
             >
               <button
                 type="button"
-                onClick={() => setEditorOpen(false)}
+                onClick={() => void handleRequestCloseEditor()}
                 className="px-2 py-1 text-[14px]"
                 style={{ color: 'var(--text-2)' }}
               >
@@ -488,7 +714,7 @@ export function MobileNotesTab({
               </button>
             </div>
 
-            <div className="flex-1 overflow-y-auto m-scroll p-4 space-y-3.5 m-safe-bottom">
+            <div className="flex-1 overflow-y-auto m-scroll px-4 pt-4 space-y-3.5 m-safe-panel-bottom">
               <textarea
                 rows={6}
                 autoFocus
@@ -538,7 +764,7 @@ export function MobileNotesTab({
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
                   <span className="text-[12px] font-medium" style={{ color: 'var(--text-3)' }}>
-                    {zh ? `图片（${draftAttachments.length}）` : `Photos (${draftAttachments.length})`}
+                    {zh ? `图片与附件（${draftAttachments.length}）` : `Attachments (${draftAttachments.length})`}
                   </span>
                   <input
                     ref={fileRef}
@@ -555,26 +781,60 @@ export function MobileNotesTab({
                     style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
                   >
                     {uploading ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <span>
+                          {(() => {
+                            if (uploadPercent > 0) return `${uploadPercent}%`;
+                            return zh ? '上传中…' : 'Uploading…';
+                          })()}
+                        </span>
+                      </>
                     ) : (
-                      <ImagePlus className="w-3.5 h-3.5" />
+                      <>
+                        <ImagePlus className="w-3.5 h-3.5" />
+                        <span>{zh ? '拍照 / 选图' : 'Add Photo'}</span>
+                      </>
                     )}
-                    {zh ? '拍照 / 选图' : 'Add Photo'}
                   </button>
                 </div>
+
+                {uploading && (
+                  <div className="h-1.5 w-full rounded-full overflow-hidden" style={{ background: 'var(--bg-subtle)' }}>
+                    <div
+                      className="h-full rounded-full transition-all duration-150"
+                      style={{
+                        width: `${Math.max(8, uploadPercent)}%`,
+                        background: 'var(--accent)',
+                      }}
+                    />
+                  </div>
+                )}
 
                 {draftAttachments.length > 0 && (
                   <div className="grid grid-cols-3 gap-2">
                     {draftAttachments.map((att) => {
-                      const imgUrl = att.relPath ? attachmentRelPathToMobileUrl(att.relPath) : null;
-                      const thumbUrl = att.relPath
-                        ? attachmentRelPathToMobileThumbUrl(att.relPath)
-                        : null;
+                      const imgUrl =
+                        att.kind === 'image' && att.relPath
+                          ? attachmentRelPathToMobileUrl(att.relPath)
+                          : null;
+                      const thumbUrl =
+                        att.kind === 'image' && att.relPath
+                          ? attachmentRelPathToMobileThumbUrl(att.relPath)
+                          : null;
+                      const fileUrl =
+                        att.kind === 'file' && att.relPath
+                          ? attachmentRelPathToMobileUrl(att.relPath)
+                          : null;
+                      const linkUrl = att.kind === 'link' ? safeHttpUrl(att.url) : null;
                       return (
                         <div
                           key={att.id}
-                          className="relative aspect-square rounded-[10px] overflow-hidden"
-                          style={{ background: 'var(--bg-subtle)' }}
+                          className="relative aspect-square rounded-[10px] overflow-hidden flex items-center justify-center"
+                          style={{
+                            background: 'var(--bg-subtle)',
+                            border: '1px solid var(--hairline-soft)',
+                          }}
                         >
                           {imgUrl && (
                             <img
@@ -586,12 +846,47 @@ export function MobileNotesTab({
                               className="w-full h-full object-cover"
                             />
                           )}
+                          {!imgUrl && fileUrl && (
+                            <a
+                              href={fileUrl}
+                              download={att.name}
+                              className="w-full h-full p-2 flex flex-col items-center justify-center gap-1 text-center"
+                              style={{ color: 'var(--text-2)' }}
+                            >
+                              <FileText className="w-5 h-5 shrink-0" style={{ color: 'var(--accent)' }} />
+                              <span className="text-[11px] leading-tight line-clamp-2 break-all">{att.name}</span>
+                              <span className="inline-flex items-center gap-0.5 text-[10px] font-medium" style={{ color: 'var(--accent)' }}>
+                                <Download className="w-3 h-3" />
+                                {zh ? '下载' : 'Save'}
+                              </span>
+                            </a>
+                          )}
+                          {!imgUrl && !fileUrl && linkUrl && (
+                            <a
+                              href={linkUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="w-full h-full p-2 flex flex-col items-center justify-center gap-1 text-center"
+                              style={{ color: 'var(--text-2)' }}
+                            >
+                              <ExternalLink className="w-5 h-5 shrink-0" style={{ color: 'var(--accent)' }} />
+                              <span className="text-[11px] leading-tight line-clamp-2 break-all">
+                                {att.name || linkUrl}
+                              </span>
+                            </a>
+                          )}
+                          {!imgUrl && !fileUrl && !linkUrl && (
+                            <div className="p-2 text-[11px] text-center truncate" style={{ color: 'var(--text-2)' }}>
+                              {att.name}
+                            </div>
+                          )}
                           <button
                             type="button"
                             onClick={() =>
                               setDraftAttachments((prev) => prev.filter((x) => x.id !== att.id))
                             }
                             className="absolute top-1 right-1 w-6 h-6 rounded-full bg-black/60 text-white inline-flex items-center justify-center"
+                            aria-label={zh ? '移除附件' : 'Remove attachment'}
                           >
                             <X className="w-3.5 h-3.5" />
                           </button>
@@ -603,15 +898,32 @@ export function MobileNotesTab({
               </div>
 
               {editingNote && (
-                <button
-                  type="button"
-                  onClick={() => void handleDelete(editingNote)}
-                  className="w-full py-2.5 rounded-[12px] text-[13.5px] font-medium inline-flex items-center justify-center gap-1.5"
-                  style={{ background: 'var(--status-red-soft)', color: 'var(--status-red)' }}
-                >
-                  <Trash2 className="w-4 h-4" />
-                  {zh ? '删除灵感' : 'Delete Note'}
-                </button>
+                <div className="grid grid-cols-2 gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleConvertToTask({
+                        ...editingNote,
+                        text: draftText,
+                        attachments: draftAttachments,
+                      })
+                    }
+                    className="py-2.5 rounded-[12px] text-[13.5px] font-medium inline-flex items-center justify-center gap-1.5"
+                    style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+                  >
+                    <CheckSquare className="w-4 h-4" />
+                    {zh ? '转今日待办' : 'To Today Task'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleDelete(editingNote)}
+                    className="py-2.5 rounded-[12px] text-[13.5px] font-medium inline-flex items-center justify-center gap-1.5"
+                    style={{ background: 'var(--status-red-soft)', color: 'var(--status-red)' }}
+                  >
+                    <Trash2 className="w-4 h-4" />
+                    {zh ? '删除灵感' : 'Delete Note'}
+                  </button>
+                </div>
               )}
             </div>
           </div>

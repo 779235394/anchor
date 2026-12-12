@@ -61,20 +61,31 @@ private struct NativeDownloadResponse: Encodable {
     let error: String?
 }
 
+/// 并发探测所有受支持语种对的离线翻译包安装状态，缩短多语种组合初始化耗时
 @available(macOS 15.0, *)
 private func probeInstalledLanguages(_ langs: [String]) async -> (Set<String>, Set<String>) {
-    let availability = LanguageAvailability()
+    var pairs: [(String, String)] = []
+    for i in 0..<langs.count {
+        for j in (i + 1)..<langs.count {
+            pairs.append((langs[i], langs[j]))
+        }
+    }
+
     var installed = Set<String>()
     var supported = Set<String>()
 
-    for i in 0..<langs.count {
-        for j in (i + 1)..<langs.count {
-            let a = langs[i]
-            let b = langs[j]
-            let status = await availability.status(
-                from: toLocaleLanguage(a),
-                to: toLocaleLanguage(b)
-            )
+    await withTaskGroup(of: (String, String, LanguageAvailability.Status).self) { group in
+        for (a, b) in pairs {
+            group.addTask {
+                let availability = LanguageAvailability()
+                let status = await availability.status(
+                    from: toLocaleLanguage(a),
+                    to: toLocaleLanguage(b)
+                )
+                return (a, b, status)
+            }
+        }
+        for await (a, b, status) in group {
             switch status {
             case .installed:
                 installed.insert(a)

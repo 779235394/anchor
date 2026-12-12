@@ -1,5 +1,11 @@
 import type { Note } from './types';
-import { markdownToPlainText } from './markdown';
+import {
+  isCodeFenceClose,
+  markdownToPlainText,
+  matchCodeFenceStart,
+  parseMarkdownImageTarget,
+  type CodeFenceState,
+} from './markdown';
 
 export interface DocEntry {
   relPath: string;
@@ -35,8 +41,10 @@ export interface DocTreeNode {
 
 export interface DocTocItem {
   id: string;
-  level: 1 | 2 | 3;
+  level: 1 | 2 | 3 | 4 | 5 | 6;
   text: string;
+  /** 标题在原始 Markdown 文档中的 0-based 行号，用于源码/分屏视图精准滚动定位 */
+  lineIndex: number;
 }
 
 export interface DocStats {
@@ -411,18 +419,23 @@ export function pruneDocOrderOnDelete(
 export function extractToc(markdown: string): DocTocItem[] {
   const lines = (markdown || '').replace(/\r\n?/g, '\n').split('\n');
   const toc: DocTocItem[] = [];
-  let inFence = false;
+  let fence: CodeFenceState | null = null;
   let headingIdx = 0;
 
-  for (const line of lines) {
-    if (/^\s*```/.test(line)) {
-      inFence = !inFence;
+  for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
+    const line = lines[lineIndex];
+    if (fence) {
+      if (isCodeFenceClose(line, fence)) fence = null;
       continue;
     }
-    if (inFence) continue;
-    const m = line.match(/^(#{1,3})\s+(.+?)\s*#*\s*$/);
+    const start = matchCodeFenceStart(line);
+    if (start) {
+      fence = start;
+      continue;
+    }
+    const m = line.match(/^(#{1,6})\s+(.+?)\s*#*\s*$/);
     if (m) {
-      const level = m[1].length as 1 | 2 | 3;
+      const level = m[1].length as 1 | 2 | 3 | 4 | 5 | 6;
       const text = m[2]
         .replace(/`([^`]+)`/g, '$1')
         .replace(/\*\*([^*]+)\*\*/g, '$1')
@@ -433,6 +446,7 @@ export function extractToc(markdown: string): DocTocItem[] {
           id: `doc-heading-${headingIdx}`,
           level,
           text,
+          lineIndex,
         });
         headingIdx += 1;
       }
@@ -480,7 +494,7 @@ export function computeAttachmentRelPath(docRelPath: string, attachmentRelPath: 
  * (e.g. `../../attachments/img.png` -> `attachments/img.png`), or returns null for external URLs.
  */
 export function extractWorkspaceAttachmentRelPath(src: string): string | null {
-  const clean = (src || '').trim().replace(/\\/g, '/');
+  const clean = parseMarkdownImageTarget(src).replace(/\\/g, '/');
   if (!clean || /^(https?:|data:|blob:)/i.test(clean)) return null;
   const stripped = clean.replace(/^(\.\.\/|\.\/)+/, '');
   if (stripped.startsWith('attachments/') && !stripped.includes('..')) {
@@ -506,17 +520,10 @@ export function extractExternalMarkdownAssets(markdown: string): ExternalDocAsse
   const lines = (markdown || '').replace(/\r\n?/g, '\n').split('\n');
   const seen = new Set<string>();
   const results: ExternalDocAssetRef[] = [];
-  let inFence = false;
+  let fence: CodeFenceState | null = null;
 
   const inspect = (rawTarget: string, isImage: boolean) => {
-    let cleaned = rawTarget.trim();
-    if (cleaned.startsWith('<') && cleaned.endsWith('>')) {
-      cleaned = cleaned.slice(1, -1).trim();
-    } else {
-      // Strip optional Markdown title: `path/to/img.png "title"`
-      const spaceIdx = cleaned.search(/\s+["']/);
-      if (spaceIdx > 0) cleaned = cleaned.slice(0, spaceIdx).trim();
-    }
+    const cleaned = parseMarkdownImageTarget(rawTarget);
     if (!cleaned) return;
     if (/^(https?:|mailto:|data:|blob:|#)/i.test(cleaned)) return;
     if (extractWorkspaceAttachmentRelPath(cleaned)) return;
@@ -535,11 +542,15 @@ export function extractExternalMarkdownAssets(markdown: string): ExternalDocAsse
   };
 
   for (const line of lines) {
-    if (/^\s*```/.test(line)) {
-      inFence = !inFence;
+    if (fence) {
+      if (isCodeFenceClose(line, fence)) fence = null;
       continue;
     }
-    if (inFence) continue;
+    const start = matchCodeFenceStart(line);
+    if (start) {
+      fence = start;
+      continue;
+    }
 
     // Markdown images & links: ![alt](target) or [label](target)
     const re = /(!?)\[[^\]]*\]\(([^)\n]+)\)/g;

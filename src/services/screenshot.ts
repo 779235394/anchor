@@ -110,6 +110,18 @@ export const screenshotApi = {
     return invoke<string | null>('save_pin_image_cmd', { pinId });
   },
 
+  /** 为指定屏幕贴图弹出原生系统右键菜单 */
+  async showPinContextMenu(pinId: string, opacity: number, lang: string): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke('show_pin_context_menu_cmd', { pinId, opacity, lang });
+  },
+
+  /** 监听原生屏幕贴图右键菜单触发的动作事件 */
+  async onPinMenuAction(cb: (action: string) => void): Promise<UnlistenFn> {
+    if (!isTauriRuntime()) return () => {};
+    return listen<string>('screenshot-pin://menu-action', (e) => cb(e.payload));
+  },
+
   async updateShortcut(shortcut: string, enabled: boolean): Promise<AppConfig> {
     return invoke<AppConfig>('update_screenshot_shortcut_cmd', { shortcut, enabled });
   },

@@ -19,7 +19,7 @@ import {
 import { useShallow } from 'zustand/react/shallow';
 import { isActive, type ViewKey } from '@/domain/types';
 import { isStickyEmpty } from '@/domain/stickies';
-import { todayStr, weekdayLabel } from '@/domain/date';
+import { parseLocalDate, weekdayLabel } from '@/domain/date';
 import { getTaskDateRange } from '@/domain/schedule';
 import { getDict } from '@/i18n';
 import { isTauriRuntime } from '@/services/storage';
@@ -39,6 +39,7 @@ function shortFolderName(dir: string): string {
 
 export function Sidebar() {
   const {
+    today,
     lang,
     dataDir,
     storageMode,
@@ -65,6 +66,7 @@ export function Sidebar() {
     setMobileModalOpen,
   } = useWorkbenchStore(
     useShallow((s) => ({
+      today: s.today,
       lang: s.config.lang,
       dataDir: s.config.dataDir,
       storageMode: s.config.storageMode,
@@ -92,7 +94,6 @@ export function Sidebar() {
     })),
   );
   const t = getDict(lang);
-  const today = todayStr();
   const macPad = isMacDesktop();
 
   // 单遍遍历聚合侧栏待办统计，替代原有 8 轮数组过滤并按引用记忆化缓存
@@ -146,11 +147,11 @@ export function Sidebar() {
 
   const { openTodayCount, overdueCount, inProgressCount, scheduledTodayCount } = taskStats;
 
-  const now = new Date();
+  const todayObj = parseLocalDate(today);
   const dateSubtitle =
     lang === 'zh'
-      ? `${now.getMonth() + 1}月${now.getDate()}日 · ${weekdayLabel(today, 'zh')}`
-      : `${now.toLocaleString('en-US', { month: 'short' })} ${now.getDate()} · ${weekdayLabel(today, 'en')}`;
+      ? `${todayObj.getMonth() + 1}月${todayObj.getDate()}日 · ${weekdayLabel(today, 'zh')}`
+      : `${todayObj.toLocaleString('en-US', { month: 'short' })} ${todayObj.getDate()} · ${weekdayLabel(today, 'en')}`;
 
   const sections: Array<{
     label: string;

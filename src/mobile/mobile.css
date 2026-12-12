@@ -21,12 +21,6 @@
     -webkit-backdrop-filter: var(--glass-blur-lg);
     backdrop-filter: var(--glass-blur-lg);
   }
-  .m-safe-top {
-    padding-top: env(safe-area-inset-top, 0px);
-  }
-  .m-safe-bottom {
-    padding-bottom: env(safe-area-inset-bottom, 0px);
-  }
   .m-scroll {
     -webkit-overflow-scrolling: touch;
     overscroll-behavior-y: contain;
@@ -53,6 +47,23 @@
     font-size: 1.08em;
     font-weight: 600;
     margin: 0.75em 0 0.35em;
+  }
+  .m-md-prose h4 {
+    font-size: 1em;
+    font-weight: 600;
+    margin: 0.7em 0 0.3em;
+  }
+  .m-md-prose h5 {
+    font-size: 0.94em;
+    font-weight: 600;
+    margin: 0.65em 0 0.25em;
+    color: var(--text-2);
+  }
+  .m-md-prose h6 {
+    font-size: 0.88em;
+    font-weight: 600;
+    margin: 0.6em 0 0.25em;
+    color: var(--text-3);
   }
   .m-md-prose p {
     margin: 0.55em 0;
@@ -141,4 +152,24 @@
     accent-color: var(--accent);
     cursor: pointer;
   }
+}
+
+/* 安全区与悬浮按钮补偿置于非 @layer 作用域，避免被 Tailwind v4 @layer utilities 的 padding 工具类覆盖 */
+.m-safe-top {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+.m-safe-header-top {
+  padding-top: calc(10px + env(safe-area-inset-top, 0px));
+}
+.m-safe-bottom {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+.m-safe-nav-bottom {
+  padding-bottom: calc(6px + env(safe-area-inset-bottom, 0px));
+}
+.m-safe-panel-bottom {
+  padding-bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+}
+.m-fab-bottom {
+  bottom: calc(84px + env(safe-area-inset-bottom, 0px));
 }

@@ -2,7 +2,10 @@ import React, { useEffect, useState } from 'react';
 import { relaunch } from '@tauri-apps/plugin-process';
 import { ExternalLink, Loader2, RotateCw, ShieldAlert, X } from 'lucide-react';
 import { clipboardApi } from '@/services/clipboard';
-import { useWorkbenchStore } from '@/store/workbenchStore';
+import { storageApi } from '@/services/storage';
+import { flushRegisteredBeforeHooks, useWorkbenchStore } from '@/store/workbenchStore';
+import { useDialogA11y } from '@/hooks/useDialogA11y';
+import { ConfirmDialog } from '@/components/Dialogs';
 
 export const PermissionPromptModal: React.FC = () => {
   const lang = useWorkbenchStore((s) => s.config.lang);
@@ -11,6 +14,7 @@ export const PermissionPromptModal: React.FC = () => {
   const [kind, setKind] = useState<'screen' | 'accessibility' | null>(null);
   const [relaunching, setRelaunching] = useState(false);
   const [resetting, setResetting] = useState(false);
+  const [confirmScreenReset, setConfirmScreenReset] = useState(false);
 
   const zh = lang === 'zh';
 
@@ -28,35 +32,62 @@ export const PermissionPromptModal: React.FC = () => {
     };
   }, []);
 
+  useDialogA11y(!!kind, () => setKind(null), { disableEscape: confirmScreenReset });
+
   if (!kind) return null;
 
   const isScreen = kind === 'screen';
 
+  /** 重启应用使权限生效前执行前置刷盘、全窗便签刷盘与移动端停服 */
   const handleRelaunch = async () => {
     setRelaunching(true);
     try {
+      await flushRegisteredBeforeHooks();
       await flushPendingWrites();
+      try {
+        await storageApi.flushAllWindows(false);
+      } catch {
+        // 忽略跨窗刷盘异常继续重启
+      }
+      if (useWorkbenchStore.getState().mobileStatus?.running) {
+        try {
+          await storageApi.stopMobileServer();
+        } catch {
+          // 忽略停服异常继续重启
+        }
+      }
       await relaunch();
     } catch {
       setRelaunching(false);
     }
   };
 
-  const handleResetStale = async () => {
+  /** 执行 macOS 旧版权限记录重置（前置全窗刷盘） */
+  const executeResetStale = async () => {
     if (resetting) return;
     setResetting(true);
     try {
+      await flushRegisteredBeforeHooks();
       await flushPendingWrites();
+      try {
+        await storageApi.flushAllWindows(false);
+      } catch {
+        // 忽略跨窗刷盘异常
+      }
       await clipboardApi.resetMacosPermission(kind);
-      pushToast(
-        isScreen
-          ? zh
+      if (isScreen) {
+        pushToast(
+          zh
             ? '已清除旧版屏幕录制记录，请打开系统设置重新开启 Anchor 后点击「重启 Anchor 生效」'
-            : 'Cleared stale Screen Recording record. Re-enable Anchor in System Settings, then click "Relaunch Anchor".'
-          : zh
+            : 'Cleared stale Screen Recording record. Re-enable Anchor in System Settings, then click "Relaunch Anchor".',
+        );
+      } else {
+        pushToast(
+          zh
             ? '已清除旧版辅助功能记录，请打开系统设置重新开启 Anchor'
             : 'Cleared stale Accessibility record. Re-enable Anchor in System Settings.',
-      );
+        );
+      }
     } catch (err) {
       pushToast(err instanceof Error ? err.message : String(err));
     } finally {
@@ -64,12 +95,58 @@ export const PermissionPromptModal: React.FC = () => {
     }
   };
 
+  const handleResetStale = () => {
+    if (resetting) return;
+    if (isScreen) {
+      setConfirmScreenReset(true);
+      return;
+    }
+    void executeResetStale();
+  };
+
+  let modalTitle = '';
+  let modalSub = '';
+  let step1Text = '';
+  let step3Text = '';
+  let openSettingsBtnText = '';
+  if (isScreen) {
+    modalTitle = zh ? '需要 macOS「屏幕录制」权限' : 'macOS Screen Recording Required';
+    modalSub = zh
+      ? '用于捕获当前屏幕画面进行框选标注与屏幕贴图'
+      : 'Needed to capture screen frames for selection, annotation & screen pins';
+    step1Text = zh
+      ? '1. 点击下方「打开屏幕录制设置」，在列表中勾选 Anchor 开关；'
+      : '1. Click "Open Screen Recording" below and enable Anchor;';
+    step3Text = zh
+      ? '3. 开启屏幕录制后，点击「重启 Anchor 生效」即可立即使用全部截图功能。'
+      : '3. After enabling Screen Recording, click "Relaunch Anchor" for macOS to apply it.';
+    openSettingsBtnText = zh ? '打开屏幕录制设置' : 'Open Screen Recording';
+  } else {
+    modalTitle = zh ? '需要 macOS「辅助功能」权限' : 'macOS Accessibility Permission Required';
+    modalSub = zh
+      ? '用于点击剪贴板卡片后自动粘贴到原焦点应用'
+      : 'Needed to automatically paste selected clipboard items into your active app';
+    step1Text = zh
+      ? '1. 点击下方「打开辅助功能设置」，在列表中勾选 Anchor 开关；'
+      : '1. Click "Open Accessibility" below and enable Anchor;';
+    step3Text = zh
+      ? '3. 勾选后无需重启，下次点击剪贴板卡片即可直接粘贴。'
+      : '3. No restart needed — auto-paste works immediately once enabled.';
+    openSettingsBtnText = zh ? '打开辅助功能设置' : 'Open Accessibility';
+  }
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-4"
       style={{ background: 'rgba(15, 23, 42, 0.44)' }}
+      onClick={() => setKind(null)}
     >
-      <div className="ap-card w-full max-w-[440px] p-5 space-y-4 shadow-2xl">
+      <div
+        role="dialog"
+        aria-modal="true"
+        className="ap-card w-full max-w-[440px] p-5 space-y-4 shadow-2xl"
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="flex items-start justify-between gap-3">
           <div className="flex items-center gap-2.5">
             <div
@@ -79,28 +156,15 @@ export const PermissionPromptModal: React.FC = () => {
               <ShieldAlert className="w-5 h-5" />
             </div>
             <div>
-              <h3 className="text-[15px] font-semibold">
-                {isScreen
-                  ? zh
-                    ? '需要 macOS「屏幕录制」权限'
-                    : 'macOS Screen Recording Required'
-                  : zh
-                    ? '需要 macOS「辅助功能」权限'
-                    : 'macOS Accessibility Permission Required'}
-              </h3>
+              <h3 className="text-[15px] font-semibold">{modalTitle}</h3>
               <p className="text-[12px]" style={{ color: 'var(--text-3)' }}>
-                {isScreen
-                  ? zh
-                    ? '用于捕获当前屏幕画面进行框选标注与屏幕贴图'
-                    : 'Needed to capture screen frames for selection, annotation & screen pins'
-                  : zh
-                    ? '用于点击剪贴板卡片后自动粘贴到原焦点应用'
-                    : 'Needed to automatically paste selected clipboard items into your active app'}
+                {modalSub}
               </p>
             </div>
           </div>
           <button
             type="button"
+            aria-label={zh ? '关闭' : 'Close'}
             onClick={() => setKind(null)}
             className="p-1 rounded-lg hover:opacity-75 cursor-pointer"
           >
@@ -116,29 +180,13 @@ export const PermissionPromptModal: React.FC = () => {
             color: 'var(--text-2)',
           }}
         >
-          <p>
-            {isScreen
-              ? zh
-                ? '1. 点击下方「打开屏幕录制设置」，在列表中勾选 Anchor 开关；'
-                : '1. Click "Open Screen Recording" below and enable Anchor;'
-              : zh
-                ? '1. 点击下方「打开辅助功能设置」，在列表中勾选 Anchor 开关；'
-                : '1. Click "Open Accessibility" below and enable Anchor;'}
-          </p>
+          <p>{step1Text}</p>
           <p>
             {zh
               ? '2. 若列表中 Anchor 开关已是开启状态却仍无效（如从旧签名版本升级），请先点击下方「重置旧记录」（或在系统设置中选中 Anchor 点「−」删除）后再重新开启；'
               : '2. If Anchor is already toggled ON yet still blocked (e.g. upgrading from an older ad-hoc build), click "Reset Stale" below (or remove Anchor with "−" in System Settings) before re-enabling;'}
           </p>
-          <p>
-            {isScreen
-              ? zh
-                ? '3. 开启屏幕录制后，点击「重启 Anchor 生效」即可立即使用全部截图功能。'
-                : '3. After enabling Screen Recording, click "Relaunch Anchor" for macOS to apply it.'
-              : zh
-                ? '3. 勾选后无需重启，下次点击剪贴板卡片即可直接粘贴。'
-                : '3. No restart needed — auto-paste works immediately once enabled.'}
-          </p>
+          <p>{step3Text}</p>
         </div>
 
         <div className="flex flex-wrap items-center justify-end gap-2">
@@ -152,7 +200,7 @@ export const PermissionPromptModal: React.FC = () => {
           <button
             type="button"
             disabled={resetting}
-            onClick={() => void handleResetStale()}
+            onClick={handleResetStale}
             className="ap-btn ap-btn-sm"
           >
             {resetting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
@@ -164,13 +212,7 @@ export const PermissionPromptModal: React.FC = () => {
             className="ap-btn ap-btn-primary ap-btn-sm"
           >
             <ExternalLink className="w-3.5 h-3.5" />
-            {isScreen
-              ? zh
-                ? '打开屏幕录制设置'
-                : 'Open Screen Recording'
-              : zh
-                ? '打开辅助功能设置'
-                : 'Open Accessibility'}
+            {openSettingsBtnText}
           </button>
           {isScreen && (
             <button
@@ -185,6 +227,24 @@ export const PermissionPromptModal: React.FC = () => {
           )}
         </div>
       </div>
+
+      <ConfirmDialog
+        open={confirmScreenReset}
+        title={zh ? '确认重置「屏幕录制」权限记录？' : 'Reset Screen Recording Record?'}
+        body={
+          zh
+            ? 'macOS 在重置屏幕录制权限时可能会立即终止当前应用进程。继续前会自动保存知识库与全部桌面便签草稿；若应用退出请重新打开并授权。'
+            : 'macOS may immediately terminate the app when resetting Screen Recording permission. All drafts and sticky notes will be flushed first.'
+        }
+        confirmLabel={zh ? '保存并重置' : 'Save & Reset'}
+        cancelLabel={zh ? '取消' : 'Cancel'}
+        danger
+        onConfirm={() => {
+          setConfirmScreenReset(false);
+          void executeResetStale();
+        }}
+        onCancel={() => setConfirmScreenReset(false)}
+      />
     </div>
   );
 };

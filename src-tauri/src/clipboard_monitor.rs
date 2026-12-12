@@ -19,7 +19,8 @@ use crate::clipboard_win as platform;
 
 pub const CLIPBOARD_WINDOW_LABEL: &str = "clipboard-clothesline";
 pub const CLIPBOARD_WINDOW_HEIGHT: f64 = 348.0;
-const SELF_WRITE_SUPPRESS_TTL: Duration = Duration::from_secs(2);
+const SELF_WRITE_SUPPRESS_TTL: Duration = Duration::from_secs(5);
+const SELF_WRITE_HISTORY_CAP: usize = 8;
 
 #[derive(Debug)]
 pub enum ClipboardPayload {
@@ -48,25 +49,34 @@ pub struct ClipboardPolicy {
 
 #[derive(Default)]
 struct SelfWriteGuard {
-    last: Option<(String, Instant)>,
+    /// 保留近期多条自写内容哈希队列，防止连续快速复制/截图时旧哈希被覆盖触发回环重复采集
+    entries: Vec<(String, Instant)>,
 }
 
 impl SelfWriteGuard {
-    fn record(&mut self, hash: String, now: Instant) {
-        self.last = Some((hash, now));
+    /// 清理已超出防回环时间窗口的历史哈希
+    fn prune_expired(&mut self, now: Instant) {
+        self.entries
+            .retain(|(_, at)| now.duration_since(*at) <= SELF_WRITE_SUPPRESS_TTL);
     }
 
-    fn should_suppress(&mut self, hash: &str, now: Instant) -> bool {
-        if let Some((ref saved, at)) = self.last {
-            if now.duration_since(at) <= SELF_WRITE_SUPPRESS_TTL {
-                if saved == hash {
-                    return true;
-                }
-            } else {
-                self.last = None;
-            }
+    /// 记录一次由 Anchor 自身写入系统剪贴板的内容哈希
+    fn record(&mut self, hash: String, now: Instant) {
+        self.prune_expired(now);
+        if let Some(pos) = self.entries.iter().position(|(h, _)| h == &hash) {
+            self.entries.remove(pos);
         }
-        false
+        self.entries.push((hash, now));
+        if self.entries.len() > SELF_WRITE_HISTORY_CAP {
+            let overflow = self.entries.len() - SELF_WRITE_HISTORY_CAP;
+            self.entries.drain(0..overflow);
+        }
+    }
+
+    /// 判断目标哈希是否仍在自写抑制窗口内
+    fn should_suppress(&mut self, hash: &str, now: Instant) -> bool {
+        self.prune_expired(now);
+        self.entries.iter().any(|(saved, _)| saved == hash)
     }
 }
 
@@ -468,6 +478,41 @@ impl ClipboardRuntime {
         Ok(item)
     }
 
+    /// 将截图 OCR / 翻译文本原样写入系统剪贴板与历史记录（保留首尾空格与代码缩进，不执行 `.trim()`）
+    pub fn record_anchor_screenshot_text(
+        &self,
+        app: &AppHandle,
+        text: &str,
+    ) -> Result<Option<ClipboardItem>, String> {
+        if text.trim().is_empty() {
+            return Ok(None);
+        }
+        let raw = text.to_string();
+        let hash = compute_sha256_hex(raw.as_bytes());
+        self.record_self_write_hash(hash);
+        write_text_to_os_clipboard(&raw)?;
+
+        let policy = self.policy.lock().unwrap().clone();
+        if !policy.enabled || self.is_paused() {
+            return Ok(None);
+        }
+
+        let now = now_millis();
+        let item = {
+            let mut store = self.store.lock().unwrap();
+            let res = store.upsert_text(raw, &SourceAppMeta::anchor_screenshot(), now)?;
+            if res.is_some() {
+                let _ = store.enforce_policy(&policy.retention, policy.max_size_mb, now);
+            }
+            res
+        };
+        if item.is_some() {
+            let stats = self.stats();
+            self.broadcast_updated(app, &stats);
+        }
+        Ok(item)
+    }
+
     pub fn copy_item_to_os_clipboard(&self, app: &AppHandle, id: &str) -> Result<ClipboardItem, String> {
         let item = self
             .get_item(id)
@@ -804,7 +849,8 @@ mod tests {
         guard.record("abc123".to_string(), t0);
 
         assert!(guard.should_suppress("abc123", t0 + Duration::from_millis(500)));
+        assert!(guard.should_suppress("abc123", t0 + Duration::from_secs(4)));
         assert!(!guard.should_suppress("other", t0 + Duration::from_millis(500)));
-        assert!(!guard.should_suppress("abc123", t0 + Duration::from_secs(3)));
+        assert!(!guard.should_suppress("abc123", t0 + Duration::from_secs(6)));
     }
 }

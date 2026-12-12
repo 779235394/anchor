@@ -1,4 +1,4 @@
-import { useMemo, useState, type DragEvent } from 'react';
+import { useEffect, useMemo, useState, type DragEvent } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import {
   ArrowRight,
@@ -16,24 +16,32 @@ import {
   type Task,
   type TaskStatus,
 } from '@/domain/types';
-import { humanDate, todayStr } from '@/domain/date';
+import { humanDate } from '@/domain/date';
 import { getProjectColorMeta } from '@/domain/projectColor';
 import { formatTimeRange } from '@/domain/schedule';
+import { countMarkdownChecklist } from '@/domain/markdown';
+import { getTaskDisplayTitle } from '@/domain/taskContent';
 import { getDict, taskStatusLabel } from '@/i18n';
-import { useWorkbenchStore } from '@/store/workbenchStore';
+import { useWorkbenchStore, type KanbanSchedFilterKey } from '@/store/workbenchStore';
+import { isImeComposing } from '@/hooks/useDialogA11y';
 import { CircularCheck, PRIO_COLORS } from '@/components/CircularCheck';
 import { STATUS_COLORS, TaskInspector } from '@/components/TaskInspector';
 
-type ScheduleFilter = 'all' | 'scheduled' | 'unscheduled' | 'overdue';
+type ScheduleFilter = KanbanSchedFilterKey;
+
+interface HoverTarget {
+  col: TaskStatus;
+  cardId: string;
+  position: 'before' | 'after';
+}
 
 const FOURTEEN_DAYS_MS = 14 * 24 * 60 * 60 * 1000;
+const MIN_ORDER_GAP = 1e-2;
 
+/** 统计任务正文中的复选框进度（自动跳过围栏代码块） */
 function countChecklist(md: string): { done: number; total: number } | null {
-  if (!md) return null;
-  const matches = [...md.matchAll(/^\s*-\s+\[([ xX])\]/gm)];
-  if (matches.length === 0) return null;
-  const done = matches.filter((m) => m[1].toLowerCase() === 'x').length;
-  return { done, total: matches.length };
+  const stats = countMarkdownChecklist(md);
+  return stats.total > 0 ? stats : null;
 }
 
 function nextStatus(st: TaskStatus): TaskStatus | null {
@@ -44,45 +52,72 @@ function nextStatus(st: TaskStatus): TaskStatus | null {
 
 export function KanbanView() {
   const {
+    today,
     lang,
     tasks,
     projects,
     inspector,
+    kanbanViewState,
+    patchViewState,
     openInspector,
     taskProjectFilter,
     setTaskProjectFilter,
     addTask,
     moveTaskStatus,
+    reorderKanbanColumn,
     toggleTask,
   } = useWorkbenchStore(
     useShallow((s) => ({
+      today: s.today,
       lang: s.config.lang,
       tasks: s.data.tasks,
       projects: s.data.projects,
       inspector: s.inspector,
+      kanbanViewState: s.viewState.kanban,
+      patchViewState: s.patchViewState,
       openInspector: s.openInspector,
       taskProjectFilter: s.taskProjectFilter,
       setTaskProjectFilter: s.setTaskProjectFilter,
       addTask: s.addTask,
       moveTaskStatus: s.moveTaskStatus,
+      reorderKanbanColumn: s.reorderKanbanColumn,
       toggleTask: s.toggleTask,
     })),
   );
 
   const t = getDict(lang);
-  const today = todayStr();
 
-  const [query, setQuery] = useState('');
-  const [prioFilter, setPrioFilter] = useState<Priority | 0>(0);
-  const [schedFilter, setSchedFilter] = useState<ScheduleFilter>('all');
+  const query = kanbanViewState.query;
+  const prioFilter = kanbanViewState.prioFilter;
+  const schedFilter = kanbanViewState.schedFilter;
+  const showOlderDone = kanbanViewState.showOlderDone;
+  const setQuery = (next: string) => patchViewState('kanban', { query: next });
+  const setPrioFilter = (next: Priority | 0) => patchViewState('kanban', { prioFilter: next });
+  const setSchedFilter = (next: ScheduleFilter) => patchViewState('kanban', { schedFilter: next });
+  const setShowOlderDone = (next: boolean | ((prev: boolean) => boolean)) => {
+    const resolved =
+      typeof next === 'function'
+        ? next(useWorkbenchStore.getState().viewState.kanban.showOlderDone)
+        : next;
+    patchViewState('kanban', { showOlderDone: resolved });
+  };
   const [addingCol, setAddingCol] = useState<TaskStatus | null>(null);
   const [addingTitle, setAddingTitle] = useState('');
-  const [showOlderDone, setShowOlderDone] = useState(false);
+
+  // 响应 Cmd/Ctrl+N 语义新建事件，打开待开始列内联新增输入框
+  useEffect(() => {
+    const onNewItem = () => {
+      setAddingCol('todo');
+      setAddingTitle('');
+    };
+    window.addEventListener('anchor:new-item', onNewItem);
+    return () => window.removeEventListener('anchor:new-item', onNewItem);
+  }, []);
 
   // Drag-and-drop state
   const [draggedId, setDraggedId] = useState<string | null>(null);
   const [hoverCol, setHoverCol] = useState<TaskStatus | null>(null);
-  const [hoverCardId, setHoverCardId] = useState<string | null>(null);
+  const [hoverTarget, setHoverTarget] = useState<HoverTarget | null>(null);
 
   const activeTasks = useMemo(() => tasks.filter(isActive), [tasks]);
   const activeProjects = useMemo(() => projects.filter(isActive), [projects]);
@@ -99,22 +134,28 @@ export function KanbanView() {
   const filteredTasks = useMemo(() => {
     const q = query.trim().toLowerCase();
     return activeTasks.filter((task) => {
-      if (taskProjectFilter && task.projectId !== taskProjectFilter) return false;
+      if (taskProjectFilter === '__none') {
+        if (task.projectId) return false;
+      } else if (taskProjectFilter && task.projectId !== taskProjectFilter) {
+        return false;
+      }
       if (prioFilter && task.prio !== prioFilter) return false;
       if (schedFilter === 'scheduled' && !task.due && !task.startDate) return false;
       if (schedFilter === 'unscheduled' && (task.due || task.startDate)) return false;
       if (schedFilter === 'overdue' && (task.done || !task.due || task.due >= today)) return false;
       if (q) {
         const projName = task.projectId ? projectMap.get(task.projectId)?.name || '' : '';
+        const displayTitle = getTaskDisplayTitle(task, lang);
         const match =
           task.title.toLowerCase().includes(q) ||
+          displayTitle.toLowerCase().includes(q) ||
           task.note.toLowerCase().includes(q) ||
           projName.toLowerCase().includes(q);
         if (!match) return false;
       }
       return true;
     });
-  }, [activeTasks, taskProjectFilter, prioFilter, schedFilter, query, projectMap, today]);
+  }, [activeTasks, taskProjectFilter, prioFilter, schedFilter, query, projectMap, today, lang]);
 
   const columns = useMemo(() => {
     const map: Record<TaskStatus, Task[]> = {
@@ -160,7 +201,7 @@ export function KanbanView() {
       status,
       prio: prioFilter || 2,
       due: status === 'doing' ? today : '',
-      projectId: taskProjectFilter,
+      projectId: taskProjectFilter === '__none' ? '' : taskProjectFilter,
     });
     setAddingTitle('');
     setAddingCol(null);
@@ -176,9 +217,10 @@ export function KanbanView() {
   const handleDragEnd = () => {
     setDraggedId(null);
     setHoverCol(null);
-    setHoverCardId(null);
+    setHoverTarget(null);
   };
 
+  /** 拖拽落到列空白区：已完成列直接切换完成态；其他列统一追加至列尾，必要时触发整列重编号 */
   const handleDropOnColumn = (e: DragEvent, targetCol: TaskStatus) => {
     e.preventDefault();
     const id = e.dataTransfer.getData('text/anchor-task-id') || draggedId;
@@ -186,12 +228,31 @@ export function KanbanView() {
       handleDragEnd();
       return;
     }
+    const draggedTask = activeTasks.find((item) => item.id === id);
+    if (!draggedTask) {
+      handleDragEnd();
+      return;
+    }
+    if (targetCol === 'done') {
+      const currentStatus: TaskStatus = draggedTask.status || (draggedTask.done ? 'done' : 'todo');
+      if (currentStatus !== 'done') {
+        moveTaskStatus(id, 'done');
+      }
+      handleDragEnd();
+      return;
+    }
     const list = columns[targetCol].filter((item) => item.id !== id);
-    const topOrder = list.length > 0 ? (list[0].order ?? list[0].createdAt) + 1000 : Date.now();
-    moveTaskStatus(id, targetCol, topOrder);
+    if (list.length === 0) {
+      moveTaskStatus(id, targetCol, Date.now());
+    } else {
+      const last = list[list.length - 1];
+      const tailOrder = (last.order ?? last.createdAt) - 1000;
+      moveTaskStatus(id, targetCol, tailOrder);
+    }
     handleDragEnd();
   };
 
+  /** 拖拽落到指定卡片上半/下半区：按中线位置精确插前或插后，相邻间隔过小时自动触发整列等距重编号 */
   const handleDropOnCard = (e: DragEvent, targetCol: TaskStatus, targetTask: Task) => {
     e.preventDefault();
     e.stopPropagation();
@@ -200,17 +261,64 @@ export function KanbanView() {
       handleDragEnd();
       return;
     }
-    const list = columns[targetCol].filter((item) => item.id !== id);
-    const idx = list.findIndex((item) => item.id === targetTask.id);
-    let nextOrder = Date.now();
-    if (idx === 0) {
-      nextOrder = (list[0].order ?? list[0].createdAt) + 1000;
-    } else if (idx > 0) {
-      const above = list[idx - 1].order ?? list[idx - 1].createdAt;
-      const below = list[idx].order ?? list[idx].createdAt;
-      nextOrder = above === below ? above + 1 : (above + below) / 2;
+    const draggedTask = activeTasks.find((item) => item.id === id);
+    if (!draggedTask) {
+      handleDragEnd();
+      return;
     }
-    moveTaskStatus(id, targetCol, nextOrder);
+    if (targetCol === 'done') {
+      const currentStatus: TaskStatus = draggedTask.status || (draggedTask.done ? 'done' : 'todo');
+      if (currentStatus !== 'done') {
+        moveTaskStatus(id, 'done');
+      }
+      handleDragEnd();
+      return;
+    }
+
+    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    let position: 'before' | 'after';
+    if (hoverTarget && hoverTarget.cardId === targetTask.id) {
+      position = hoverTarget.position;
+    } else if (e.clientY < rect.top + rect.height / 2) {
+      position = 'before';
+    } else {
+      position = 'after';
+    }
+
+    const list = columns[targetCol].filter((item) => item.id !== id);
+    const targetIdx = list.findIndex((item) => item.id === targetTask.id);
+    if (targetIdx < 0) {
+      handleDragEnd();
+      return;
+    }
+    const insertIdx = position === 'before' ? targetIdx : targetIdx + 1;
+
+    if (insertIdx === 0) {
+      const firstOrder = list[0].order ?? list[0].createdAt;
+      moveTaskStatus(id, targetCol, firstOrder + 1000);
+      handleDragEnd();
+      return;
+    }
+    if (insertIdx >= list.length) {
+      const lastOrder = list[list.length - 1].order ?? list[list.length - 1].createdAt;
+      moveTaskStatus(id, targetCol, lastOrder - 1000);
+      handleDragEnd();
+      return;
+    }
+
+    const above = list[insertIdx - 1].order ?? list[insertIdx - 1].createdAt;
+    const below = list[insertIdx].order ?? list[insertIdx].createdAt;
+    const gap = Math.abs(above - below);
+    const mid = (above + below) / 2;
+    const precisionDegraded = gap < MIN_ORDER_GAP || mid === above || mid === below;
+
+    if (precisionDegraded) {
+      const nextOrderedIds = list.map((item) => item.id);
+      nextOrderedIds.splice(insertIdx, 0, id);
+      reorderKanbanColumn(targetCol, nextOrderedIds, id);
+    } else {
+      moveTaskStatus(id, targetCol, mid);
+    }
     handleDragEnd();
   };
 
@@ -270,7 +378,6 @@ export function KanbanView() {
                 style={{ color: 'var(--text-3)' }}
               />
               <input
-                id="quick-capture-input"
                 type="text"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
@@ -295,6 +402,7 @@ export function KanbanView() {
               className="ap-input py-1.5 pl-2.5 pr-7 text-[12.5px] min-w-[128px]"
             >
               <option value="">{t.all} · {t.projectLabel}</option>
+              <option value="__none">{t.taskGroupUncategorized}</option>
               {activeProjects.map((p) => (
                 <option key={p.id} value={p.id}>
                   {p.name}
@@ -368,10 +476,14 @@ export function KanbanView() {
                     e.preventDefault();
                     e.dataTransfer.dropEffect = 'move';
                     if (hoverCol !== colStatus) setHoverCol(colStatus);
+                    if (hoverTarget && hoverTarget.col === colStatus) {
+                      setHoverTarget(null);
+                    }
                   }}
                   onDragLeave={(e) => {
                     if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
                       if (hoverCol === colStatus) setHoverCol(null);
+                      if (hoverTarget && hoverTarget.col === colStatus) setHoverTarget(null);
                     }
                   }}
                   onDrop={(e) => handleDropOnColumn(e, colStatus)}
@@ -439,11 +551,13 @@ export function KanbanView() {
                           value={addingTitle}
                           onChange={(e) => setAddingTitle(e.target.value)}
                           onKeyDown={(e) => {
-                            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                            if (isImeComposing(e)) return;
                             if (e.key === 'Enter') {
                               e.preventDefault();
                               submitQuickAdd(colStatus);
                             } else if (e.key === 'Escape') {
+                              e.preventDefault();
+                              e.stopPropagation();
                               setAddingCol(null);
                             }
                           }}
@@ -487,8 +601,31 @@ export function KanbanView() {
                         const checklist = countChecklist(task.note);
                         const next = nextStatus(colStatus);
                         const isBeingDragged = draggedId === task.id;
-                        const isHoveredTarget =
-                          hoverCardId === task.id && draggedId && draggedId !== task.id;
+                        const activeHoverPos =
+                          !isDoneCol &&
+                          hoverTarget &&
+                          hoverTarget.col === colStatus &&
+                          hoverTarget.cardId === task.id &&
+                          draggedId &&
+                          draggedId !== task.id
+                            ? hoverTarget.position
+                            : null;
+                        let cardBorderColor: string | undefined;
+                        if (selected || activeHoverPos) {
+                          cardBorderColor = 'var(--accent)';
+                        }
+                        let cardBoxShadow: string | undefined;
+                        if (activeHoverPos === 'before') {
+                          cardBoxShadow = '0 -2px 0 0 var(--accent), var(--shadow-card)';
+                        } else if (activeHoverPos === 'after') {
+                          cardBoxShadow = '0 2px 0 0 var(--accent), var(--shadow-card)';
+                        }
+                        let titleColor = 'var(--text-1)';
+                        if (task.done) {
+                          titleColor = 'var(--text-3)';
+                        } else if (overdue) {
+                          titleColor = 'var(--status-red)';
+                        }
 
                         return (
                           <div
@@ -501,7 +638,21 @@ export function KanbanView() {
                               e.preventDefault();
                               e.stopPropagation();
                               if (hoverCol !== colStatus) setHoverCol(colStatus);
-                              if (hoverCardId !== task.id) setHoverCardId(task.id);
+                              if (isDoneCol) {
+                                if (hoverTarget) setHoverTarget(null);
+                                return;
+                              }
+                              const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+                              const pos: 'before' | 'after' =
+                                e.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+                              if (
+                                !hoverTarget ||
+                                hoverTarget.col !== colStatus ||
+                                hoverTarget.cardId !== task.id ||
+                                hoverTarget.position !== pos
+                              ) {
+                                setHoverTarget({ col: colStatus, cardId: task.id, position: pos });
+                              }
                             }}
                             onDrop={(e) => handleDropOnCard(e, colStatus, task)}
                             onClick={() => openInspector({ kind: 'task', id: task.id })}
@@ -509,14 +660,8 @@ export function KanbanView() {
                               isBeingDragged ? 'opacity-40' : ''
                             }`}
                             style={{
-                              borderColor: selected
-                                ? 'var(--accent)'
-                                : isHoveredTarget
-                                  ? 'var(--accent)'
-                                  : undefined,
-                              boxShadow: isHoveredTarget
-                                ? '0 -2px 0 0 var(--accent), var(--shadow-card)'
-                                : undefined,
+                              borderColor: cardBorderColor,
+                              boxShadow: cardBoxShadow,
                             }}
                           >
                             <div className="flex items-start gap-2">
@@ -531,15 +676,11 @@ export function KanbanView() {
                               <div
                                 className="flex-1 min-w-0 text-[13.5px] font-medium leading-snug break-words"
                                 style={{
-                                  color: task.done
-                                    ? 'var(--text-3)'
-                                    : overdue
-                                      ? 'var(--status-red)'
-                                      : 'var(--text-1)',
+                                  color: titleColor,
                                   textDecoration: task.done ? 'line-through' : 'none',
                                 }}
                               >
-                                {task.title}
+                                {getTaskDisplayTitle(task, lang)}
                               </div>
                               {next && (
                                 <button

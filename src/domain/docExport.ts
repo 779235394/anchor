@@ -75,7 +75,7 @@ export function buildPrintableDocHtml(
     margin: 0 auto;
     padding: 0;
   }
-  h1, h2, h3, h4 {
+  h1, h2, h3, h4, h5, h6 {
     color: #111113;
     line-height: 1.35;
     break-after: avoid;
@@ -97,6 +97,23 @@ export function buildPrintableDocHtml(
     font-size: 14.5px;
     font-weight: 600;
     margin: 16px 0 6px;
+  }
+  h4 {
+    font-size: 13.5px;
+    font-weight: 600;
+    margin: 14px 0 5px;
+  }
+  h5 {
+    font-size: 12.5px;
+    font-weight: 600;
+    margin: 12px 0 4px;
+    color: #3a3a3c;
+  }
+  h6 {
+    font-size: 12px;
+    font-weight: 600;
+    margin: 10px 0 4px;
+    color: #636366;
   }
   p {
     margin: 0 0 10px;

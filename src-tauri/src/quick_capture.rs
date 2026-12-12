@@ -92,12 +92,16 @@ mod macos_panel {
 
     pub fn toggle_panel_on_main(app: &AppHandle, win: &WebviewWindow) {
         let Some(panel) = ensure_panel_on_main(app, win) else {
+            crate::hotkey_diag::log_event("ACTION_QC_PANEL", "ensure_panel_failed"); // [DEBUG-hk91]
             return;
         };
 
         // Pinned on top: if visible & already key, toggle it away; if visible while user is
         // working in another app, bring key focus straight back to it.
-        if panel.is_visible() && panel.as_panel().isKeyWindow() {
+        let was_visible = panel.is_visible();
+        let was_key = panel.as_panel().isKeyWindow();
+        if was_visible && was_key {
+            crate::hotkey_diag::log_event("ACTION_QC_PANEL", "action=hide was_vis=true was_key=true"); // [DEBUG-hk91]
             panel.hide();
             return;
         }
@@ -106,6 +110,10 @@ mod macos_panel {
         position_panel_on_cursor_screen(&panel);
         panel.order_front_regardless();
         panel.show_and_make_key();
+        crate::hotkey_diag::log_event(
+            "ACTION_QC_PANEL",
+            &format!("action=show was_vis={was_visible} was_key={was_key}"),
+        ); // [DEBUG-hk91]
         let _ = app.emit_to(QUICK_CAPTURE_LABEL, "quick-capture://shown", ());
     }
 
@@ -142,7 +150,72 @@ mod macos_panel {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+/// 在 Windows 上根据当前鼠标所在显示器的工作区（排除任务栏）精准定位快捷记录浮窗
+#[cfg(target_os = "windows")]
+fn position_spotlight_window(win: &WebviewWindow) {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+    if let Ok(size) = win.outer_size() {
+        let mut pt = POINT { x: 0, y: 0 };
+        let has_cursor = unsafe { GetCursorPos(&mut pt) != 0 };
+        if has_cursor {
+            let hmon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+            if !hmon.is_null() {
+                let mut info = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    rcMonitor: RECT {
+                        left: 0,
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                    },
+                    rcWork: RECT {
+                        left: 0,
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                    },
+                    dwFlags: 0,
+                };
+                if unsafe { GetMonitorInfoW(hmon, &mut info) != 0 } {
+                    let work = info.rcWork;
+                    let work_w = (work.right - work.left).max(1);
+                    let work_h = (work.bottom - work.top).max(1);
+                    let win_w = size.width as i32;
+                    let win_h = size.height as i32;
+                    let max_x = (work.right - win_w).max(work.left);
+                    let max_y = (work.bottom - win_h).max(work.top);
+                    let x = (work.left + (work_w - win_w) / 2).clamp(work.left, max_x);
+                    let y = (work.top + ((work_h as f64) * 0.20) as i32).clamp(work.top, max_y);
+                    let _ = win.set_position(PhysicalPosition::new(x, y));
+                    return;
+                }
+            }
+        }
+    }
+
+    let monitor = win
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| win.primary_monitor().ok().flatten());
+
+    if let (Some(mon), Ok(size)) = (monitor, win.outer_size()) {
+        let mon_pos = mon.position();
+        let mon_size = mon.size();
+        let x = mon_pos.x + ((mon_size.width as i32 - size.width as i32) / 2);
+        let y = mon_pos.y + ((mon_size.height as f64 * 0.20) as i32);
+        let _ = win.set_position(PhysicalPosition::new(x, y));
+    } else {
+        let _ = win.center();
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn position_spotlight_window(win: &WebviewWindow) {
     let monitor = win
         .current_monitor()
@@ -304,13 +377,21 @@ pub fn register_global_shortcut(app: &AppHandle, shortcut_str: &str) -> Result<(
 
     let parsed = Shortcut::from_str(trimmed)
         .map_err(|e| format!("快捷键格式无效（{trimmed}）：{e}"))?;
+    let combo_log = trimmed.to_string(); // [DEBUG-hk91]
 
     app.global_shortcut()
         .on_shortcut(parsed, move |app_handle, _shortcut, event| {
+            let state_label = match event.state() {
+                ShortcutState::Pressed => "Pressed",
+                ShortcutState::Released => "Released",
+            };
+            crate::hotkey_diag::record_hotkey_callback("quick_capture", &combo_log, state_label); // [DEBUG-hk91]
             if event.state() == ShortcutState::Pressed {
                 let app_c = app_handle.clone();
                 tauri::async_runtime::spawn_blocking(move || {
-                    let _ = toggle_quick_capture_window(&app_c);
+                    if let Err(err) = toggle_quick_capture_window(&app_c) {
+                        crate::hotkey_diag::log_event("ACTION_QC_ERR", &err); // [DEBUG-hk91]
+                    }
                 });
             }
         })
@@ -325,9 +406,15 @@ pub fn register_sticky_global_shortcut(app: &AppHandle, shortcut_str: &str) -> R
 
     let parsed = Shortcut::from_str(trimmed)
         .map_err(|e| format!("快捷键格式无效（{trimmed}）：{e}"))?;
+    let combo_log = trimmed.to_string(); // [DEBUG-hk91]
 
     app.global_shortcut()
         .on_shortcut(parsed, move |app_handle, _shortcut, event| {
+            let state_label = match event.state() {
+                ShortcutState::Pressed => "Pressed",
+                ShortcutState::Released => "Released",
+            };
+            crate::hotkey_diag::record_hotkey_callback("sticky", &combo_log, state_label); // [DEBUG-hk91]
             if event.state() == ShortcutState::Pressed {
                 crate::create_and_open_sticky_from_tray(app_handle);
             }
@@ -343,9 +430,15 @@ pub fn register_clipboard_global_shortcut(app: &AppHandle, shortcut_str: &str) -
 
     let parsed = Shortcut::from_str(trimmed)
         .map_err(|e| format!("快捷键格式无效（{trimmed}）：{e}"))?;
+    let combo_log = trimmed.to_string(); // [DEBUG-hk91]
 
     app.global_shortcut()
         .on_shortcut(parsed, move |app_handle, _shortcut, event| {
+            let state_label = match event.state() {
+                ShortcutState::Pressed => "Pressed",
+                ShortcutState::Released => "Released",
+            };
+            crate::hotkey_diag::record_hotkey_callback("clipboard", &combo_log, state_label); // [DEBUG-hk91]
             if event.state() == ShortcutState::Pressed {
                 crate::trigger_clipboard_from_shortcut(app_handle);
             }
@@ -364,18 +457,20 @@ pub fn register_screenshot_global_shortcut(
 
     let parsed = Shortcut::from_str(trimmed)
         .map_err(|e| format!("快捷键格式无效（{trimmed}）：{e}"))?;
+    let combo_log = trimmed.to_string(); // [DEBUG-hk91]
 
     app.global_shortcut()
         .on_shortcut(parsed, move |app_handle, _shortcut, event| {
+            let state_label = match event.state() {
+                ShortcutState::Pressed => "Pressed",
+                ShortcutState::Released => "Released",
+            };
+            crate::hotkey_diag::record_hotkey_callback("screenshot", &combo_log, state_label); // [DEBUG-hk91]
             if event.state() == ShortcutState::Pressed {
                 crate::trigger_screenshot_from_shortcut(app_handle);
             }
         })
         .map_err(|e| format!("快捷键「{trimmed}」注册失败，可能已被系统或其他应用占用：{e}"))
-}
-
-fn normalize_shortcut_key(s: &str) -> String {
-    s.trim().to_ascii_lowercase()
 }
 
 #[derive(Debug, Clone, Default)]
@@ -386,6 +481,7 @@ pub struct GlobalShortcutsSpec {
     pub screenshot: (String, bool),
 }
 
+/// 校验四组全局快捷键语法合法性，并基于解析后的 Shortcut 语义结构执行等价去重（忽略修饰键顺序与别名差异）
 pub fn validate_global_shortcuts(spec: &GlobalShortcutsSpec) -> Result<(), String> {
     let entries: [(&str, &str, bool); 4] = [
         ("快捷记录", spec.quick_capture.0.trim(), spec.quick_capture.1),
@@ -394,24 +490,19 @@ pub fn validate_global_shortcuts(spec: &GlobalShortcutsSpec) -> Result<(), Strin
         ("区域截图", spec.screenshot.0.trim(), spec.screenshot.1),
     ];
 
+    let mut parsed_active: Vec<(&str, Shortcut)> = Vec::with_capacity(entries.len());
     for (label, combo, enabled) in entries {
         if enabled && !combo.is_empty() {
-            Shortcut::from_str(combo)
+            let parsed = Shortcut::from_str(combo)
                 .map_err(|e| format!("{label}快捷键格式无效（{combo}）：{e}"))?;
+            parsed_active.push((label, parsed));
         }
     }
 
-    for i in 0..entries.len() {
-        let (label_a, combo_a, en_a) = entries[i];
-        if !en_a || combo_a.is_empty() {
-            continue;
-        }
-        let key_a = normalize_shortcut_key(combo_a);
-        for &(label_b, combo_b, en_b) in &entries[(i + 1)..] {
-            if !en_b || combo_b.is_empty() {
-                continue;
-            }
-            if key_a == normalize_shortcut_key(combo_b) {
+    for i in 0..parsed_active.len() {
+        let (label_a, sc_a) = parsed_active[i];
+        for &(label_b, sc_b) in &parsed_active[(i + 1)..] {
+            if sc_a == sc_b {
                 return Err(format!(
                     "{label_a}与{label_b}的全局快捷键不能相同，请换一个组合键"
                 ));
@@ -448,14 +539,31 @@ pub fn sync_all_global_shortcuts(
 ) -> Result<(), String> {
     validate_global_shortcuts(next)?;
 
-    let _ = app.global_shortcut().unregister_all();
+    crate::hotkey_diag::log_event(
+        "SYNC_SHORTCUTS_START",
+        &format!(
+            "prev=[{}] next=[{}]",
+            crate::hotkey_diag::format_spec(prev),
+            crate::hotkey_diag::format_spec(next)
+        ),
+    ); // [DEBUG-hk91]
+
+    let unreg_res = app.global_shortcut().unregister_all();
+    if let Err(ref unreg_err) = unreg_res {
+        crate::hotkey_diag::log_event("SYNC_UNREG_WARN", &format!("{unreg_err}")); // [DEBUG-hk91]
+    }
 
     if let Err(err) = register_spec_best_effort(app, next) {
+        crate::hotkey_diag::log_event("SYNC_SHORTCUTS_FAIL", &format!("err={err} rolling_back=true")); // [DEBUG-hk91]
         let _ = app.global_shortcut().unregister_all();
-        let _ = register_spec_best_effort(app, prev);
+        let rollback_res = register_spec_best_effort(app, prev);
+        if let Err(ref rb_err) = rollback_res {
+            crate::hotkey_diag::log_event("SYNC_ROLLBACK_ERR", rb_err); // [DEBUG-hk91]
+        }
         return Err(err);
     }
 
+    crate::hotkey_diag::log_event("SYNC_SHORTCUTS_OK", &crate::hotkey_diag::format_spec(next)); // [DEBUG-hk91]
     Ok(())
 }
 

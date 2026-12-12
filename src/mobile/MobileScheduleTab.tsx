@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CalendarPlus,
   Check,
@@ -19,11 +19,13 @@ import {
 } from '@/domain/schedule';
 import { getLunarDate } from '@/domain/lunar';
 import { getProjectColorMeta } from '@/domain/projectColor';
-import { parseLocalDate, shiftDate, todayStr, weekdayLabel } from '@/domain/date';
-import { mobileApi } from './api';
+import { parseLocalDate, shiftDate, weekdayLabel } from '@/domain/date';
+import { getTaskDisplayTitle } from '@/domain/taskContent';
+import { formatMobileApiError, mobileApi } from './api';
 
 interface MobileScheduleTabProps {
   lang: Lang;
+  today: string;
   tasks: Task[];
   projects: Project[];
   onTaskUpdated: (task: Task) => void;
@@ -37,6 +39,7 @@ const WEEKDAYS_EN = ['S', 'M', 'T', 'W', 'T', 'F', 'S'];
 
 export function MobileScheduleTab({
   lang,
+  today,
   tasks,
   projects,
   onTaskUpdated,
@@ -45,10 +48,21 @@ export function MobileScheduleTab({
   onToast,
 }: MobileScheduleTabProps) {
   const zh = lang !== 'en';
-  const today = todayStr();
   const [selectedYmd, setSelectedYmd] = useState(today);
   const [compactWeek, setCompactWeek] = useState(false);
   const [showUnscheduled, setShowUnscheduled] = useState(false);
+  const [busyTaskIds, setBusyTaskIds] = useState<Record<string, boolean>>({});
+  const busyTaskRef = useRef<Set<string>>(new Set());
+  const prevTodayRef = useRef(today);
+
+  // 跨午夜时若选中日停留在昨天，自动前移至新的今天
+  useEffect(() => {
+    if (prevTodayRef.current !== today) {
+      const oldToday = prevTodayRef.current;
+      prevTodayRef.current = today;
+      setSelectedYmd((cur) => (cur === oldToday ? today : cur));
+    }
+  }, [today]);
 
   const selectedDate = parseLocalDate(selectedYmd);
   const viewYear = selectedDate.getFullYear();
@@ -59,21 +73,26 @@ export function MobileScheduleTab({
   const monthWeeks = useMemo(() => buildMonthGrid(viewYear, viewMonth, 0), [viewYear, viewMonth]);
   const weekDates = useMemo(() => buildWeekDates(selectedYmd, 0), [selectedYmd]);
 
-  // Index dates that have active tasks for dot markers
+  // 按当前可见网格（周视图或月视图）边界求交集生成圆点，彻底消除长跨度任务的 45 天截断问题
   const dateTaskDots = useMemo(() => {
     const map = new Map<string, number>();
+    const visibleDates = compactWeek ? weekDates : monthWeeks.flat();
+    if (visibleDates.length === 0) return map;
+    const gridStart = visibleDates[0];
+    const gridEnd = visibleDates[visibleDates.length - 1];
     for (const t of tasks) {
       if (t.done || t.status === 'done') continue;
       const range = getTaskDateRange(t);
-      if (!range) continue;
-      let cur = range.start;
-      for (let i = 0; i < 45 && cur <= range.end; i += 1) {
+      if (!range || range.end < gridStart || range.start > gridEnd) continue;
+      let cur = range.start > gridStart ? range.start : gridStart;
+      const limitEnd = range.end < gridEnd ? range.end : gridEnd;
+      while (cur <= limitEnd) {
         map.set(cur, (map.get(cur) || 0) + 1);
         cur = shiftDate(cur, 1);
       }
     }
     return map;
-  }, [tasks]);
+  }, [tasks, compactWeek, weekDates, monthWeeks]);
 
   const dayTasks = useMemo(() => {
     return tasks
@@ -114,23 +133,43 @@ export function MobileScheduleTab({
   };
 
   const handleToggle = async (t: Task) => {
+    if (busyTaskRef.current.has(t.id)) return;
+    busyTaskRef.current.add(t.id);
+    setBusyTaskIds((prev) => ({ ...prev, [t.id]: true }));
     try {
       const saved = await mobileApi.updateTask(t.id, {
         done: !(t.done || t.status === 'done'),
       });
       onTaskUpdated(saved);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), 'err');
+      onToast(formatMobileApiError(err, lang), 'err');
+    } finally {
+      busyTaskRef.current.delete(t.id);
+      setBusyTaskIds((prev) => {
+        const next = { ...prev };
+        delete next[t.id];
+        return next;
+      });
     }
   };
 
   const handleAssignDate = async (t: Task) => {
+    if (busyTaskRef.current.has(t.id)) return;
+    busyTaskRef.current.add(t.id);
+    setBusyTaskIds((prev) => ({ ...prev, [t.id]: true }));
     try {
       const saved = await mobileApi.updateTask(t.id, { due: selectedYmd });
       onTaskUpdated(saved);
       onToast(zh ? `已排入 ${selectedYmd}` : `Scheduled for ${selectedYmd}`, 'ok');
     } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), 'err');
+      onToast(formatMobileApiError(err, lang), 'err');
+    } finally {
+      busyTaskRef.current.delete(t.id);
+      setBusyTaskIds((prev) => {
+        const next = { ...prev };
+        delete next[t.id];
+        return next;
+      });
     }
   };
 
@@ -176,7 +215,7 @@ export function MobileScheduleTab({
               onClick={() => shiftPeriod(-1)}
               className="p-1.5 rounded-[8px]"
               style={{ color: 'var(--text-2)' }}
-              aria-label="Previous"
+              aria-label={zh ? '上一周期' : 'Previous'}
             >
               <ChevronLeft className="w-4 h-4" />
             </button>
@@ -188,7 +227,7 @@ export function MobileScheduleTab({
               onClick={() => shiftPeriod(1)}
               className="p-1.5 rounded-[8px]"
               style={{ color: 'var(--text-2)' }}
-              aria-label="Next"
+              aria-label={zh ? '下一周期' : 'Next'}
             >
               <ChevronRight className="w-4 h-4" />
             </button>
@@ -344,11 +383,13 @@ export function MobileScheduleTab({
                 >
                   <button
                     type="button"
+                    disabled={!!busyTaskIds[t.id]}
                     onClick={(e) => {
                       e.stopPropagation();
                       void handleToggle(t);
                     }}
-                    className="w-7 h-7 -ml-0.5 flex items-center justify-center shrink-0"
+                    className="w-10 h-10 -ml-2 -mt-1 flex items-center justify-center shrink-0 disabled:opacity-50"
+                    aria-label={zh ? '切换任务完成状态' : 'Toggle task completion'}
                   >
                     <span
                       className="w-5 h-5 rounded-full inline-flex items-center justify-center"
@@ -366,7 +407,7 @@ export function MobileScheduleTab({
                       className={`text-[14px] font-medium ${done ? 'line-through opacity-55' : ''}`}
                       style={{ color: 'var(--text-1)' }}
                     >
-                      {t.title}
+                      {getTaskDisplayTitle(t, lang)}
                     </div>
                     <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px]">
                       {timeStr ? (
@@ -442,7 +483,7 @@ export function MobileScheduleTab({
                       className="text-[13px] flex-1 truncate"
                       style={{ color: 'var(--text-1)' }}
                     >
-                      {t.title}
+                      {getTaskDisplayTitle(t, lang)}
                     </span>
                     <button
                       type="button"

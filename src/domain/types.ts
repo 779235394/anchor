@@ -120,6 +120,7 @@ export interface MobileTunnelStatus {
   state: 'idle' | 'starting' | 'connected' | 'error' | string;
   publicUrl: string | null;
   error: string | null;
+  errorCode?: string | null;
   binaryPath: string | null;
 }
 

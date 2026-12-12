@@ -13,6 +13,7 @@ import { getDict } from '@/i18n';
 import { isTauriRuntime, storageApi } from '@/services/storage';
 import { APP_VERSION, formatBytesMb } from '@/services/updater';
 import { useWorkbenchStore } from '@/store/workbenchStore';
+import { useDialogA11y } from '@/hooks/useDialogA11y';
 import { RichTextView } from '@/components/RichTextView';
 
 export function UpdatePromptModal() {
@@ -46,24 +47,29 @@ export function UpdatePromptModal() {
 
   const visible =
     updateModalOpen &&
-    (updateState.status === 'available' ||
+    (updateState.status === 'checking' ||
+      updateState.status === 'available' ||
       updateState.status === 'downloading' ||
       updateState.status === 'ready' ||
       updateState.status === 'error');
 
-  if (!visible) return null;
-
+  const isChecking = updateState.status === 'checking';
   const isDownloading = updateState.status === 'downloading';
   const isReady = updateState.status === 'ready';
   const isError = updateState.status === 'error';
 
+  /** 关闭更新弹窗：仅在可安装或已就绪状态下记录本会话暂缓，避免检测中或出错时误静默后续提醒 */
   const handleClose = () => {
-    if (isDownloading) {
+    if (isDownloading || isChecking || isError) {
       setUpdateModalOpen(false);
     } else {
       snoozeUpdateModal();
     }
   };
+
+  useDialogA11y(visible, handleClose);
+
+  if (!visible) return null;
 
   return (
     <div
@@ -137,6 +143,16 @@ export function UpdatePromptModal() {
             </div>
           )}
 
+          {isChecking && (
+            <div
+              className="px-3.5 py-4 rounded-[10px] flex items-center gap-2.5 text-[13px]"
+              style={{ background: 'var(--bg-subtle)', color: 'var(--text-2)' }}
+            >
+              <RefreshCw className="w-4 h-4 shrink-0 animate-spin" style={{ color: 'var(--accent)' }} />
+              <span>{t.checkingUpdate}</span>
+            </div>
+          )}
+
           {isDownloading && (
             <div className="space-y-2 pt-1">
               <div
@@ -196,105 +212,132 @@ export function UpdatePromptModal() {
             borderTop: '1px solid var(--hairline-soft)',
           }}
         >
-          {updateState.status === 'available' ? (
-            <>
-              <button
-                type="button"
-                onClick={() => void skipUpdateVersion(updateState.version)}
-                className="text-[12.5px] font-medium px-2 py-1 rounded-[7px] hover:bg-[var(--bg-subtle-hover)] ap-ease"
-                style={{ color: 'var(--text-3)' }}
-              >
-                {t.updateModalSkip}
-              </button>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={snoozeUpdateModal}
-                  className="ap-btn ap-btn-sm"
-                >
-                  {t.updateModalLater}
-                </button>
-                {desktop ? (
+          {(() => {
+            if (isChecking) {
+              return (
+                <div className="w-full flex items-center justify-between gap-2">
+                  <span className="text-[12px]" style={{ color: 'var(--text-3)' }}>
+                    {zh ? '正在连接更新服务器…' : 'Connecting to update server…'}
+                  </span>
                   <button
                     type="button"
-                    onClick={() => void downloadAndInstallUpdate()}
-                    className="ap-btn ap-btn-primary ap-btn-sm"
+                    onClick={() => setUpdateModalOpen(false)}
+                    className="ap-btn ap-btn-sm"
                   >
-                    <Download className="w-3.5 h-3.5" />
-                    {t.updateModalNow}
+                    {t.close}
                   </button>
-                ) : (
+                </div>
+              );
+            }
+            if (updateState.status === 'available') {
+              return (
+                <>
                   <button
                     type="button"
-                    onClick={() => void storageApi.openExternalUrl(updateState.fallbackUrl)}
+                    onClick={() => void skipUpdateVersion(updateState.version)}
+                    className="text-[12.5px] font-medium px-2 py-1 rounded-[7px] hover:bg-[var(--bg-subtle-hover)] ap-ease"
+                    style={{ color: 'var(--text-3)' }}
+                  >
+                    {t.updateModalSkip}
+                  </button>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={snoozeUpdateModal}
+                      className="ap-btn ap-btn-sm"
+                    >
+                      {t.updateModalLater}
+                    </button>
+                    {desktop ? (
+                      <button
+                        type="button"
+                        onClick={() => void downloadAndInstallUpdate()}
+                        className="ap-btn ap-btn-primary ap-btn-sm"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        {t.updateModalNow}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => void storageApi.openExternalUrl(updateState.fallbackUrl)}
+                        className="ap-btn ap-btn-primary ap-btn-sm"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        {t.openReleaseFallbackBtn}
+                      </button>
+                    )}
+                  </div>
+                </>
+              );
+            }
+            if (isDownloading) {
+              return (
+                <div className="w-full flex items-center justify-between gap-2">
+                  <span className="text-[12px]" style={{ color: 'var(--text-3)' }}>
+                    {zh ? '可关闭弹窗在后台继续下载' : 'You can close this window while downloading'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setUpdateModalOpen(false)}
+                    className="ap-btn ap-btn-sm"
+                  >
+                    {t.close}
+                  </button>
+                </div>
+              );
+            }
+            if (isReady) {
+              return (
+                <>
+                  <button
+                    type="button"
+                    onClick={snoozeUpdateModal}
+                    className="ap-btn ap-btn-sm"
+                  >
+                    {t.updateModalLater}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void relaunchToApplyUpdate()}
                     className="ap-btn ap-btn-primary ap-btn-sm"
                   >
-                    <ExternalLink className="w-3.5 h-3.5" />
-                    {t.openReleaseFallbackBtn}
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    {t.relaunchNowBtn}
                   </button>
-                )}
-              </div>
-            </>
-          ) : isDownloading ? (
-            <div className="w-full flex items-center justify-between gap-2">
-              <span className="text-[12px]" style={{ color: 'var(--text-3)' }}>
-                {zh ? '可关闭弹窗在后台继续下载' : 'You can close this window while downloading'}
-              </span>
-              <button
-                type="button"
-                onClick={() => setUpdateModalOpen(false)}
-                className="ap-btn ap-btn-sm"
-              >
-                {t.close}
-              </button>
-            </div>
-          ) : isReady ? (
-            <>
-              <button
-                type="button"
-                onClick={snoozeUpdateModal}
-                className="ap-btn ap-btn-sm"
-              >
-                {t.updateModalLater}
-              </button>
-              <button
-                type="button"
-                onClick={() => void relaunchToApplyUpdate()}
-                className="ap-btn ap-btn-primary ap-btn-sm"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-                {t.relaunchNowBtn}
-              </button>
-            </>
-          ) : (
-            <>
-              <button
-                type="button"
-                onClick={() => void storageApi.openExternalUrl(updateState.fallbackUrl)}
-                className="ap-btn ap-btn-sm"
-              >
-                <ExternalLink className="w-3.5 h-3.5" />
-                {t.openReleaseFallbackBtn}
-              </button>
-              <div className="flex items-center gap-2">
+                </>
+              );
+            }
+            return (
+              <>
                 <button
                   type="button"
-                  onClick={snoozeUpdateModal}
+                  onClick={() => void storageApi.openExternalUrl(updateState.fallbackUrl)}
                   className="ap-btn ap-btn-sm"
                 >
-                  {t.close}
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  {t.openReleaseFallbackBtn}
                 </button>
-                <button
-                  type="button"
-                  onClick={() => void checkForUpdates(false)}
-                  className="ap-btn ap-btn-primary ap-btn-sm"
-                >
-                  <RefreshCw className="w-3.5 h-3.5" />
-                  {t.retryUpdateBtn}
-                </button>
-              </div>
-            </>
-          )}
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setUpdateModalOpen(false)}
+                    className="ap-btn ap-btn-sm"
+                  >
+                    {t.close}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void checkForUpdates(false)}
+                    className="ap-btn ap-btn-primary ap-btn-sm"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    {t.retryUpdateBtn}
+                  </button>
+                </div>
+              </>
+            );
+          })()}
         </div>
       </div>
     </div>

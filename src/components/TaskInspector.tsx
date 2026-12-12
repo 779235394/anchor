@@ -14,7 +14,7 @@ import {
   getTaskDisplayTitle,
   getTaskEditorContent,
 } from '@/domain/taskContent';
-import { shiftDate, todayStr } from '@/domain/date';
+import { shiftDate } from '@/domain/date';
 import { getDict, taskStatusLabel } from '@/i18n';
 import { useWorkbenchStore } from '@/store/workbenchStore';
 import { PRIO_COLORS } from '@/components/CircularCheck';
@@ -57,6 +57,7 @@ export function TaskDetailContent({
   showDeleteButton?: boolean;
 }) {
   const {
+    today,
     lang,
     projects,
     updateTask,
@@ -66,6 +67,7 @@ export function TaskDetailContent({
     removeAttachment,
   } = useWorkbenchStore(
     useShallow((s) => ({
+      today: s.today,
       lang: s.config.lang,
       projects: s.data.projects,
       updateTask: s.updateTask,
@@ -77,7 +79,6 @@ export function TaskDetailContent({
   );
 
   const t = getDict(lang);
-  const today = todayStr();
   const tomorrow = shiftDate(today, 1);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [expandedScheduleTaskId, setExpandedScheduleTaskId] = useState<string | null>(null);

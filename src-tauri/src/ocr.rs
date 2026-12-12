@@ -45,6 +45,7 @@ pub struct PreparedOcrImage {
 }
 
 impl PreparedOcrImage {
+    #[allow(dead_code)]
     pub fn to_png_bytes(&self) -> Result<Vec<u8>, String> {
         let img: RgbaImage = ImageBuffer::from_raw(self.width, self.height, self.rgba.clone())
             .ok_or_else(|| "构造 OCR 图像缓冲失败".to_string())?;
@@ -237,6 +238,101 @@ pub fn clean_windows_cjk_spaces(text: &str) -> String {
     out.into_iter().collect::<String>().trim().to_string()
 }
 
+/// 统计拉丁字母文本中德/法/西语的特征变音符与高频功能词得分（与前端 `screenshotOcr.ts` 启发式对齐）
+fn score_european_language_hints(text: &str) -> (usize, usize, usize) {
+    let mut de_score = 0usize;
+    let mut fr_score = 0usize;
+    let mut es_score = 0usize;
+
+    for ch in text.chars() {
+        if matches!(ch, 'ä' | 'ö' | 'ü' | 'ß' | 'Ä' | 'Ö' | 'Ü') {
+            de_score += 1;
+        }
+        if matches!(
+            ch,
+            'é' | 'è'
+                | 'ê'
+                | 'ë'
+                | 'à'
+                | 'â'
+                | 'ç'
+                | 'î'
+                | 'ï'
+                | 'ô'
+                | 'ù'
+                | 'û'
+                | 'ü'
+                | 'œ'
+                | 'æ'
+                | 'É'
+                | 'È'
+                | 'Ê'
+                | 'Ë'
+                | 'À'
+                | 'Â'
+                | 'Ç'
+                | 'Î'
+                | 'Ï'
+                | 'Ô'
+                | 'Ù'
+                | 'Û'
+                | 'Ü'
+                | 'Œ'
+                | 'Æ'
+        ) {
+            fr_score += 1;
+        }
+        if matches!(
+            ch,
+            'ñ' | 'á'
+                | 'é'
+                | 'í'
+                | 'ó'
+                | 'ú'
+                | 'ü'
+                | '¿'
+                | '¡'
+                | 'Ñ'
+                | 'Á'
+                | 'É'
+                | 'Í'
+                | 'Ó'
+                | 'Ú'
+                | 'Ü'
+        ) {
+            es_score += 1;
+        }
+    }
+
+    for word in text.split(|c: char| !c.is_alphabetic() && !c.is_numeric() && c != '_') {
+        if word.is_empty() {
+            continue;
+        }
+        let lower = word.to_lowercase();
+        if matches!(
+            lower.as_str(),
+            "der" | "die" | "das" | "und" | "ist" | "nicht" | "mit" | "für" | "ein" | "eine" | "werden"
+        ) {
+            de_score += 1;
+        }
+        if matches!(
+            lower.as_str(),
+            "les" | "des" | "est" | "pour" | "dans" | "avec" | "une" | "sur" | "pas" | "que"
+        ) {
+            fr_score += 1;
+        }
+        if matches!(
+            lower.as_str(),
+            "los" | "las" | "una" | "para" | "con" | "por" | "que" | "del" | "como" | "pero"
+        ) {
+            es_score += 1;
+        }
+    }
+
+    (de_score, fr_score, es_score)
+}
+
+/// 基于字符集与欧语高频特征词判断 OCR 文本的主语种
 pub fn detect_primary_language(text: &str) -> String {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -252,7 +348,10 @@ pub fn detect_primary_language(text: &str) -> String {
         let cp = ch as u32;
         if (0x3040..=0x30FF).contains(&cp) || (0xFF65..=0xFF9F).contains(&cp) {
             kana += 1;
-        } else if (0xAC00..=0xD7AF).contains(&cp) || (0x1100..=0x11FF).contains(&cp) {
+        } else if (0xAC00..=0xD7AF).contains(&cp)
+            || (0x1100..=0x11FF).contains(&cp)
+            || (0x3130..=0x318F).contains(&cp)
+        {
             hangul += 1;
         } else if (0x4E00..=0x9FFF).contains(&cp) || (0x3400..=0x4DBF).contains(&cp) {
             han += 1;
@@ -281,6 +380,20 @@ pub fn detect_primary_language(text: &str) -> String {
             return "zh-Hant".to_string();
         }
         return "zh-Hans".to_string();
+    }
+
+    let (de_score, fr_score, es_score) = score_european_language_hints(trimmed);
+    let max_euro = de_score.max(fr_score).max(es_score);
+    if max_euro >= 2 {
+        if de_score == max_euro && de_score > fr_score && de_score > es_score {
+            return "de".to_string();
+        }
+        if fr_score == max_euro && fr_score > de_score && fr_score > es_score {
+            return "fr".to_string();
+        }
+        if es_score == max_euro && es_score > de_score && es_score > fr_score {
+            return "es".to_string();
+        }
     }
     "en".to_string()
 }

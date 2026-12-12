@@ -30,8 +30,10 @@ import { shiftDate, todayStr } from '@/domain/date';
 import { normalizeTask } from '@/domain/merge';
 import { buildTaskFieldsFromContent } from '@/domain/taskContent';
 import { getDict } from '@/i18n';
+import { clipboardApi } from '@/services/clipboard';
 import { isTauriRuntime, storageApi } from '@/services/storage';
 import { useWorkbenchStore } from '@/store/workbenchStore';
+import { isImeComposing, useDialogA11y } from '@/hooks/useDialogA11y';
 import { PRIO_COLORS } from '@/components/CircularCheck';
 import {
   ingestBrowserFilesToAttachments,
@@ -84,6 +86,7 @@ interface QuickCaptureProps {
 export function QuickCaptureWindow({ standalone = false, onClose }: QuickCaptureProps) {
   const store = useWorkbenchStore(
     useShallow((s) => ({
+      today: s.today,
       config: s.config,
       projects: s.data.projects,
       addNote: s.addNote,
@@ -92,6 +95,7 @@ export function QuickCaptureWindow({ standalone = false, onClose }: QuickCapture
     })),
   );
 
+  const [standaloneToday, setStandaloneToday] = useState<string>(() => todayStr());
   const [cfg, setCfg] = useState<AppConfig>(store.config);
   const [projects, setProjects] = useState<Project[]>([]);
   const [mode, setMode] = useState<CaptureMode>(() =>
@@ -129,7 +133,23 @@ export function QuickCaptureWindow({ standalone = false, onClose }: QuickCapture
   const zh = effectiveConfig.lang === 'zh';
   const activeProjects = standalone ? projects : store.projects.filter(isActive);
   const t = getDict(effectiveConfig.lang);
-  const today = todayStr();
+  const today = standalone ? standaloneToday : store.today;
+
+  // 记录最新草稿是否非空，供独立快捷记录窗再次唤起时保留未提交的 mode 与截止日期
+  const draftStateRef = useRef({
+    hasDraft: false,
+    mode: mode as CaptureMode,
+  });
+  draftStateRef.current = {
+    hasDraft: Boolean(
+      noteText.trim() ||
+        noteTags.trim() ||
+        noteAttachments.length > 0 ||
+        taskContent.trim() ||
+        taskAttachments.length > 0,
+    ),
+    mode,
+  };
 
   const focusActiveInput = useCallback((targetMode: CaptureMode) => {
     setTimeout(() => {
@@ -168,13 +188,20 @@ export function QuickCaptureWindow({ standalone = false, onClose }: QuickCapture
     try {
       const latestCfg = await storageApi.getAppConfig();
       const loaded = await storageApi.loadWorkspace();
+      const freshToday = todayStr();
+      setStandaloneToday(freshToday);
       setCfg(latestCfg);
       applyThemeToDocument(latestCfg);
       setProjects(loaded.data.projects.filter(isActive));
-      const nextMode = resolveInitialMode(latestCfg.quickCaptureDefaultMode);
-      setMode(nextMode);
-      setTaskDue(todayStr());
-      focusActiveInput(nextMode);
+      if (draftStateRef.current.hasDraft) {
+        // 已有未提交草稿时保留用户当前模式与已选截止日期，防止误重置丢稿
+        focusActiveInput(draftStateRef.current.mode);
+      } else {
+        const nextMode = resolveInitialMode(latestCfg.quickCaptureDefaultMode);
+        setMode(nextMode);
+        setTaskDue(freshToday);
+        focusActiveInput(nextMode);
+      }
     } catch {
       // ignore
     }
@@ -188,18 +215,45 @@ export function QuickCaptureWindow({ standalone = false, onClose }: QuickCapture
     // Pre-warmed hidden window only syncs lightweight config on mount; defer workspace
     // disk reads until the user actually invokes Quick Capture (`quick-capture://shown`).
     void hydrateStandaloneTheme();
+    let disposed = false;
     let unlisten: (() => void) | null = null;
+    let unlistenPrefs: (() => void) | null = null;
     void storageApi
       .onQuickCaptureShown(() => {
-        void refreshStandaloneContext();
+        if (!disposed) void refreshStandaloneContext();
       })
       .then((fn) => {
-        unlisten = fn;
+        if (disposed) fn();
+        else unlisten = fn;
+      });
+    void clipboardApi
+      .onPrefsChanged((prefs) => {
+        if (disposed) return;
+        setCfg((prev) => {
+          const next = { ...prev, theme: prefs.theme, accent: prefs.accent, lang: prefs.lang };
+          applyThemeToDocument(next);
+          return next;
+        });
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlistenPrefs = fn;
       });
     return () => {
+      disposed = true;
       unlisten?.();
+      unlistenPrefs?.();
     };
-  }, [standalone, hydrateStandaloneTheme, refreshStandaloneContext]);
+  }, [standalone, hydrateStandaloneTheme, refreshStandaloneContext, applyThemeToDocument]);
+
+  // 独立快捷小窗在跟随系统外观时监听 OS 深浅色变化
+  useEffect(() => {
+    if (!standalone || cfg.theme !== 'system') return;
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const onSystemChange = () => applyThemeToDocument(cfg);
+    mq.addEventListener('change', onSystemChange);
+    return () => mq.removeEventListener('change', onSystemChange);
+  }, [standalone, cfg, applyThemeToDocument]);
 
   const dismiss = useCallback(() => {
     setLinkBarOpen(false);
@@ -213,9 +267,20 @@ export function QuickCaptureWindow({ standalone = false, onClose }: QuickCapture
   // Standalone Quick Capture stays strictly always-on-top even when referencing other apps;
   // it dismisses explicitly via Cmd/Ctrl+Enter (save), Esc, global shortcut toggle, or the close button.
 
+  useDialogA11y(!standalone, () => {
+    if (linkBarOpen) {
+      setLinkBarOpen(false);
+      focusActiveInput(mode);
+      return;
+    }
+    dismiss();
+  });
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
       if (e.key === 'Escape') {
+        if (!standalone) return;
         e.preventDefault();
         if (linkBarOpen) {
           setLinkBarOpen(false);
@@ -918,7 +983,9 @@ export function QuickCaptureWindow({ standalone = false, onClose }: QuickCapture
       style={{ background: 'var(--backdrop-mask)' }}
       onClick={dismiss}
     >
-      {cardBody}
+      <div role="dialog" aria-modal="true" className="w-full max-w-[540px]">
+        {cardBody}
+      </div>
     </div>
   );
 }

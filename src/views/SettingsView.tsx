@@ -39,6 +39,7 @@ import type {
 } from '@/domain/types';
 import { todayStr } from '@/domain/date';
 import { detectMacProtectedDataDir, type MacProtectedFolder } from '@/domain/focusSync';
+import { validateBackupPayload } from '@/domain/merge';
 import { getDict } from '@/i18n';
 import { defaultStickyShortcut, isMacPlatform, isTauriRuntime, storageApi } from '@/services/storage';
 import { APP_VERSION, REPO_URL, WEBSITE_URL, formatBytesMb } from '@/services/updater';
@@ -49,11 +50,11 @@ import { ChoiceDialog, ConfirmDialog } from '@/components/Dialogs';
 import { RichTextView } from '@/components/RichTextView';
 import { ShortcutRecorder } from '@/components/ShortcutRecorder';
 
-const ACCENTS: Array<{ key: AccentColor; label: string; swatch: string }> = [
-  { key: 'blue', label: 'Apple Blue', swatch: '#007AFF' },
-  { key: 'indigo', label: 'Indigo', swatch: '#5856D6' },
-  { key: 'teal', label: 'Calm Teal', swatch: '#0D9488' },
-  { key: 'graphite', label: 'Graphite', swatch: '#52525B' },
+const ACCENTS: Array<{ key: AccentColor; labelZh: string; labelEn: string; swatch: string }> = [
+  { key: 'blue', labelZh: '苹果蓝', labelEn: 'Apple Blue', swatch: '#007AFF' },
+  { key: 'indigo', labelZh: '靛蓝', labelEn: 'Indigo', swatch: '#5856D6' },
+  { key: 'teal', labelZh: '静谧青', labelEn: 'Calm Teal', swatch: '#0D9488' },
+  { key: 'graphite', labelZh: '石墨灰', labelEn: 'Graphite', swatch: '#52525B' },
 ];
 
 function ToggleSwitch({
@@ -220,24 +221,28 @@ export function SettingsView() {
   const [bindingGit, setBindingGit] = useState(false);
   const [gitTestMsg, setGitTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
+  // 按字段拆分配置回流同步，防止后台 gitStatus 刷新覆盖用户正在填写的未保存表单字段
   useEffect(() => {
     setGitRemoteUrl(config.gitRemoteUrl || gitStatus?.remoteUrl || '');
+  }, [config.gitRemoteUrl, gitStatus?.remoteUrl]);
+
+  useEffect(() => {
     const safeStatusBranch =
       gitStatus && !gitStatus.isDetached && gitStatus.branch ? gitStatus.branch : '';
     setGitBranch(config.gitBranch || safeStatusBranch || 'main');
+  }, [config.gitBranch, gitStatus?.branch, gitStatus?.isDetached]);
+
+  useEffect(() => {
     setGitAuthMode(config.gitAuthMode || 'system');
+  }, [config.gitAuthMode]);
+
+  useEffect(() => {
     setGitUsername(config.gitUsername || '');
+  }, [config.gitUsername]);
+
+  useEffect(() => {
     setGitToken(config.gitToken || '');
-  }, [
-    config.gitRemoteUrl,
-    config.gitBranch,
-    config.gitAuthMode,
-    config.gitUsername,
-    config.gitToken,
-    gitStatus?.remoteUrl,
-    gitStatus?.branch,
-    gitStatus?.isDetached,
-  ]);
+  }, [config.gitToken]);
 
   useEffect(() => {
     if (!desktop) return;
@@ -357,25 +362,22 @@ export function SettingsView() {
     }
   };
 
-  const handleExportJson = () => {
+  /** 通过系统保存对话框导出全量 JSON 备份，仅在真正落盘后标记已导出并提示 */
+  const handleExportJson = async () => {
     const payload = buildExportPayload();
-    const blob = new Blob([JSON.stringify(payload, null, 2)], {
-      type: 'application/json',
-    });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `anchor-backup-${todayStr()}.json`;
-    document.body.appendChild(a);
-    a.click();
-    setTimeout(() => {
-      URL.revokeObjectURL(url);
-      a.remove();
-    }, 500);
-    markExported();
-    pushToast(zh ? '已导出全量 JSON 备份' : 'Exported JSON backup');
+    const content = JSON.stringify(payload, null, 2);
+    const defaultName = `anchor-backup-${todayStr()}.json`;
+    try {
+      const savedPath = await storageApi.exportJsonBackup(defaultName, content);
+      if (!savedPath) return;
+      markExported();
+      pushToast(zh ? '已导出全量 JSON 备份' : 'Exported JSON backup');
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), 'err');
+    }
   };
 
+  /** 选择本地 JSON 备份文件并执行结构校验后再弹出导入确认框 */
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
@@ -383,9 +385,12 @@ export function SettingsView() {
     const reader = new FileReader();
     reader.onload = () => {
       try {
-        const parsed = JSON.parse(String(reader.result || '')) as WorkspaceData;
-        if (!parsed || typeof parsed !== 'object') throw new Error('Invalid JSON');
-        setPendingImport(parsed);
+        const parsed: unknown = JSON.parse(String(reader.result || ''));
+        const validated = validateBackupPayload(parsed);
+        if (!validated.ok) {
+          throw new Error(validated.code);
+        }
+        setPendingImport(validated.data);
       } catch {
         pushToast(
           zh ? '文件格式无效，请选择导出的 JSON 备份' : 'Invalid JSON backup file',
@@ -464,11 +469,13 @@ export function SettingsView() {
             <div className="flex items-center gap-2.5">
               {ACCENTS.map((a) => {
                 const active = config.accent === a.key;
+                const accentLabel = zh ? a.labelZh : a.labelEn;
                 return (
                   <button
                     key={a.key}
                     type="button"
-                    title={a.label}
+                    title={accentLabel}
+                    aria-label={accentLabel}
                     onClick={() => void updateConfig({ accent: a.key })}
                     className="w-6 h-6 rounded-full transition-transform hover:scale-110"
                     style={{
@@ -993,7 +1000,10 @@ export function SettingsView() {
                     onClick={() => setShowToken((v) => !v)}
                     className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 rounded"
                     style={{ color: 'var(--text-3)' }}
-                    aria-label="Toggle token visibility"
+                    aria-label={(() => {
+                      if (showToken) return zh ? '隐藏访问令牌' : 'Hide token';
+                      return zh ? '显示访问令牌' : 'Show token';
+                    })()}
                   >
                     {showToken ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
                   </button>
@@ -1271,14 +1281,22 @@ export function SettingsView() {
             </div>
             <button
               type="button"
-              disabled={updateState.status === 'checking' || updateState.status === 'downloading'}
+              disabled={
+                updateState.status === 'checking' ||
+                updateState.status === 'downloading' ||
+                updateState.status === 'ready'
+              }
               onClick={() => void checkForUpdates(false)}
               className="ap-btn ap-btn-sm disabled:opacity-50 shrink-0"
             >
               <RefreshCw
                 className={`w-3.5 h-3.5 ${updateState.status === 'checking' ? 'animate-spin' : ''}`}
               />
-              {updateState.status === 'checking' ? t.checkingUpdate : t.checkUpdateBtn}
+              {(() => {
+                if (updateState.status === 'checking') return t.checkingUpdate;
+                if (updateState.status === 'ready') return t.relaunchNowBtn;
+                return t.checkUpdateBtn;
+              })()}
             </button>
           </div>
 
@@ -1453,7 +1471,6 @@ export function SettingsView() {
             }}
           >
             <span>{t.copyrightText}</span>
-            <span>All Rights Reserved</span>
           </div>
         </section>
         </div>

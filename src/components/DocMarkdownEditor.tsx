@@ -42,6 +42,7 @@ import {
 import { getDict } from '@/i18n';
 import { isTauriRuntime, storageApi } from '@/services/storage';
 import { useWorkbenchStore } from '@/store/workbenchStore';
+import { isImeComposing } from '@/hooks/useDialogA11y';
 
 export interface DocMarkdownEditorHandle {
   /** Returns true only when the user actually edited the active document since load/last flush. */
@@ -50,6 +51,8 @@ export interface DocMarkdownEditorHandle {
   flush: (force?: boolean) => string | undefined;
   /** 丢弃当前未序列化草稿并取消防抖，用于删除当前文档前防止卸载时将文件重新写回 */
   discardPending: () => void;
+  /** 按目录标题序号（0-based，跳过空标题）平滑滚动到编辑器内对应标题节点 */
+  scrollToHeadingIndex: (headingIndex: number) => void;
 }
 
 /**
@@ -319,7 +322,7 @@ export function DocMarkdownEditor({
     return [
       saveKeymap,
       StarterKit.configure({
-        heading: { levels: [1, 2, 3] },
+        heading: { levels: [1, 2, 3, 4, 5, 6] },
         link: {
           openOnClick: false,
           autolink: false,
@@ -742,6 +745,17 @@ export function DocMarkdownEditor({
           }
           hasPendingUserEditRef.current = false;
         },
+        scrollToHeadingIndex: (headingIndex: number) => {
+          const root = canvasScrollRef.current;
+          if (!root || headingIndex < 0) return;
+          const headings = Array.from(root.querySelectorAll('h1, h2, h3, h4, h5, h6')).filter(
+            (el) => (el.textContent || '').trim().length > 0,
+          );
+          const target = headings[headingIndex];
+          if (target) {
+            target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          }
+        },
       };
     }
     return () => {
@@ -809,8 +823,38 @@ export function DocMarkdownEditor({
     }
   }, [editor, imageDataMap]);
 
+  /** 在虚拟全选状态下执行格式化命令：先对全文建立逻辑选区应用格式，避免工具栏按钮和快捷键仅作用于光标点 */
+  const runFormattingCommand = (
+    apply: (chain: ReturnType<NonNullable<typeof editor>['chain']>) => ReturnType<NonNullable<typeof editor>['chain']>,
+  ) => {
+    if (!editor) return;
+    if (virtualAllSelectedRef.current) {
+      const container = canvasScrollRef.current;
+      const prevScrollTop = container?.scrollTop ?? 0;
+      exitVirtualAllSelect();
+      editor.view.dispatch(
+        editor.state.tr
+          .setSelection(new AllSelection(editor.state.doc))
+          .setMeta('addToHistory', false),
+      );
+      apply(editor.chain().focus()).run();
+      if (container) {
+        requestAnimationFrame(() => {
+          if (canvasScrollRef.current) {
+            canvasScrollRef.current.scrollTop = prevScrollTop;
+          }
+        });
+      }
+      return;
+    }
+    apply(editor.chain().focus()).run();
+  };
+
   const applyLink = () => {
     if (!editor) return;
+    if (virtualAllSelectedRef.current) {
+      exitVirtualAllSelect();
+    }
     const trimmed = linkDraft.trim();
     if (!trimmed) {
       editor.chain().focus().extendMarkRange('link').unsetLink().run();
@@ -824,10 +868,18 @@ export function DocMarkdownEditor({
       return;
     }
     if (editor.state.selection.empty) {
+      // 使用 TipTap JSON 节点插入链接，避免含实体字符（如 &copy;）的链接被 HTML 解析损坏
       editor
         .chain()
         .focus()
-        .insertContent(`<a href="${safe}">${safe}</a> `)
+        .insertContent([
+          {
+            type: 'text',
+            text: safe,
+            marks: [{ type: 'link', attrs: { href: safe } }],
+          },
+          { type: 'text', text: ' ' },
+        ])
         .run();
     } else {
       editor.chain().focus().extendMarkRange('link').setLink({ href: safe }).run();
@@ -836,6 +888,9 @@ export function DocMarkdownEditor({
   };
 
   const handlePickImage = async () => {
+    if (virtualAllSelectedRef.current) {
+      exitVirtualAllSelect();
+    }
     if (isTauriRuntime()) {
       const paths = await storageApi.pickAttachmentFiles(true);
       for (const p of paths) {
@@ -885,7 +940,7 @@ export function DocMarkdownEditor({
             type="button"
             title="H1"
             onMouseDown={(e) => e.preventDefault()}
-            onClick={() => editor.chain().focus().toggleHeading({ level: 1 }).run()}
+            onClick={() => runFormattingCommand((c) => c.toggleHeading({ level: 1 }))}
             className={btnCls(editor.isActive('heading', { level: 1 }))}
           >
             <Heading1 className="w-3.5 h-3.5" />
@@ -894,7 +949,7 @@ export function DocMarkdownEditor({
             type="button"
             title={t.richHeading2}
             onMouseDown={(e) => e.preventDefault()}
-            onClick={() => editor.chain().focus().toggleHeading({ level: 2 }).run()}
+            onClick={() => runFormattingCommand((c) => c.toggleHeading({ level: 2 }))}
             className={btnCls(editor.isActive('heading', { level: 2 }))}
           >
             <Heading2 className="w-3.5 h-3.5" />
@@ -903,7 +958,7 @@ export function DocMarkdownEditor({
             type="button"
             title={t.richHeading3}
             onMouseDown={(e) => e.preventDefault()}
-            onClick={() => editor.chain().focus().toggleHeading({ level: 3 }).run()}
+            onClick={() => runFormattingCommand((c) => c.toggleHeading({ level: 3 }))}
             className={btnCls(editor.isActive('heading', { level: 3 }))}
           >
             <Heading3 className="w-3.5 h-3.5" />
@@ -915,7 +970,7 @@ export function DocMarkdownEditor({
             type="button"
             title={t.richBold}
             onMouseDown={(e) => e.preventDefault()}
-            onClick={() => editor.chain().focus().toggleBold().run()}
+            onClick={() => runFormattingCommand((c) => c.toggleBold())}
             className={btnCls(editor.isActive('bold'))}
           >
             <Bold className="w-3.5 h-3.5" />
@@ -924,7 +979,7 @@ export function DocMarkdownEditor({
             type="button"
             title={t.richItalic}
             onMouseDown={(e) => e.preventDefault()}
-            onClick={() => editor.chain().focus().toggleItalic().run()}
+            onClick={() => runFormattingCommand((c) => c.toggleItalic())}
             className={btnCls(editor.isActive('italic'))}
           >
             <Italic className="w-3.5 h-3.5" />
@@ -933,7 +988,7 @@ export function DocMarkdownEditor({
             type="button"
             title={t.richStrike}
             onMouseDown={(e) => e.preventDefault()}
-            onClick={() => editor.chain().focus().toggleStrike().run()}
+            onClick={() => runFormattingCommand((c) => c.toggleStrike())}
             className={btnCls(editor.isActive('strike'))}
           >
             <Strikethrough className="w-3.5 h-3.5" />
@@ -942,7 +997,7 @@ export function DocMarkdownEditor({
             type="button"
             title={t.richHighlight}
             onMouseDown={(e) => e.preventDefault()}
-            onClick={() => editor.chain().focus().toggleHighlight().run()}
+            onClick={() => runFormattingCommand((c) => c.toggleHighlight())}
             className={btnCls(editor.isActive('highlight'))}
           >
             <Highlighter className="w-3.5 h-3.5" />
@@ -951,7 +1006,7 @@ export function DocMarkdownEditor({
             type="button"
             title={t.richCode}
             onMouseDown={(e) => e.preventDefault()}
-            onClick={() => editor.chain().focus().toggleCode().run()}
+            onClick={() => runFormattingCommand((c) => c.toggleCode())}
             className={btnCls(editor.isActive('code'))}
           >
             <Code className="w-3.5 h-3.5" />
@@ -963,7 +1018,7 @@ export function DocMarkdownEditor({
             type="button"
             title={t.richChecklist}
             onMouseDown={(e) => e.preventDefault()}
-            onClick={() => editor.chain().focus().toggleTaskList().run()}
+            onClick={() => runFormattingCommand((c) => c.toggleTaskList())}
             className={btnCls(editor.isActive('taskList'))}
           >
             <CheckSquare className="w-3.5 h-3.5" />
@@ -972,7 +1027,7 @@ export function DocMarkdownEditor({
             type="button"
             title={t.richBullet}
             onMouseDown={(e) => e.preventDefault()}
-            onClick={() => editor.chain().focus().toggleBulletList().run()}
+            onClick={() => runFormattingCommand((c) => c.toggleBulletList())}
             className={btnCls(editor.isActive('bulletList'))}
           >
             <List className="w-3.5 h-3.5" />
@@ -981,7 +1036,7 @@ export function DocMarkdownEditor({
             type="button"
             title={t.richOrdered}
             onMouseDown={(e) => e.preventDefault()}
-            onClick={() => editor.chain().focus().toggleOrderedList().run()}
+            onClick={() => runFormattingCommand((c) => c.toggleOrderedList())}
             className={btnCls(editor.isActive('orderedList'))}
           >
             <ListOrdered className="w-3.5 h-3.5" />
@@ -990,7 +1045,7 @@ export function DocMarkdownEditor({
             type="button"
             title={t.richQuote}
             onMouseDown={(e) => e.preventDefault()}
-            onClick={() => editor.chain().focus().toggleBlockquote().run()}
+            onClick={() => runFormattingCommand((c) => c.toggleBlockquote())}
             className={btnCls(editor.isActive('blockquote'))}
           >
             <Quote className="w-3.5 h-3.5" />
@@ -1002,7 +1057,7 @@ export function DocMarkdownEditor({
             type="button"
             title={t.kbInsertCodeBlock}
             onMouseDown={(e) => e.preventDefault()}
-            onClick={() => editor.chain().focus().toggleCodeBlock().run()}
+            onClick={() => runFormattingCommand((c) => c.toggleCodeBlock())}
             className={btnCls(editor.isActive('codeBlock'))}
           >
             <Code2 className="w-3.5 h-3.5" />
@@ -1011,9 +1066,10 @@ export function DocMarkdownEditor({
             type="button"
             title={t.kbInsertTable}
             onMouseDown={(e) => e.preventDefault()}
-            onClick={() =>
-              editor.chain().focus().insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run()
-            }
+            onClick={() => {
+              if (virtualAllSelectedRef.current) exitVirtualAllSelect();
+              editor.chain().focus().insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run();
+            }}
             className={btnCls(inTable)}
           >
             <Table2 className="w-3.5 h-3.5" />
@@ -1022,7 +1078,10 @@ export function DocMarkdownEditor({
             type="button"
             title={t.kbInsertHr}
             onMouseDown={(e) => e.preventDefault()}
-            onClick={() => editor.chain().focus().setHorizontalRule().run()}
+            onClick={() => {
+              if (virtualAllSelectedRef.current) exitVirtualAllSelect();
+              editor.chain().focus().setHorizontalRule().run();
+            }}
             className={btnCls(false)}
           >
             <Minus className="w-3.5 h-3.5" />
@@ -1032,6 +1091,7 @@ export function DocMarkdownEditor({
             title={t.richLink}
             onMouseDown={(e) => e.preventDefault()}
             onClick={() => {
+              if (virtualAllSelectedRef.current) exitVirtualAllSelect();
               const cur = (editor.getAttributes('link').href as string | undefined) || '';
               setLinkDraft(cur);
               setEditingLink((v) => !v);
@@ -1060,11 +1120,13 @@ export function DocMarkdownEditor({
                 value={linkDraft}
                 onChange={(e) => setLinkDraft(e.target.value)}
                 onKeyDown={(e) => {
+                  if (isImeComposing(e)) return;
                   if (e.key === 'Enter') {
                     e.preventDefault();
                     applyLink();
                   } else if (e.key === 'Escape') {
                     e.preventDefault();
+                    e.stopPropagation();
                     setEditingLink(false);
                   }
                 }}
@@ -1209,6 +1271,30 @@ export function DocMarkdownEditor({
               clearDocFast(ed);
               return;
             }
+            if (mod && !e.shiftKey && !e.altKey && lower === 'b') {
+              e.preventDefault();
+              e.stopPropagation();
+              runFormattingCommand((c) => c.toggleBold());
+              return;
+            }
+            if (mod && !e.shiftKey && !e.altKey && lower === 'i') {
+              e.preventDefault();
+              e.stopPropagation();
+              runFormattingCommand((c) => c.toggleItalic());
+              return;
+            }
+            if (mod && !e.shiftKey && !e.altKey && lower === 'e') {
+              e.preventDefault();
+              e.stopPropagation();
+              runFormattingCommand((c) => c.toggleCode());
+              return;
+            }
+            if (mod && e.shiftKey && !e.altKey && lower === 's') {
+              e.preventDefault();
+              e.stopPropagation();
+              runFormattingCommand((c) => c.toggleStrike());
+              return;
+            }
             // Keep virtual-all active for modifier-only keys & Cmd+V/S (paste will replace all)
             if (
               e.key === 'Meta' ||
@@ -1231,6 +1317,15 @@ export function DocMarkdownEditor({
               return;
             }
           }
+        }}
+        onClick={(e) => {
+          if (!editor || editor.isDestroyed) return;
+          const target = e.target as HTMLElement | null;
+          if (!target) return;
+          if (target.closest('.ProseMirror, button, input, select, textarea, a')) return;
+          const domSel = window.getSelection();
+          if (domSel && !domSel.isCollapsed) return;
+          editor.commands.focus('end');
         }}
         className="relative flex-1 min-h-0 overflow-y-auto px-8 py-6"
       >

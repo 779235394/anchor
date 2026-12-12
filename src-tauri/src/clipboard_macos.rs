@@ -2,6 +2,7 @@
 
 use crate::clipboard_monitor::{ClipboardPayload, CLIPBOARD_WINDOW_HEIGHT, CLIPBOARD_WINDOW_LABEL};
 use crate::clipboard_store::SourceAppMeta;
+use objc2::AnyThread;
 use objc2_app_kit::{
     NSApplicationActivationOptions, NSBitmapImageFileType, NSBitmapImageRep, NSPasteboard,
     NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF, NSRunningApplication,
@@ -55,6 +56,78 @@ extern "C" {
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
     fn CFRelease(cf: *const c_void);
+}
+
+#[link(name = "ImageIO", kind = "framework")]
+extern "C" {
+    fn CGImageSourceCreateWithData(data: *const c_void, options: *const c_void) -> *const c_void;
+    fn CGImageSourceCreateImageAtIndex(
+        isrc: *const c_void,
+        index: usize,
+        options: *const c_void,
+    ) -> *const c_void;
+}
+
+/// 除 PNG/TIFF 之外额外兼容的 macOS 剪贴板图片 UTI（如浏览器复制 WebP、照片 App 复制 HEIC、截图工具复制 JPEG/GIF/BMP）
+const EXTRA_IMAGE_PASTEBOARD_UTIS: &[&str] = &[
+    "public.jpeg",
+    "public.heic",
+    "org.webmproject.webp",
+    "com.compuserve.gif",
+    "com.microsoft.bmp",
+];
+
+/// 自动释放 CoreFoundation / ImageIO 对象的 RAII 守卫
+struct CfGuard(*const c_void);
+
+impl Drop for CfGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                CFRelease(self.0);
+            }
+        }
+    }
+}
+
+/// 借助 AppKit 与原生 ImageIO 将 TIFF / JPEG / HEIC / WebP / GIF / BMP 等图片数据统一解码为 PNG 字节
+fn decode_image_data_to_png(data: &NSData) -> Option<Vec<u8>> {
+    let empty_props = NSDictionary::new();
+    if let Some(rep) = NSBitmapImageRep::imageRepWithData(data) {
+        if let Some(png_data) = unsafe {
+            rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &empty_props)
+        } {
+            let bytes = png_data.to_vec();
+            if !bytes.is_empty() {
+                return Some(bytes);
+            }
+        }
+    }
+
+    // `NSBitmapImageRep` 无法直接解析 HEIC/WebP 等现代格式时，交由 macOS 原生 ImageIO 解码首帧 CGImage
+    unsafe {
+        let cf_data = (data as *const NSData).cast::<c_void>();
+        let src = CGImageSourceCreateWithData(cf_data, ptr::null());
+        if src.is_null() {
+            return None;
+        }
+        let _src_guard = CfGuard(src);
+        let cg_img = CGImageSourceCreateImageAtIndex(src, 0, ptr::null());
+        if cg_img.is_null() {
+            return None;
+        }
+        let _img_guard = CfGuard(cg_img);
+        let rep: objc2::rc::Retained<NSBitmapImageRep> =
+            objc2::msg_send![NSBitmapImageRep::alloc(), initWithCGImage: cg_img];
+        let png_data =
+            rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &empty_props)?;
+        let bytes = png_data.to_vec();
+        if bytes.is_empty() {
+            None
+        } else {
+            Some(bytes)
+        }
+    }
 }
 
 const K_CG_HID_EVENT_TAP: u32 = 0;
@@ -234,7 +307,7 @@ fn read_system_clipboard_inner(app_handle: &AppHandle) -> ClipboardPayload {
 
     let source = capture_frontmost_app_meta(app_handle);
 
-    // 3. Image payload (PNG first, fallback to TIFF -> PNG)
+    // 3. Image payload (PNG 优先，其次回退 TIFF 及 JPEG/HEIC/WebP/GIF/BMP 经 ImageIO 转 PNG)
     unsafe {
         if let Some(png_data) = pb.dataForType(NSPasteboardTypePNG) {
             let bytes = png_data.to_vec();
@@ -246,18 +319,21 @@ fn read_system_clipboard_inner(app_handle: &AppHandle) -> ClipboardPayload {
             }
         }
         if let Some(tiff_data) = pb.dataForType(NSPasteboardTypeTIFF) {
-            if let Some(rep) = NSBitmapImageRep::imageRepWithData(&tiff_data) {
-                let empty_props = NSDictionary::new();
-                if let Some(png_data) =
-                    rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &empty_props)
-                {
-                    let bytes = png_data.to_vec();
-                    if !bytes.is_empty() {
-                        return ClipboardPayload::Image {
-                            png_bytes: bytes,
-                            source,
-                        };
-                    }
+            if let Some(bytes) = decode_image_data_to_png(&tiff_data) {
+                return ClipboardPayload::Image {
+                    png_bytes: bytes,
+                    source,
+                };
+            }
+        }
+        for uti in EXTRA_IMAGE_PASTEBOARD_UTIS {
+            let ns_uti = NSString::from_str(uti);
+            if let Some(raw_data) = pb.dataForType(&ns_uti) {
+                if let Some(bytes) = decode_image_data_to_png(&raw_data) {
+                    return ClipboardPayload::Image {
+                        png_bytes: bytes,
+                        source,
+                    };
                 }
             }
         }
@@ -425,9 +501,11 @@ pub fn toggle_clothesline_window(
     let win_c = win.clone();
     let _ = app.run_on_main_thread(move || {
         let Some(panel) = ensure_panel_on_main(&app_c, &win_c) else {
+            crate::hotkey_diag::log_event("ACTION_CB_PANEL", "ensure_panel_failed"); // [DEBUG-hk91]
             return;
         };
         if panel.is_visible() {
+            crate::hotkey_diag::log_event("ACTION_CB_PANEL", "action=hide was_vis=true"); // [DEBUG-hk91]
             panel.hide();
             let _ = app_c.emit_to(CLIPBOARD_WINDOW_LABEL, "clipboard://hidden", ());
             return;
@@ -437,6 +515,7 @@ pub fn toggle_clothesline_window(
         position_panel_top_of_cursor_screen(&panel);
         panel.order_front_regardless();
         panel.show_and_make_key();
+        crate::hotkey_diag::log_event("ACTION_CB_PANEL", "action=show was_vis=false"); // [DEBUG-hk91]
         let _ = app_c.emit_to(
             CLIPBOARD_WINDOW_LABEL,
             "clipboard://shown",

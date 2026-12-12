@@ -54,20 +54,151 @@ export interface MarkdownRenderOptions {
   addHeadingIds?: boolean;
 }
 
+export interface CodeFenceState {
+  char: '`' | '~';
+  length: number;
+  lang: string;
+}
+
+/** 解析 CommonMark 围栏代码块起始行（支持 3 个及以上反引号或波浪线，允许最多 3 空格缩进） */
+export function matchCodeFenceStart(line: string): CodeFenceState | null {
+  const m = line.match(/^[ ]{0,3}(`{3,}|~{3,})(.*)$/);
+  if (!m) return null;
+  const marker = m[1];
+  const char = marker[0] as '`' | '~';
+  const info = m[2] ?? '';
+  // CommonMark 规范：反引号围栏的 info 字符串中不能再出现反引号
+  if (char === '`' && info.includes('`')) return null;
+  const lang = info.trim().split(/\s+/)[0]?.replace(/[^a-zA-Z0-9_+#.-]/g, '') ?? '';
+  return { char, length: marker.length, lang };
+}
+
+/** 判断指定行是否为当前围栏代码块的合法关闭行（同类字符且长度不小于开围栏） */
+export function isCodeFenceClose(line: string, fence: CodeFenceState): boolean {
+  const trimmed = line.match(/^[ ]{0,3}(`{3,}|~{3,})[ \t]*$/);
+  if (!trimmed) return false;
+  const marker = trimmed[1];
+  return marker[0] === fence.char && marker.length >= fence.length;
+}
+
+/** 解析 Markdown 图片或链接括号内的目标路径：支持 `<含空格路径>` 以及尾部可选 `"标题"` */
+export function parseMarkdownImageTarget(rawTarget: string): string {
+  let cleaned = (rawTarget || '').trim();
+  if (!cleaned) return '';
+  if (cleaned.startsWith('<')) {
+    const closeIdx = cleaned.indexOf('>');
+    if (closeIdx > 0) {
+      return cleaned.slice(1, closeIdx).trim();
+    }
+  }
+  const titleIdx = cleaned.search(/\s+["']/);
+  if (titleIdx > 0) {
+    cleaned = cleaned.slice(0, titleIdx).trim();
+  }
+  return cleaned;
+}
+
+/** 解析 CommonMark 行内代码片段（支持多反引号定界与首尾对称单空格剥离），返回占位替换后的字符串 */
+function extractInlineCodeSpans(
+  raw: string,
+  onCode: (code: string) => string,
+): string {
+  let out = '';
+  let i = 0;
+  const len = raw.length;
+  while (i < len) {
+    if (raw[i] !== '`') {
+      out += raw[i];
+      i += 1;
+      continue;
+    }
+    let ticks = 0;
+    while (i + ticks < len && raw[i + ticks] === '`') {
+      ticks += 1;
+    }
+    const contentStart = i + ticks;
+    let search = contentStart;
+    let closeStart = -1;
+    while (search < len) {
+      if (raw[search] === '\n') break;
+      if (raw[search] === '`') {
+        let closeTicks = 0;
+        while (search + closeTicks < len && raw[search + closeTicks] === '`') {
+          closeTicks += 1;
+        }
+        if (closeTicks === ticks) {
+          closeStart = search;
+          break;
+        }
+        search += closeTicks;
+        continue;
+      }
+      search += 1;
+    }
+    if (closeStart < 0) {
+      out += raw.slice(i, contentStart);
+      i = contentStart;
+      continue;
+    }
+    let code = raw.slice(contentStart, closeStart);
+    if (
+      code.length >= 2 &&
+      code.startsWith(' ') &&
+      code.endsWith(' ') &&
+      /[^ ]/.test(code)
+    ) {
+      code = code.slice(1, -1);
+    }
+    out += onCode(code);
+    i = closeStart + ticks;
+  }
+  return out;
+}
+
+/** 计算字符串中某字符的最长连续出现长度 */
+function maxConsecutiveCharRun(text: string, ch: string): number {
+  let maxRun = 0;
+  let cur = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    if (text[i] === ch) {
+      cur += 1;
+      if (cur > maxRun) maxRun = cur;
+    } else {
+      cur = 0;
+    }
+  }
+  return maxRun;
+}
+
+/** 按 CommonMark 规范无损序列化行内代码（自动提升反引号数量并在边界填充单空格） */
+function serializeInlineCode(code: string): string {
+  const maxRun = maxConsecutiveCharRun(code, '`');
+  const delim = '`'.repeat(maxRun + 1);
+  const needsPad =
+    code.startsWith('`') ||
+    code.endsWith('`') ||
+    (code.length > 0 && code.startsWith(' ') && code.endsWith(' ') && /[^ ]/.test(code));
+  if (needsPad) {
+    return `${delim} ${code} ${delim}`;
+  }
+  return `${delim}${code}${delim}`;
+}
+
 function renderInlineMarkdown(raw: string, opts?: MarkdownRenderOptions): string {
-  // 1. Extract inline code spans first so inner syntax is never transformed
+  // 1. Extract inline code spans first (CommonMark multi-backtick compliant)
   const codePlaceholders: string[] = [];
-  let work = raw.replace(/`([^`\n]+)`/g, (_m, code: string) => {
+  let work = extractInlineCodeSpans(raw, (code) => {
     const idx = codePlaceholders.length;
     codePlaceholders.push(`<code>${escapeHtml(code)}</code>`);
     return `\u0000CODE${idx}\u0000`;
   });
 
-  // 1.5 Extract Markdown images ![alt](src) before links
+  // 1.5 Extract Markdown images ![alt](src) before links (supports <...> and spaces in path)
   const imgPlaceholders: string[] = [];
-  work = work.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (_m, alt: string, rawSrc: string) => {
-    const safe = sanitizeImageSrc(rawSrc);
-    if (!safe) return escapeHtml(alt || rawSrc);
+  work = work.replace(/!\[([^\]]*)\]\(([^)\n]+)\)/g, (_m, alt: string, rawTarget: string) => {
+    const parsedTarget = parseMarkdownImageTarget(rawTarget);
+    const safe = sanitizeImageSrc(parsedTarget);
+    if (!safe) return escapeHtml(alt || parsedTarget);
     const resolved = opts?.resolveImageSrc ? opts.resolveImageSrc(safe) : safe;
     const idx = imgPlaceholders.length;
     imgPlaceholders.push(
@@ -270,8 +401,8 @@ export function looksLikeMarkdown(raw: string): boolean {
   const lines = s.split('\n');
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
-    if (/^#{1,3}\s+\S/.test(line)) return true;
-    if (/^```/.test(line.trim())) return true;
+    if (/^#{1,6}\s+\S/.test(line)) return true;
+    if (matchCodeFenceStart(line)) return true;
     if (/^\s*[-*]\s+\[[ xX]\]\s+/.test(line)) return true;
     if (/^\s*[-*]\s+\S/.test(line) && lines.length > 1) return true;
     if (/^\s*\d+\.\s+\S/.test(line) && lines.length > 1) return true;
@@ -281,7 +412,7 @@ export function looksLikeMarkdown(raw: string): boolean {
       return true;
     }
   }
-  if (/!\[[^\]]*\]\([^)\s]+\)/.test(s)) return true;
+  if (/!\[[^\]]*\]\([^)\n]+\)/.test(s)) return true;
   if (/\[[^\]]+\]\(https?:\/\/[^)\s]+\)/.test(s)) return true;
   if (/\*\*[^*\n]+?\*\*/.test(s)) return true;
   return false;
@@ -308,17 +439,17 @@ export function markdownToHtml(md: string, opts?: MarkdownRenderOptions): string
       continue;
     }
 
-    // Fenced code block ```[lang]
-    if (/^```/.test(line.trim())) {
-      const lang = line.trim().slice(3).trim().replace(/[^a-zA-Z0-9_+#.-]/g, '');
+    // Fenced code block (``` or ~~~ per CommonMark)
+    const fenceStart = matchCodeFenceStart(line);
+    if (fenceStart) {
       const codeLines: string[] = [];
       i += 1;
-      while (i < lines.length && !/^```/.test(lines[i].trim())) {
+      while (i < lines.length && !isCodeFenceClose(lines[i], fenceStart)) {
         codeLines.push(lines[i]);
         i += 1;
       }
-      if (i < lines.length) i += 1; // skip closing ```
-      const cls = lang ? ` class="language-${escapeHtml(lang)}"` : '';
+      if (i < lines.length) i += 1; // skip closing fence
+      const cls = fenceStart.lang ? ` class="language-${escapeHtml(fenceStart.lang)}"` : '';
       out.push(`<pre><code${cls}>${escapeHtml(codeLines.join('\n'))}</code></pre>`);
       continue;
     }
@@ -361,10 +492,11 @@ export function markdownToHtml(md: string, opts?: MarkdownRenderOptions): string
       continue;
     }
 
-    // Standalone image line ![alt](src)
-    const imgOnlyMatch = line.trim().match(/^!\[([^\]]*)\]\(([^)\s]+)\)$/);
+    // Standalone image line ![alt](src) (supports <...> and spaces in path)
+    const imgOnlyMatch = line.trim().match(/^!\[([^\]]*)\]\(([^)\n]+)\)$/);
     if (imgOnlyMatch) {
-      const safe = sanitizeImageSrc(imgOnlyMatch[2]);
+      const parsedTarget = parseMarkdownImageTarget(imgOnlyMatch[2]);
+      const safe = sanitizeImageSrc(parsedTarget);
       if (safe) {
         const resolved = opts?.resolveImageSrc ? opts.resolveImageSrc(safe) : safe;
         out.push(
@@ -375,14 +507,22 @@ export function markdownToHtml(md: string, opts?: MarkdownRenderOptions): string
       }
     }
 
-    // Heading (#, ##, ###；允许空标题如 "## " 正常推进索引，避免死循环)
-    const headingMatch = line.match(/^(#{1,3})(?:\s+(.*))?$/);
+    // Heading (# ~ ######；仅非空标题分配并递增 doc-heading-N，与 extractToc 严格 1:1 对齐)
+    const headingMatch = line.match(/^(#{1,6})(?:\s+(.*))?$/);
     if (headingMatch && (headingMatch[2] !== undefined || line.trim() === headingMatch[1])) {
       const level = headingMatch[1].length;
-      const idAttr = opts?.addHeadingIds ? ` id="doc-heading-${headingIdx}"` : '';
-      headingIdx += 1;
-      const headingText = (headingMatch[2] ?? '').trim();
-      out.push(`<h${level}${idAttr}>${renderInlineMarkdown(headingText, opts)}</h${level}>`);
+      const headingRaw = (headingMatch[2] ?? '').replace(/\s+#+\s*$/, '').trim();
+      const headingPlain = headingRaw
+        .replace(/`([^`]+)`/g, '$1')
+        .replace(/\*\*([^*]+)\*\*/g, '$1')
+        .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+        .trim();
+      let idAttr = '';
+      if (opts?.addHeadingIds && headingPlain.length > 0) {
+        idAttr = ` id="doc-heading-${headingIdx}"`;
+        headingIdx += 1;
+      }
+      out.push(`<h${level}${idAttr}>${renderInlineMarkdown(headingRaw, opts)}</h${level}>`);
       i += 1;
       continue;
     }
@@ -414,8 +554,8 @@ export function markdownToHtml(md: string, opts?: MarkdownRenderOptions): string
     while (
       i < lines.length &&
       lines[i].trim() !== '' &&
-      !/^```/.test(lines[i].trim()) &&
-      !/^(#{1,3})(?:\s+|$)/.test(lines[i]) &&
+      !matchCodeFenceStart(lines[i]) &&
+      !/^(#{1,6})(?:\s+|$)/.test(lines[i]) &&
       !/^>\s?/.test(lines[i]) &&
       !matchListLine(lines[i]) &&
       !isHorizontalRuleLine(lines[i]) &&
@@ -440,7 +580,9 @@ function serializeImageNode(node: RichTextNode): string {
   const src = mdSrc || (typeof node.attrs?.src === 'string' ? node.attrs.src.trim() : '');
   const alt = typeof node.attrs?.alt === 'string' ? node.attrs.alt : '';
   if (!src) return '';
-  return `![${alt}](${src})`;
+  // 含空白字符的路径按 CommonMark 尖括号语法包裹，确保往返解析无损
+  const formattedSrc = /\s/.test(src) ? `<${src}>` : src;
+  return `![${alt}](${formattedSrc})`;
 }
 
 function serializeInlineNodes(nodes: RichTextNode[] | undefined): string {
@@ -455,7 +597,7 @@ function serializeInlineNodes(nodes: RichTextNode[] | undefined): string {
       const hasCode = marks.some((m) => m.type === 'code');
 
       if (hasCode) {
-        text = `\`${text.replace(/`/g, '')}\``;
+        text = serializeInlineCode(text);
       } else {
         for (const m of marks) {
           if (m.type === 'bold') text = `**${text}**`;
@@ -488,7 +630,7 @@ function serializeBlocks(nodes: RichTextNode[] | undefined, indent = ''): string
         break;
       }
       case 'heading': {
-        const level = Math.min(3, Math.max(1, Number(node.attrs?.level) || 2));
+        const level = Math.min(6, Math.max(1, Number(node.attrs?.level) || 2));
         const hashes = '#'.repeat(level);
         blocks.push(`${indent}${hashes} ${serializeInlineNodes(node.content)}`);
         break;
@@ -506,7 +648,9 @@ function serializeBlocks(nodes: RichTextNode[] | undefined, indent = ''): string
         const lang =
           typeof node.attrs?.language === 'string' ? node.attrs.language.trim() : '';
         const code = (node.content ?? []).map((c) => c.text ?? '').join('');
-        blocks.push(`${indent}\`\`\`${lang}\n${code}\n${indent}\`\`\``);
+        const fenceLen = Math.max(3, maxConsecutiveCharRun(code, '`') + 1);
+        const fence = '`'.repeat(fenceLen);
+        blocks.push(`${indent}${fence}${lang}\n${code}\n${indent}${fence}`);
         break;
       }
       case 'image': {
@@ -779,16 +923,22 @@ export function tiptapSliceToPlainText(
  */
 export function markdownToPlainText(md: string): string {
   if (!md) return '';
-  return md
-    .replace(/\r\n?/g, '\n')
-    .replace(/```[\s\S]*?```/g, (m) => m.replace(/```/g, '').trim())
-    .replace(/`([^`\n]+)`/g, '$1')
+  const stripped = extractInlineCodeSpans(
+    md
+      .replace(/\r\n?/g, '\n')
+      .replace(/```[^\n]*\n?([\s\S]*?)```/g, (_m, inner: string) => inner.trim())
+      .replace(/~~~[^\n]*\n?([\s\S]*?)~~~/g, (_m, inner: string) => inner.trim()),
+    (code) => code,
+  );
+  return stripped
+    // 先剥离图片语法再剥离链接，避免残留孤立叹号 `!`
+    .replace(/!\[([^\]]*)\]\([^)\n]+\)/g, '$1')
     .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, '$1')
     .replace(/\*\*([^*\n]+?)\*\*/g, '$1')
     .replace(/==([^=\n]+?)==/g, '$1')
     .replace(/~~([^~\n]+?)~~/g, '$1')
     .replace(/(^|[^*])\*([^*\n]+?)\*(?!\*)/g, '$1$2')
-    .replace(/^\s*#{1,3}\s+/gm, '')
+    .replace(/^\s*#{1,6}\s+/gm, '')
     .replace(/^\s*>\s?/gm, '')
     .replace(/^\s*[-*]\s+\[[ xX]\]\s*/gm, '')
     .replace(/^\s*[-*]\s+/gm, '')
@@ -798,22 +948,54 @@ export function markdownToPlainText(md: string): string {
 }
 
 /**
+ * 统计 Markdown 正文中的复选框总数与已完成数（严格跳过围栏代码块，供看板卡片与桌面便签复用）
+ */
+export function countMarkdownChecklist(md: string): { done: number; total: number } {
+  if (!md) return { done: 0, total: 0 };
+  const lines = md.replace(/\r\n?/g, '\n').split('\n');
+  let fence: CodeFenceState | null = null;
+  let total = 0;
+  let done = 0;
+  for (const line of lines) {
+    if (fence) {
+      if (isCodeFenceClose(line, fence)) fence = null;
+      continue;
+    }
+    const start = matchCodeFenceStart(line);
+    if (start) {
+      fence = start;
+      continue;
+    }
+    const m = line.match(/^\s*[-*]\s+\[([ xX])\](?:\s+.*|\s*)$/);
+    if (m) {
+      total += 1;
+      if (m[1].toLowerCase() === 'x') done += 1;
+    }
+  }
+  return { done, total };
+}
+
+/**
  * Toggles the N-th (0-based) Markdown task list checkbox (`- [ ]` <-> `- [x]`) in place,
  * skipping lines inside fenced code blocks to stay aligned with `markdownToHtml`.
  */
 export function toggleMarkdownTaskItem(md: string, targetIndex: number): string {
   if (targetIndex < 0 || !md) return md;
   let seen = 0;
-  let inFence = false;
+  let fence: CodeFenceState | null = null;
   return md
     .replace(/\r\n?/g, '\n')
     .split('\n')
     .map((line) => {
-      if (/^\s*(```|~~~)/.test(line)) {
-        inFence = !inFence;
+      if (fence) {
+        if (isCodeFenceClose(line, fence)) fence = null;
         return line;
       }
-      if (inFence) return line;
+      const start = matchCodeFenceStart(line);
+      if (start) {
+        fence = start;
+        return line;
+      }
       const m = line.match(/^(\s*[-*]\s+\[)([ xX])(\](?:\s+.*|\s*))$/);
       if (!m) return line;
       if (seen === targetIndex) {

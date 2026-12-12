@@ -6,6 +6,7 @@ mod clipboard_store;
 mod clipboard_win;
 mod docs;
 mod git_sync;
+mod hotkey_diag; // [DEBUG-hk91]
 mod mobile_server;
 mod mobile_tunnel;
 mod ocr;
@@ -34,11 +35,11 @@ use permissions::MacosPermissionsStatus;
 use screenshot::{
     close_all_pin_windows, close_pin_window, complete_screenshot_copy, copy_pin_image,
     copy_screenshot_color, copy_screenshot_text, destroy_screenshot_overlay_window,
-    ensure_screenshot_overlay_window, hide_screenshot_overlay, pin_clipboard_image_blocking,
-    pin_id_from_label, pin_screenshot_blocking, reveal_screenshot_overlay,
-    save_pin_image_blocking, save_screenshot_file_blocking, set_pin_opacity,
-    start_screenshot_blocking, LogicalRect, ScreenPinMeta, ScreenshotMonitorSession,
-    ScreenshotRuntime, SCREENSHOT_OVERLAY_LABEL,
+    ensure_screenshot_overlay_window, handle_pin_context_menu_event, hide_screenshot_overlay,
+    pin_clipboard_image_blocking, pin_id_from_label, pin_screenshot_blocking,
+    reveal_screenshot_overlay, save_pin_image_blocking, save_screenshot_file_blocking,
+    set_pin_opacity, show_pin_context_menu, start_screenshot_blocking, LogicalRect, ScreenPinMeta,
+    ScreenshotMonitorSession, ScreenshotRuntime, SCREENSHOT_OVERLAY_LABEL,
 };
 use translate::{
     open_os_language_settings, LocalRouteCheckResult, MacosDownloadResult, NativeTranslateResult,
@@ -92,17 +93,16 @@ use tray::{setup_tray, update_tray_badge, update_tray_mobile_status};
 use watcher::{start_watcher, WatcherState};
 
 struct ExitFlushSession {
-    request_id: String,
     expected_windows: HashSet<String>,
     acked_windows: HashSet<String>,
     done_tx: Option<mpsc::Sender<()>>,
 }
 
-/// 退出前刷盘协调器：在托盘退出或主窗真正关闭前协调主窗口与全部桌面便签窗口落盘内存草稿
+/// 退出前与动作前刷盘协调器：支持多会话并发确认，协调主窗口与全部桌面便签窗口落盘内存草稿
 struct ExitFlushCoordinator {
     exiting: AtomicBool,
     seq: AtomicU64,
-    active: Mutex<Option<ExitFlushSession>>,
+    sessions: Mutex<std::collections::HashMap<String, ExitFlushSession>>,
 }
 
 impl ExitFlushCoordinator {
@@ -110,29 +110,109 @@ impl ExitFlushCoordinator {
         Self {
             exiting: AtomicBool::new(false),
             seq: AtomicU64::new(1),
-            active: Mutex::new(None),
+            sessions: Mutex::new(std::collections::HashMap::new()),
         }
     }
 
     fn acknowledge(&self, request_id: &str, window_label: &str) {
-        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(session) = guard.as_mut() else {
-            return;
-        };
-        if session.request_id != request_id {
-            return;
-        }
-        session.acked_windows.insert(window_label.to_string());
-        if session
-            .expected_windows
-            .iter()
-            .all(|w| session.acked_windows.contains(w))
-        {
-            if let Some(tx) = session.done_tx.take() {
-                let _ = tx.send(());
+        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let finished = {
+            let Some(session) = guard.get_mut(request_id) else {
+                return;
+            };
+            session.acked_windows.insert(window_label.to_string());
+            if session
+                .expected_windows
+                .iter()
+                .all(|w| session.acked_windows.contains(w))
+            {
+                if let Some(tx) = session.done_tx.take() {
+                    let _ = tx.send(());
+                }
+                true
+            } else {
+                false
             }
+        };
+        if finished {
+            guard.remove(request_id);
         }
     }
+
+    /// 注册一次跨窗口刷盘会话，返回会话编号与完成通知接收端
+    fn begin_session(
+        &self,
+        prefix: &str,
+        expected_windows: HashSet<String>,
+    ) -> (String, mpsc::Receiver<()>) {
+        let request_id = format!("{prefix}-{}", self.seq.fetch_add(1, Ordering::Relaxed));
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(
+            request_id.clone(),
+            ExitFlushSession {
+                expected_windows,
+                acked_windows: HashSet::new(),
+                done_tx: Some(done_tx),
+            },
+        );
+        (request_id, done_rx)
+    }
+
+    /// 清理超时或已结束的会话，防止残留占用内存
+    fn remove_session(&self, request_id: &str) {
+        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(request_id);
+    }
+}
+
+/// 同步协调目标窗口（可选主窗口 + 全部已打开桌面便签窗）落盘内存草稿并刷新便签窗口几何（阻塞至全部确认或硬超时）
+pub(crate) fn flush_windows_blocking(app: &AppHandle, include_main: bool, timeout_ms: u64) {
+    if let Some(sticky) = app.try_state::<StickyState>() {
+        sticky.flush_bounds_now();
+    }
+    let Some(coord) = app.try_state::<Arc<ExitFlushCoordinator>>() else {
+        return;
+    };
+
+    let mut targets: HashSet<String> = HashSet::new();
+    if include_main && app.get_webview_window("main").is_some() {
+        targets.insert("main".to_string());
+    }
+    for (label, _) in app.webview_windows() {
+        if sticky_id_from_label(&label).is_some() {
+            targets.insert(label);
+        }
+    }
+    if targets.is_empty() {
+        return;
+    }
+
+    let (request_id, done_rx) = coord.begin_session("flush", targets.clone());
+    for label in &targets {
+        let _ = app.emit_to(
+            label.as_str(),
+            "workspace://flush-before-exit",
+            request_id.clone(),
+        );
+    }
+    let _ = done_rx.recv_timeout(Duration::from_millis(timeout_ms));
+    coord.remove_session(&request_id);
+    if let Some(sticky) = app.try_state::<StickyState>() {
+        sticky.flush_bounds_now();
+    }
+}
+
+/// 供前端在重启更新或权限重置前显式触发跨窗口草稿落盘（不退出进程）
+#[tauri::command]
+async fn flush_all_windows_cmd(app: AppHandle, include_main: Option<bool>) -> Result<(), String> {
+    let want_main = include_main.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        flush_windows_blocking(&app, want_main, 1200);
+    })
+    .await
+    .map_err(|e| format!("Failed to flush windows: {e}"))?;
+    Ok(())
 }
 
 /// 发起优雅退出：先同步刷盘便签几何并通知主窗口与已开便签窗口刷盘（带 1500ms 硬超时防卡死），完成后再停服退出
@@ -173,17 +253,7 @@ pub fn request_graceful_exit(app: &AppHandle) {
         return;
     }
 
-    let request_id = format!("exit-{}", coord.seq.fetch_add(1, Ordering::Relaxed));
-    let (done_tx, done_rx) = mpsc::channel::<()>();
-    {
-        let mut guard = coord.active.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = Some(ExitFlushSession {
-            request_id: request_id.clone(),
-            expected_windows: targets.clone(),
-            acked_windows: HashSet::new(),
-            done_tx: Some(done_tx),
-        });
-    }
+    let (request_id, done_rx) = coord.begin_session("exit", targets.clone());
 
     for label in &targets {
         let _ = app.emit_to(label.as_str(), "workspace://flush-before-exit", request_id.clone());
@@ -192,6 +262,9 @@ pub fn request_graceful_exit(app: &AppHandle) {
     let app_handle = app.clone();
     std::thread::spawn(move || {
         let _ = done_rx.recv_timeout(Duration::from_millis(1500));
+        if let Some(c) = app_handle.try_state::<Arc<ExitFlushCoordinator>>() {
+            c.remove_session(&request_id);
+        }
         if let Some(sticky) = app_handle.try_state::<StickyState>() {
             sticky.flush_bounds_now();
         }
@@ -263,11 +336,14 @@ fn save_app_config_cmd(
     }
     config.data_dir = config.active_data_dir().to_string_lossy().to_string();
     save_app_config(&state.config_path, &config)?;
-    let prev_spec = {
+    let (prev_spec, prefs_changed) = {
         let mut guard = state.config.lock().unwrap();
         let prev = read_shortcuts_spec(&guard);
+        let changed = guard.theme != config.theme
+            || guard.accent != config.accent
+            || guard.lang != config.lang;
         *guard = config.clone();
-        prev
+        (prev, changed)
     };
     let next_spec = read_shortcuts_spec(&config);
     sync_prewarmed_hidden_windows(&app, &prev_spec, &next_spec);
@@ -291,6 +367,13 @@ fn save_app_config_cmd(
             "screenshotTranslateTargetLang": config.screenshot_translate_target_lang,
         }),
     );
+    if prefs_changed {
+        if let Some(mobile) = app.try_state::<MobileServerState>() {
+            if mobile.is_running() {
+                mobile.broadcast_external_change("prefs");
+            }
+        }
+    }
     Ok(config)
 }
 
@@ -646,6 +729,23 @@ fn sync_prewarmed_hidden_windows(
     prev: &GlobalShortcutsSpec,
     next: &GlobalShortcutsSpec,
 ) {
+    if prev.quick_capture.1 != next.quick_capture.1
+        || prev.clipboard.1 != next.clipboard.1
+        || prev.screenshot.1 != next.screenshot.1
+    {
+        hotkey_diag::log_event(
+            "PREWARM_SYNC",
+            &format!(
+                "qc={}->{} cb={}->{} ss={}->{}",
+                prev.quick_capture.1,
+                next.quick_capture.1,
+                prev.clipboard.1,
+                next.clipboard.1,
+                prev.screenshot.1,
+                next.screenshot.1
+            ),
+        ); // [DEBUG-hk91]
+    }
     if prev.quick_capture.1 != next.quick_capture.1 {
         sync_single_prewarmed_window(
             app,
@@ -713,11 +813,18 @@ fn read_shortcuts_spec(cfg: &AppConfig) -> GlobalShortcutsSpec {
     }
 }
 
+/// 非阻塞读取当前配置中的四组全局快捷键规格，供 [DEBUG-hk91] 托盘诊断快照只读查询（锁忙时返回 None 避免阻塞主线程）
+pub(crate) fn current_shortcuts_spec(app: &AppHandle) -> Option<GlobalShortcutsSpec> {
+    app.try_state::<AppRuntime>()
+        .and_then(|rt| rt.config.try_lock().ok().map(|cfg| read_shortcuts_spec(&cfg)))
+}
+
 pub fn trigger_clipboard_from_shortcut(app: &AppHandle) {
     let app_handle = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         if let Some(cb) = app_handle.try_state::<Arc<ClipboardRuntime>>() {
             if let Err(err) = cb.toggle_window(&app_handle) {
+                hotkey_diag::log_event("ACTION_CLIPBOARD_ERR", &err); // [DEBUG-hk91]
                 eprintln!("[Anchor] Failed to toggle clipboard clothesline: {err}");
             }
         }
@@ -728,6 +835,7 @@ pub fn trigger_screenshot_from_shortcut(app: &AppHandle) {
     let app_handle = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         if let Err(err) = start_screenshot_blocking(&app_handle) {
+            hotkey_diag::log_event("ACTION_SCREENSHOT_ERR", &err); // [DEBUG-hk91]
             eprintln!("[Anchor] Failed to start area screenshot: {err}");
         }
     });
@@ -967,6 +1075,21 @@ async fn save_pin_image_cmd(app: AppHandle, pin_id: String) -> Result<Option<Str
         .map_err(|e| format!("Failed to save pin image: {e}"))?
 }
 
+/// 异步在屏幕贴图窗口上弹出原生系统右键菜单
+#[tauri::command]
+async fn show_pin_context_menu_cmd(
+    app: AppHandle,
+    pin_id: String,
+    opacity: f64,
+    lang: String,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        show_pin_context_menu(&app, &pin_id, opacity, &lang)
+    })
+    .await
+    .map_err(|e| format!("Failed to show pin context menu: {e}"))?
+}
+
 // ================= CLIPBOARD CLOTHESLINE & PERMISSION COMMANDS =================
 
 #[tauri::command]
@@ -1142,9 +1265,15 @@ fn open_macos_privacy_settings_cmd(app: AppHandle, kind: String) -> Result<(), S
     permissions::open_privacy_settings(&app, &kind)
 }
 
+/// 异步重置 macOS 指定 TCC 权限：执行前先跨窗口刷盘全部便签与主窗草稿，防止重置屏幕录制权限被系统强杀导致丢稿
 #[tauri::command]
-fn reset_macos_permission_cmd(kind: String) -> Result<(), String> {
-    permissions::reset_macos_permission(&kind)
+async fn reset_macos_permission_cmd(app: AppHandle, kind: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        flush_windows_blocking(&app, true, 1200);
+        permissions::reset_macos_permission(&kind)
+    })
+    .await
+    .map_err(|e| format!("Failed to reset macOS permission: {e}"))?
 }
 
 #[tauri::command]
@@ -1630,6 +1759,39 @@ async fn import_doc_paths_cmd(
     .map_err(|e| format!("Failed to import doc paths: {e}"))?
 }
 
+/// 通过系统原生保存对话框导出全量 JSON 备份文件；用户取消时返回 None
+#[tauri::command]
+async fn export_json_backup_cmd(
+    app: AppHandle,
+    default_name: String,
+    content: String,
+) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let trimmed = default_name.trim();
+        let file_name = if trimmed.is_empty() {
+            "anchor-backup.json".to_string()
+        } else if trimmed.to_lowercase().ends_with(".json") {
+            trimmed.to_string()
+        } else {
+            format!("{trimmed}.json")
+        };
+        let picked = app
+            .dialog()
+            .file()
+            .set_file_name(&file_name)
+            .add_filter("JSON", &["json"])
+            .blocking_save_file();
+        let Some(dest) = picked else {
+            return Ok(None);
+        };
+        let dest_path = PathBuf::from(dest.to_string());
+        storage::atomic_write_text(&dest_path, &content)?;
+        Ok(Some(dest_path.to_string_lossy().to_string()))
+    })
+    .await
+    .map_err(|e| format!("Failed to export JSON backup: {e}"))?
+}
+
 #[tauri::command]
 async fn export_doc_file_cmd(
     app: AppHandle,
@@ -2048,8 +2210,14 @@ pub fn create_and_open_sticky_from_tray(app: &AppHandle) {
     // `WebviewWindowBuilder::build()` when invoked from tray menus or global shortcuts.
     let app_handle = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        if let Err(err) = open_new_draft_sticky_window(&app_handle, Some("yellow"), None) {
-            eprintln!("[Anchor] Failed to create sticky window from tray/shortcut: {err}");
+        match open_new_draft_sticky_window(&app_handle, Some("yellow"), None) {
+            Ok(id) => {
+                hotkey_diag::log_event("ACTION_STICKY_OK", &format!("id={id}")); // [DEBUG-hk91]
+            }
+            Err(err) => {
+                hotkey_diag::log_event("ACTION_STICKY_ERR", &err); // [DEBUG-hk91]
+                eprintln!("[Anchor] Failed to create sticky window from tray/shortcut: {err}");
+            }
         }
     });
 }
@@ -2260,6 +2428,9 @@ pub fn run() {
     let builder = builder.plugin(tauri_nspanel::init());
 
     builder
+        .on_menu_event(|app, event| {
+            let _ = handle_pin_context_menu_event(app, event.id.as_ref());
+        })
         .setup(|app| {
             let config_dir = app
                 .path()
@@ -2372,6 +2543,10 @@ pub fn run() {
                 app.manage(tray_state);
             }
 
+            // [DEBUG-hk91] 初始化轻量快捷键诊断日志并安装 macOS 系统生命周期观察者
+            hotkey_diag::init(&base_cache_dir, &initial_shortcuts);
+            hotkey_diag::install_macos_observers();
+
             // 启动后延迟 1.5s 按配置开关条件预热隐藏浮窗（未开启功能不占用 WebView 内存），
             // 同步启动剪贴板后台监听并注册 4 组全局快捷键
             schedule_conditional_prewarm(app.handle().clone());
@@ -2381,6 +2556,7 @@ pub fn run() {
                 &GlobalShortcutsSpec::default(),
                 &initial_shortcuts,
             ) {
+                hotkey_diag::log_event("BOOT_SHORTCUT_WARN", &err); // [DEBUG-hk91]
                 eprintln!("[Anchor] Global shortcut registration warning: {err}");
             }
 
@@ -2455,6 +2631,7 @@ pub fn run() {
                     .unwrap_or(true);
                 if should_hide {
                     api.prevent_close();
+                    hotkey_diag::log_event("WINDOW_MAIN", "hide_to_tray"); // [DEBUG-hk91]
                     let _ = window.hide();
                 } else {
                     api.prevent_close();
@@ -2474,6 +2651,8 @@ pub fn run() {
             save_shard_cmd,
             append_quick_capture_item_cmd,
             confirm_flush_before_exit_cmd,
+            flush_all_windows_cmd,
+            export_json_backup_cmd,
             export_markdown_report_cmd,
             list_snapshots_cmd,
             restore_snapshot_cmd,
@@ -2521,6 +2700,7 @@ pub fn run() {
             close_all_pin_windows_cmd,
             copy_pin_image_cmd,
             save_pin_image_cmd,
+            show_pin_context_menu_cmd,
             ocr_screenshot_region_cmd,
             copy_screenshot_text_cmd,
             get_translation_engine_info_cmd,
@@ -2593,6 +2773,7 @@ pub fn run() {
                     }
                 }
                 tauri::RunEvent::Exit => {
+                    hotkey_diag::log_event("APP_LIFECYCLE", "exit"); // [DEBUG-hk91]
                     if let Some(sticky) = app_handle.try_state::<StickyState>() {
                         sticky.flush_bounds_now();
                     }
@@ -2608,6 +2789,7 @@ pub fn run() {
                 }
                 #[cfg(target_os = "macos")]
                 tauri::RunEvent::Reopen { .. } => {
+                    hotkey_diag::log_event("APP_LIFECYCLE", "reopen"); // [DEBUG-hk91]
                     tray::show_main_window(app_handle);
                 }
                 _ => {}

@@ -21,6 +21,7 @@ import {
   STICKY_OPACITY_PRESETS,
 } from '@/domain/stickies';
 import { getDict } from '@/i18n';
+import { clipboardApi } from '@/services/clipboard';
 import { isMacPlatform, isTauriRuntime, storageApi } from '@/services/storage';
 import { RichTextEditor, type RichTextEditorHandle } from '@/components/RichTextEditor';
 
@@ -56,10 +57,12 @@ export function StickyNoteWindow({
   const [colorOpen, setColorOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [closeBlockedByError, setCloseBlockedByError] = useState(false);
 
   const stickyRef = useRef<StickyNote | null>(null);
   const contentRef = useRef<string>('');
   const dirtyRef = useRef(false);
+  const editSeqRef = useRef(0);
   const persistedRef = useRef(!draft);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const bodyEditorRef = useRef<RichTextEditorHandle | null>(null);
@@ -88,14 +91,15 @@ export function StickyNoteWindow({
     root.lang = cfg.lang === 'en' ? 'en' : 'zh-CN';
   }, []);
 
-  /** 将当前便签内存内容持久化到 `stickies.json`；失败时保留脏标记并提示重试 */
-  const persistNow = useCallback(async (override?: Partial<StickyNote>) => {
+  /** 将当前便签内存内容持久化到 `stickies.json`；使用单调编辑序号防并发误清脏标记，返回是否成功落盘 */
+  const persistNow = useCallback(async (override?: Partial<StickyNote>): Promise<boolean> => {
     if (saveTimerRef.current) {
       clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
     }
     const base = stickyRef.current;
-    if (!base) return;
+    if (!base) return true;
+    const writeSeq = editSeqRef.current;
     const next: StickyNote = {
       ...base,
       title: '',
@@ -111,32 +115,46 @@ export function StickyNoteWindow({
 
     // Never persist a brand-new empty draft until the user writes actual content
     if (!isDeleting && empty && !persistedRef.current) {
-      dirtyRef.current = false;
+      if (writeSeq === editSeqRef.current) {
+        dirtyRef.current = false;
+      }
       setSaveError(false);
+      setCloseBlockedByError(false);
       setSaving(false);
-      return;
+      return true;
     }
 
     setSaving(true);
     try {
       await storageApi.upsertSticky(next);
       persistedRef.current = true;
-      dirtyRef.current = false;
+      // 仅当写盘期间无更新输入时才清除脏标记，避免并发输入被旧写盘回报误清
+      if (writeSeq === editSeqRef.current) {
+        dirtyRef.current = false;
+      }
       setSaveError(false);
+      setCloseBlockedByError(false);
+      return true;
     } catch (err) {
       dirtyRef.current = true;
       setSaveError(true);
       console.error('[Anchor][Sticky] Failed to persist sticky:', err);
+      return false;
     } finally {
-      setSaving(false);
+      if (writeSeq === editSeqRef.current) {
+        setSaving(false);
+      }
     }
   }, []);
 
+  /** 节流调度自动保存并递增编辑版本号 */
   const scheduleSave = useCallback(() => {
+    editSeqRef.current += 1;
     dirtyRef.current = true;
     setSaving(true);
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
     saveTimerRef.current = setTimeout(() => {
+      saveTimerRef.current = null;
       void persistNow();
     }, 300);
   }, [persistNow]);
@@ -145,6 +163,7 @@ export function StickyNoteWindow({
   useEffect(() => {
     let active = true;
     let unlistenStickies: (() => void) | null = null;
+    let unlistenPrefs: (() => void) | null = null;
 
     const boot = async () => {
       try {
@@ -211,6 +230,16 @@ export function StickyNoteWindow({
           setContent(mergedContent);
         }
       });
+
+      unlistenPrefs = await clipboardApi.onPrefsChanged((prefs) => {
+        if (!active) return;
+        setConfig((prev) => {
+          if (!prev) return prev;
+          const next = { ...prev, theme: prefs.theme, accent: prefs.accent, lang: prefs.lang };
+          applyTheme(next);
+          return next;
+        });
+      });
     };
 
     void boot();
@@ -219,6 +248,7 @@ export function StickyNoteWindow({
       active = false;
       if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
       if (unlistenStickies) unlistenStickies();
+      if (unlistenPrefs) unlistenPrefs();
     };
   }, [stickyId, draft, initialColor, applyTheme]);
 
@@ -262,33 +292,60 @@ export function StickyNoteWindow({
     };
   }, [persistNow, stickyId]);
 
+  /** 关闭便签窗：存在未落盘修改时先尝试保存；若保存失败则阻断静默关闭并提示重试或显式放弃 */
   const handleCloseWindow = useCallback(async () => {
     const emptyNow = isStickyEmpty({ title: '', content: contentRef.current });
-    if (dirtyRef.current && (!emptyNow || persistedRef.current)) {
-      await persistNow();
+    const hasPending = dirtyRef.current || saveTimerRef.current !== null || saveError;
+    if (hasPending && (!emptyNow || persistedRef.current)) {
+      const ok = await persistNow();
+      if (!ok) {
+        setCloseBlockedByError(true);
+        return;
+      }
     }
     await storageApi.closeStickyWindow(stickyId);
-  }, [persistNow, stickyId]);
+  }, [persistNow, saveError, stickyId]);
+
+  /** 放弃未保存修改并强制关闭便签窗 */
+  const handleForceDiscardAndClose = useCallback(async () => {
+    if (saveTimerRef.current) {
+      clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    dirtyRef.current = false;
+    setCloseBlockedByError(false);
+    await storageApi.closeStickyWindow(stickyId);
+  }, [stickyId]);
 
   const handleCreateSibling = useCallback(async () => {
     const emptyNow = isStickyEmpty({ title: '', content: contentRef.current });
-    if (dirtyRef.current && (!emptyNow || persistedRef.current)) {
+    if ((dirtyRef.current || saveTimerRef.current !== null) && (!emptyNow || persistedRef.current)) {
       await persistNow();
     }
     await storageApi.openNewDraftSticky(stickyRef.current?.color ?? 'yellow', stickyId);
   }, [persistNow, stickyId]);
 
+  /** 切换置顶状态：已落盘或非空便签走 upsert 一次同步窗口置顶；未落盘空白草稿仍显式通知原生窗口切换置顶 */
   const handleTogglePin = useCallback(async () => {
     const cur = stickyRef.current;
     if (!cur) return;
     const nextPinned = !cur.pinned;
+    editSeqRef.current += 1;
+    const willSkipDisk = !persistedRef.current && isStickyEmpty({ title: '', content: contentRef.current });
     await persistNow({ pinned: nextPinned });
-    await storageApi.setStickyPinned(stickyId, nextPinned);
+    if (willSkipDisk) {
+      try {
+        await storageApi.setStickyPinned(stickyId, nextPinned);
+      } catch (err) {
+        console.error('[Anchor][Sticky] Failed to pin draft sticky:', err);
+      }
+    }
   }, [persistNow, stickyId]);
 
   const handleSelectColor = useCallback(
     async (color: StickyColor) => {
       setColorOpen(false);
+      editSeqRef.current += 1;
       await persistNow({ color });
     },
     [persistNow],
@@ -297,22 +354,24 @@ export function StickyNoteWindow({
   const handleToggleAutoOpen = useCallback(async () => {
     const cur = stickyRef.current;
     if (!cur) return;
+    editSeqRef.current += 1;
     await persistNow({ autoOpen: !cur.autoOpen });
   }, [persistNow]);
 
   // Flush pending edits on blur / unload & handle in-window sticky shortcuts
   useEffect(() => {
     const onBlur = () => {
-      if (dirtyRef.current) void persistNow();
+      if (dirtyRef.current || saveTimerRef.current !== null) void persistNow();
     };
     const onUnload = () => {
-      if (dirtyRef.current) void persistNow();
+      if (dirtyRef.current || saveTimerRef.current !== null) void persistNow();
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setColorOpen(false);
         setMenuOpen(false);
         setConfirmDelete(false);
+        setCloseBlockedByError(false);
         return;
       }
       if (!(e.metaKey || e.ctrlKey)) return;
@@ -367,6 +426,7 @@ export function StickyNoteWindow({
     await storageApi.setStickyOpacity(stickyId, val);
   };
 
+  /** 删除当前便签：捕获写盘异常并保留错误提示，防止未捕获拒绝 */
   const handleDelete = async () => {
     const cur = stickyRef.current;
     if (!cur) return;
@@ -374,17 +434,26 @@ export function StickyNoteWindow({
       clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
     }
-    dirtyRef.current = false;
     if (!persistedRef.current) {
+      dirtyRef.current = false;
       await storageApi.closeStickyWindow(stickyId);
       return;
     }
     const now = Date.now();
-    await storageApi.upsertSticky({
-      ...cur,
-      deletedAt: now,
-      updatedAt: now,
-    });
+    try {
+      await storageApi.upsertSticky({
+        ...cur,
+        deletedAt: now,
+        updatedAt: now,
+      });
+      dirtyRef.current = false;
+      setSaveError(false);
+    } catch (err) {
+      setSaveError(true);
+      setConfirmDelete(false);
+      setMenuOpen(false);
+      console.error('[Anchor][Sticky] Failed to delete sticky:', err);
+    }
   };
 
   const checklistStats = useMemo(() => getStickyChecklistStats(content), [content]);
@@ -688,6 +757,50 @@ export function StickyNoteWindow({
           />
         </div>
       </div>
+
+      {/* 保存失败阻止静默关窗的提示条：允许重试或显式放弃修改并关闭 */}
+      {closeBlockedByError && (
+        <div
+          className="px-3 py-2 shrink-0 flex flex-col gap-1.5 text-[11.5px]"
+          style={{
+            background: 'var(--status-red-soft)',
+            borderTop: '1px solid var(--status-red-line)',
+            color: 'var(--status-red)',
+          }}
+        >
+          <div className="font-medium">
+            {lang === 'zh'
+              ? '保存失败，已阻止关闭以防丢失内容'
+              : 'Save failed — close blocked to avoid data loss'}
+          </div>
+          <div className="flex items-center justify-end gap-1.5">
+            <button
+              type="button"
+              onClick={() => setCloseBlockedByError(false)}
+              className="px-2 py-0.5 rounded-[6px] text-[11px]"
+              style={{ background: 'var(--bg-card)', color: 'var(--text-2)' }}
+            >
+              {t.cancel}
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleForceDiscardAndClose()}
+              className="px-2 py-0.5 rounded-[6px] text-[11px] font-medium"
+              style={{ background: 'var(--bg-card)', color: 'var(--status-red)' }}
+            >
+              {lang === 'zh' ? '放弃并关闭' : 'Discard & Close'}
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleCloseWindow()}
+              className="px-2 py-0.5 rounded-[6px] text-[11px] font-medium text-white"
+              style={{ background: 'var(--status-red)' }}
+            >
+              {lang === 'zh' ? '重试保存' : 'Retry Save'}
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Subtle Bottom Status Strip */}
       <footer

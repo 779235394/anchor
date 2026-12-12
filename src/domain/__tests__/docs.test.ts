@@ -51,9 +51,9 @@ describe('docs domain helpers', () => {
 
     const toc = extractToc(md);
     expect(toc).toEqual([
-      { id: 'doc-heading-0', level: 1, text: '总览' },
-      { id: 'doc-heading-1', level: 2, text: '背景与目标' },
-      { id: 'doc-heading-2', level: 3, text: '数据安全' },
+      { id: 'doc-heading-0', level: 1, text: '总览', lineIndex: 0 },
+      { id: 'doc-heading-1', level: 2, text: '背景与目标', lineIndex: 5 },
+      { id: 'doc-heading-2', level: 3, text: '数据安全', lineIndex: 6 },
     ]);
   });
 

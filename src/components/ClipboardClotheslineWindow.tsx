@@ -44,7 +44,8 @@ const CARD_GAP = 22;
 const CARD_STEP = CARD_WIDTH + CARD_GAP;
 const STAGE_HEIGHT = 348;
 
-function applyThemeToDocument(theme: ThemeMode, accent: AccentColor) {
+/** 将主题模式、主题色与语言同步应用到晾衣绳窗口文档根节点 */
+function applyThemeToDocument(theme: ThemeMode, accent: AccentColor, lang: Lang) {
   const prefersDark =
     typeof window !== 'undefined' &&
     window.matchMedia &&
@@ -52,6 +53,7 @@ function applyThemeToDocument(theme: ThemeMode, accent: AccentColor) {
   const resolved = theme === 'system' ? (prefersDark ? 'dark' : 'light') : theme;
   document.documentElement.dataset.theme = resolved;
   document.documentElement.dataset.accent = accent;
+  document.documentElement.lang = lang === 'en' ? 'en' : 'zh-CN';
   document.documentElement.classList.add('ap-transparent-root');
   return resolved === 'dark';
 }
@@ -70,6 +72,8 @@ export const ClipboardClotheslineWindow: React.FC = () => {
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [paused, setPaused] = useState(false);
   const [lang, setLang] = useState<Lang>('zh');
+  const [themePref, setThemePref] = useState<ThemeMode>('system');
+  const [accentPref, setAccentPref] = useState<AccentColor>('blue');
   const [isDark, setIsDark] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [assetUrls, setAssetUrls] = useState<Record<string, string>>({});
@@ -277,7 +281,9 @@ export const ClipboardClotheslineWindow: React.FC = () => {
     storageApi.getAppConfig().then((cfg) => {
       if (disposed) return;
       setLang(cfg.lang);
-      setIsDark(applyThemeToDocument(cfg.theme, cfg.accent));
+      setThemePref(cfg.theme);
+      setAccentPref(cfg.accent);
+      setIsDark(applyThemeToDocument(cfg.theme, cfg.accent, cfg.lang));
     });
 
     // 探测当前窗口初始可见性：若期间已收到 shown/hidden 事件则不再用过期探测结果覆写
@@ -404,7 +410,9 @@ export const ClipboardClotheslineWindow: React.FC = () => {
     clipboardApi.onPrefsChanged((prefs) => {
       if (disposed) return;
       setLang(prefs.lang);
-      setIsDark(applyThemeToDocument(prefs.theme, prefs.accent));
+      setThemePref(prefs.theme);
+      setAccentPref(prefs.accent);
+      setIsDark(applyThemeToDocument(prefs.theme, prefs.accent, prefs.lang));
     }).then((fn) => {
       if (disposed) {
         fn();
@@ -423,6 +431,15 @@ export const ClipboardClotheslineWindow: React.FC = () => {
       unlistenPrefs?.();
     };
   }, [refreshItems, startNowTicker, stopLoop, stopNowTicker, syncStageWidth, wakeLoop]);
+
+  // 晾衣绳浮窗在跟随系统外观时监听 OS 深浅色变化实时更新
+  useEffect(() => {
+    if (themePref !== 'system') return;
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const onChange = () => setIsDark(applyThemeToDocument('system', accentPref, lang));
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, [themePref, accentPref, lang]);
 
   // Suppress blur-hide using a primitive boolean so typing in `editingTitle` NEVER flaps
   // `setBlurSuppressed(false -> true)` per keystroke, with a brief grace period on release.
@@ -651,10 +668,11 @@ export const ClipboardClotheslineWindow: React.FC = () => {
       try {
         const res = await clipboardApi.pasteItem(item.id);
         if (res.copied && !res.autoPasted && res.needsAccessibilityPermission) {
+          const pasteKey = isMac ? '⌘V' : 'Ctrl+V';
           showToast(
             isEn
-              ? 'Copied! Press ⌘V to paste (grant Accessibility to auto-paste).'
-              : '已写入剪贴板，请按 ⌘V 粘贴（授权辅助功能后即可点击直贴）',
+              ? `Copied! Press ${pasteKey} to paste (grant Accessibility to auto-paste).`
+              : `已写入剪贴板，请按 ${pasteKey} 粘贴（授权辅助功能后即可点击直贴）`,
             3200,
           );
         }
@@ -1471,7 +1489,11 @@ export const ClipboardClotheslineWindow: React.FC = () => {
                                 e.stopPropagation();
                                 void handleScreenPinImage(item);
                               }}
-                              title={isEn ? 'Pin to Screen (⌘P)' : '屏幕贴图（置顶对照）'}
+                              title={(() => {
+                                const pinKey = isMac ? '⌘P' : 'Ctrl+P';
+                                if (isEn) return `Pin to Screen (${pinKey})`;
+                                return `屏幕贴图（置顶对照 · ${pinKey}）`;
+                              })()}
                               className="w-6 h-6 rounded-md hover:bg-blue-500/80 flex items-center justify-center text-white cursor-pointer"
                             >
                               <Pin className="w-3.5 h-3.5" />
@@ -1806,7 +1828,11 @@ export const ClipboardClotheslineWindow: React.FC = () => {
                   <button
                     type="button"
                     onClick={() => startRenameItem(previewItem)}
-                    title={isEn ? 'Rename (⌘R / F2)' : '重命名 (⌘R / F2)'}
+                    title={(() => {
+                      const renameKey = isMac ? '⌘R' : 'Ctrl+R';
+                      if (isEn) return `Rename (${renameKey} / F2)`;
+                      return `重命名 (${renameKey} / F2)`;
+                    })()}
                     className="px-2 py-1 rounded-lg border hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer flex items-center gap-1"
                     style={{ borderColor: isDark ? 'rgba(255,255,255,0.16)' : 'rgba(15,23,42,0.14)' }}
                   >

@@ -509,6 +509,32 @@ export const storageApi = {
     return { importedDocs: [], importedFolders: [], skippedCount: paths.length };
   },
 
+  /** 通过系统原生对话框导出全量 JSON 备份；用户取消返回 null，浏览器环境回退下载 */
+  async exportJsonBackup(defaultName: string, content: string): Promise<string | null> {
+    if (isTauriRuntime()) {
+      return invoke<string | null>('export_json_backup_cmd', { defaultName, content });
+    }
+    const blob = new Blob([content], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = defaultName;
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => {
+      URL.revokeObjectURL(url);
+      a.remove();
+    }, 500);
+    return defaultName;
+  },
+
+  /** 在重启更新或权限重置前触发跨窗口（含全部桌面便签）落盘，不退出应用 */
+  async flushAllWindows(includeMain = false): Promise<void> {
+    if (isTauriRuntime()) {
+      await invoke('flush_all_windows_cmd', { includeMain });
+    }
+  },
+
   async exportDocFile(relPath: string): Promise<string | null> {
     if (isTauriRuntime()) {
       return invoke<string | null>('export_doc_file_cmd', { relPath });
@@ -1254,23 +1280,46 @@ function hitTestZone(x: number, y: number): NativeHitResult | null {
 function ensureNativeDropListener() {
   if (nativeDropListening || !isTauriRuntime()) return;
   nativeDropListening = true;
+  let overRafId: number | null = null;
+  let pendingOverPos: { x: number; y: number } | null = null;
+
+  /** 取消挂起的拖拽悬停 rAF 命中检测 */
+  const cancelPendingOver = () => {
+    if (overRafId !== null) {
+      cancelAnimationFrame(overRafId);
+      overRafId = null;
+    }
+    pendingOverPos = null;
+  };
+
   void getCurrentWebview()
     .onDragDropEvent((event) => {
       const payload = event.payload;
       if (payload.type === 'enter' || payload.type === 'over') {
-        const hit = hitTestZone(payload.position.x, payload.position.y);
-        for (const z of nativeDropZones) {
-          if (hit && z === hit.zone) {
-            z.onHoverChange?.(true, hit.clientPos);
-          } else {
-            z.onHoverChange?.(false);
-          }
+        pendingOverPos = { x: payload.position.x, y: payload.position.y };
+        if (overRafId === null) {
+          overRafId = requestAnimationFrame(() => {
+            overRafId = null;
+            const pos = pendingOverPos;
+            pendingOverPos = null;
+            if (!pos) return;
+            const hit = hitTestZone(pos.x, pos.y);
+            for (const z of nativeDropZones) {
+              if (hit && z === hit.zone) {
+                z.onHoverChange?.(true, hit.clientPos);
+              } else {
+                z.onHoverChange?.(false);
+              }
+            }
+          });
         }
       } else if (payload.type === 'leave') {
+        cancelPendingOver();
         for (const z of nativeDropZones) {
           z.onHoverChange?.(false);
         }
       } else if (payload.type === 'drop') {
+        cancelPendingOver();
         for (const z of nativeDropZones) {
           z.onHoverChange?.(false);
         }
@@ -1294,6 +1343,7 @@ function ensureNativeDropListener() {
       }
     })
     .catch(() => {
+      cancelPendingOver();
       nativeDropListening = false;
     });
 }

@@ -1,7 +1,10 @@
-import { useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject } from 'react';
 import {
   Calendar,
   Clock,
+  Download,
+  ExternalLink,
+  FileText,
   ImagePlus,
   Loader2,
   Trash2,
@@ -22,11 +25,21 @@ import {
 } from '@/domain/mobileSync';
 import { buildTaskFieldsFromContent, getTaskEditorContent } from '@/domain/taskContent';
 import { getProjectColorMeta } from '@/domain/projectColor';
-import { shiftDate, todayStr } from '@/domain/date';
-import { mobileApi } from './api';
+import { shiftDate } from '@/domain/date';
+import { formatMobileApiError, mobileApi } from './api';
+import type { MobileConfirmOptions } from './MobileConfirmDialog';
+
+/** 校验外链附件协议是否安全（仅允许 http / https） */
+function safeHttpUrl(raw?: string): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  return null;
+}
 
 interface MobileTaskEditorProps {
   lang: Lang;
+  today: string;
   task: Task | null; // null => creating new task
   defaultDue?: string;
   defaultProjectId?: string;
@@ -37,6 +50,8 @@ interface MobileTaskEditorProps {
   onDeleted?: (deleted: Task) => void;
   onPreviewImage: (url: string) => void;
   onToast: (msg: string, tone?: 'ok' | 'err') => void;
+  requestConfirm: (options: MobileConfirmOptions) => Promise<boolean>;
+  backHandlerRef?: MutableRefObject<(() => void) | null>;
 }
 
 const STATUS_LABELS: Record<TaskStatus, { zh: string; en: string }> = {
@@ -55,6 +70,7 @@ const PRIO_COLORS: Record<Priority, string> = {
 
 export function MobileTaskEditor({
   lang,
+  today,
   task,
   defaultDue = '',
   defaultProjectId = '',
@@ -65,27 +81,82 @@ export function MobileTaskEditor({
   onDeleted,
   onPreviewImage,
   onToast,
+  requestConfirm,
+  backHandlerRef,
 }: MobileTaskEditorProps) {
   const zh = lang !== 'en';
   const isNew = !task;
-  const today = todayStr();
 
-  const [content, setContent] = useState(() => (task ? getTaskEditorContent(task) : ''));
-  const [prio, setPrio] = useState<Priority>(task?.prio || 2);
-  const [status, setStatus] = useState<TaskStatus>(
-    task?.status || (task?.done ? 'done' : defaultStatus),
-  );
-  const [projectId, setProjectId] = useState(task?.projectId || defaultProjectId);
-  const [startDate, setStartDate] = useState(task?.startDate || '');
-  const [due, setDue] = useState(task ? task.due || '' : defaultDue);
-  const [startTime, setStartTime] = useState(task?.startTime || '');
-  const [endTime, setEndTime] = useState(task?.endTime || '');
+  const initialSnapshotRef = useRef({
+    content: task ? getTaskEditorContent(task) : '',
+    prio: (task?.prio || 2) as Priority,
+    status: (task?.status || (task?.done ? 'done' : defaultStatus)) as TaskStatus,
+    projectId: task?.projectId || defaultProjectId,
+    startDate: task?.startDate || '',
+    due: task ? task.due || '' : defaultDue,
+    startTime: task?.startTime || '',
+    endTime: task?.endTime || '',
+    attachmentIds: (task?.attachments || []).map((a) => a.id).join(','),
+  });
+
+  const [content, setContent] = useState(() => initialSnapshotRef.current.content);
+  const [prio, setPrio] = useState<Priority>(initialSnapshotRef.current.prio);
+  const [status, setStatus] = useState<TaskStatus>(initialSnapshotRef.current.status);
+  const [projectId, setProjectId] = useState(initialSnapshotRef.current.projectId);
+  const [startDate, setStartDate] = useState(initialSnapshotRef.current.startDate);
+  const [due, setDue] = useState(initialSnapshotRef.current.due);
+  const [startTime, setStartTime] = useState(initialSnapshotRef.current.startTime);
+  const [endTime, setEndTime] = useState(initialSnapshotRef.current.endTime);
   const [attachments, setAttachments] = useState<Attachment[]>(task?.attachments || []);
 
   const [saving, setSaving] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [uploadPercent, setUploadPercent] = useState(0);
   const [confirmDel, setConfirmDel] = useState(false);
   const fileRef = useRef<HTMLInputElement | null>(null);
+
+  const isDirty = useMemo(() => {
+    const init = initialSnapshotRef.current;
+    return (
+      content !== init.content ||
+      prio !== init.prio ||
+      status !== init.status ||
+      projectId !== init.projectId ||
+      startDate !== init.startDate ||
+      due !== init.due ||
+      startTime !== init.startTime ||
+      endTime !== init.endTime ||
+      attachments.map((a) => a.id).join(',') !== init.attachmentIds
+    );
+  }, [content, prio, status, projectId, startDate, due, startTime, endTime, attachments]);
+
+  /** 关闭任务编辑器前检查未保存改动，若存在改动则弹出统一确认弹窗防误关丢稿 */
+  const handleRequestClose = useCallback(async () => {
+    if (saving) return;
+    if (isDirty) {
+      const confirmed = await requestConfirm({
+        title: zh ? '放弃未保存的修改？' : 'Discard unsaved changes?',
+        body: zh
+          ? '当前待办内容尚未保存，关闭后修改将丢失。'
+          : 'Your changes to this task have not been saved yet.',
+        confirmLabel: zh ? '放弃修改' : 'Discard',
+        cancelLabel: zh ? '继续编辑' : 'Keep Editing',
+        danger: true,
+      });
+      if (!confirmed) return;
+    }
+    onClose();
+  }, [saving, isDirty, requestConfirm, zh, onClose]);
+
+  useEffect(() => {
+    if (!backHandlerRef) return;
+    backHandlerRef.current = () => {
+      void handleRequestClose();
+    };
+    return () => {
+      backHandlerRef.current = null;
+    };
+  }, [backHandlerRef, handleRequestClose]);
 
   const handleSave = async () => {
     const { title: derivedTitle, note: cleanNote } = buildTaskFieldsFromContent(
@@ -121,7 +192,7 @@ export function MobileTaskEditor({
       onSaved(saved);
       onClose();
     } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), 'err');
+      onToast(formatMobileApiError(err, lang), 'err');
     } finally {
       setSaving(false);
     }
@@ -135,7 +206,7 @@ export function MobileTaskEditor({
       onDeleted?.(deleted);
       onClose();
     } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), 'err');
+      onToast(formatMobileApiError(err, lang), 'err');
     } finally {
       setSaving(false);
     }
@@ -144,25 +215,38 @@ export function MobileTaskEditor({
   const handleUploadFile = async (file: File | undefined) => {
     if (!file) return;
     setUploading(true);
+    setUploadPercent(0);
     try {
-      const att = await mobileApi.uploadImage(file);
+      const att = await mobileApi.uploadImage(file, {
+        onProgress: (pct) => setUploadPercent(pct),
+      });
       setAttachments((prev) => [...prev, att]);
       onToast(zh ? '图片已上传' : 'Image uploaded', 'ok');
     } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), 'err');
+      onToast(formatMobileApiError(err, lang), 'err');
     } finally {
       setUploading(false);
+      setUploadPercent(0);
       if (fileRef.current) fileRef.current.value = '';
     }
   };
+
+  let editorTitle: string;
+  if (isNew) {
+    editorTitle = zh ? '新建待办' : 'New Task';
+  } else {
+    editorTitle = zh ? '编辑待办' : 'Edit Task';
+  }
 
   return (
     <div
       className="fixed inset-0 z-50 flex flex-col justify-end"
       style={{ background: 'var(--backdrop-mask)' }}
-      onClick={onClose}
+      onClick={() => void handleRequestClose()}
     >
       <div
+        role="dialog"
+        aria-modal="true"
         className="w-full max-h-[92vh] rounded-t-[20px] flex flex-col overflow-hidden ap-glass-modal"
         style={{ borderBottom: 'none', borderLeft: 'none', borderRight: 'none' }}
         onClick={(e) => e.stopPropagation()}
@@ -174,14 +258,14 @@ export function MobileTaskEditor({
         >
           <button
             type="button"
-            onClick={onClose}
+            onClick={() => void handleRequestClose()}
             className="px-2 py-1 text-[14px]"
             style={{ color: 'var(--text-2)' }}
           >
             {zh ? '取消' : 'Cancel'}
           </button>
           <span className="text-[15px] font-semibold" style={{ color: 'var(--text-1)' }}>
-            {isNew ? (zh ? '新建待办' : 'New Task') : zh ? '编辑待办' : 'Edit Task'}
+            {editorTitle}
           </span>
           <button
             type="button"
@@ -195,7 +279,7 @@ export function MobileTaskEditor({
         </div>
 
         {/* Scrollable body */}
-        <div className="flex-1 overflow-y-auto m-scroll px-4 py-4 space-y-4 m-safe-bottom">
+        <div className="flex-1 overflow-y-auto m-scroll px-4 pt-4 space-y-4 m-safe-panel-bottom">
           {/* Unified Single-Box Task Content */}
           <textarea
             rows={5}
@@ -430,13 +514,35 @@ export function MobileTaskEditor({
                 }}
               >
                 {uploading ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>
+                      {(() => {
+                        if (uploadPercent > 0) return `${uploadPercent}%`;
+                        return zh ? '上传中…' : 'Uploading…';
+                      })()}
+                    </span>
+                  </>
                 ) : (
-                  <ImagePlus className="w-3.5 h-3.5" />
+                  <>
+                    <ImagePlus className="w-3.5 h-3.5" />
+                    <span>{zh ? '拍照 / 选图' : 'Add Photo'}</span>
+                  </>
                 )}
-                {zh ? '拍照 / 选图' : 'Add Photo'}
               </button>
             </div>
+
+            {uploading && (
+              <div className="h-1.5 w-full rounded-full overflow-hidden" style={{ background: 'var(--bg-subtle)' }}>
+                <div
+                  className="h-full rounded-full transition-all duration-150"
+                  style={{
+                    width: `${Math.max(8, uploadPercent)}%`,
+                    background: 'var(--accent)',
+                  }}
+                />
+              </div>
+            )}
 
             {attachments.length > 0 && (
               <div className="grid grid-cols-3 gap-2">
@@ -449,6 +555,11 @@ export function MobileTaskEditor({
                     att.kind === 'image' && att.relPath
                       ? attachmentRelPathToMobileThumbUrl(att.relPath)
                       : null;
+                  const fileUrl =
+                    att.kind === 'file' && att.relPath
+                      ? attachmentRelPathToMobileUrl(att.relPath)
+                      : null;
+                  const linkUrl = att.kind === 'link' ? safeHttpUrl(att.url) : null;
                   return (
                     <div
                       key={att.id}
@@ -458,7 +569,7 @@ export function MobileTaskEditor({
                         border: '1px solid var(--hairline-soft)',
                       }}
                     >
-                      {imgUrl ? (
+                      {imgUrl && (
                         <img
                           src={thumbUrl || imgUrl}
                           alt={att.name}
@@ -467,7 +578,44 @@ export function MobileTaskEditor({
                           onClick={() => onPreviewImage(imgUrl)}
                           className="w-full h-full object-cover cursor-pointer"
                         />
-                      ) : (
+                      )}
+                      {!imgUrl && fileUrl && (
+                        <a
+                          href={fileUrl}
+                          download={att.name}
+                          onClick={(e) => e.stopPropagation()}
+                          className="w-full h-full p-2 flex flex-col items-center justify-center gap-1.5 text-center"
+                          style={{ color: 'var(--text-2)' }}
+                          title={zh ? `下载 ${att.name}` : `Download ${att.name}`}
+                        >
+                          <FileText className="w-5 h-5 shrink-0" style={{ color: 'var(--accent)' }} />
+                          <span className="text-[11px] leading-tight line-clamp-2 break-all">{att.name}</span>
+                          <span
+                            className="inline-flex items-center gap-0.5 text-[10px] font-medium"
+                            style={{ color: 'var(--accent)' }}
+                          >
+                            <Download className="w-3 h-3" />
+                            {zh ? '下载' : 'Save'}
+                          </span>
+                        </a>
+                      )}
+                      {!imgUrl && !fileUrl && linkUrl && (
+                        <a
+                          href={linkUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onClick={(e) => e.stopPropagation()}
+                          className="w-full h-full p-2 flex flex-col items-center justify-center gap-1.5 text-center"
+                          style={{ color: 'var(--text-2)' }}
+                          title={linkUrl}
+                        >
+                          <ExternalLink className="w-5 h-5 shrink-0" style={{ color: 'var(--accent)' }} />
+                          <span className="text-[11px] leading-tight line-clamp-2 break-all">
+                            {att.name || linkUrl}
+                          </span>
+                        </a>
+                      )}
+                      {!imgUrl && !fileUrl && !linkUrl && (
                         <div className="p-2 text-[11px] text-center truncate" style={{ color: 'var(--text-2)' }}>
                           {att.name}
                         </div>
@@ -478,7 +626,7 @@ export function MobileTaskEditor({
                           setAttachments((prev) => prev.filter((x) => x.id !== att.id))
                         }
                         className="absolute top-1 right-1 w-6 h-6 rounded-full bg-black/60 text-white inline-flex items-center justify-center"
-                        aria-label="Remove"
+                        aria-label={zh ? '移除附件' : 'Remove attachment'}
                       >
                         <X className="w-3.5 h-3.5" />
                       </button>

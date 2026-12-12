@@ -15,6 +15,8 @@ pub struct TunnelStatus {
     pub state: String,
     pub public_url: Option<String>,
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
     pub binary_path: Option<String>,
 }
 
@@ -24,6 +26,7 @@ impl Default for TunnelStatus {
             state: "idle".to_string(),
             public_url: None,
             error: None,
+            error_code: None,
             binary_path: None,
         }
     }
@@ -223,6 +226,7 @@ impl TunnelHandle {
             state: "starting".to_string(),
             public_url: None,
             error: None,
+            error_code: None,
             binary_path: Some(bin_str),
         };
 
@@ -350,6 +354,7 @@ impl TunnelHandle {
                                     st.state = "connected".to_string();
                                     st.public_url = Some(url);
                                     st.error = None;
+                                    st.error_code = None;
                                     Some(st.clone())
                                 } else {
                                     None
@@ -393,6 +398,7 @@ impl TunnelHandle {
                                 st.state = "error".to_string();
                                 st.public_url = None;
                                 st.error = Some(msg);
+                                st.error_code = Some("tunnel_exited".to_string());
                                 st.clone()
                             };
                             cb_c(next);
@@ -409,6 +415,7 @@ impl TunnelHandle {
                                     "访问通道建立超时（35 秒未就绪），请检查网络连接后重试。"
                                         .to_string(),
                                 );
+                                st.error_code = Some("tunnel_timeout".to_string());
                                 Some(st.clone())
                             } else {
                                 None

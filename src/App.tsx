@@ -9,6 +9,7 @@ import { ToastHost } from '@/components/Dialogs';
 import { AUTO_UPDATE_INTERVAL_MS } from '@/services/updater';
 import { isTauriRuntime, storageApi } from '@/services/storage';
 import { getDemoQueryParams, isWebsiteDemoMode } from '@/services/demoMode';
+import { hasOpenDialog, isImeComposing } from '@/hooks/useDialogA11y';
 import { TasksView } from '@/views/TasksView';
 import '@/styles/global.css';
 
@@ -106,6 +107,7 @@ export function App() {
     mobileModalOpen,
     updateModalOpen,
     init,
+    syncCurrentDate,
     setView,
     openInspector,
     setCommandPaletteOpen,
@@ -129,6 +131,7 @@ export function App() {
       mobileModalOpen: s.mobileModalOpen,
       updateModalOpen: s.updateModalOpen,
       init: s.init,
+      syncCurrentDate: s.syncCurrentDate,
       setView: s.setView,
       openInspector: s.openInspector,
       setCommandPaletteOpen: s.setCommandPaletteOpen,
@@ -177,6 +180,7 @@ export function App() {
       if (document.hidden) {
         void flushAllNow();
       } else {
+        syncCurrentDate();
         void checkForUpdatesIfStale();
       }
     };
@@ -184,6 +188,7 @@ export function App() {
       void flushAllNow();
     };
     const onFocus = () => {
+      syncCurrentDate();
       void handleExternalChange({ source: 'focus' });
       void checkForUpdatesIfStale();
     };
@@ -216,7 +221,35 @@ export function App() {
       window.removeEventListener('focus', onFocus);
       if (unlistenExitFlush) unlistenExitFlush();
     };
-  }, [flushPendingWrites, handleExternalChange, checkForUpdatesIfStale]);
+  }, [flushPendingWrites, handleExternalChange, checkForUpdatesIfStale, syncCurrentDate]);
+
+  // 精确调度次日午夜 +200ms 定时刷新，解决长时间常驻后台跨天不自动更新“今天”的问题
+  useEffect(() => {
+    if (!ready) return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const scheduleNextMidnight = () => {
+      const now = new Date();
+      const nextMidnight = new Date(
+        now.getFullYear(),
+        now.getMonth(),
+        now.getDate() + 1,
+        0,
+        0,
+        0,
+        200,
+      );
+      const delay = Math.max(1000, nextMidnight.getTime() - now.getTime());
+      timer = setTimeout(() => {
+        syncCurrentDate();
+        scheduleNextMidnight();
+      }, delay);
+    };
+    syncCurrentDate();
+    scheduleNextMidnight();
+    return () => {
+      if (timer) clearTimeout(timer);
+    };
+  }, [ready, syncCurrentDate]);
 
   // Periodic silent version check every 1 hour (desktop app only)
   useEffect(() => {
@@ -313,10 +346,12 @@ export function App() {
     };
   }, [ready, setView]);
 
-  // 全局快捷键：Cmd/Ctrl + K（聚焦搜索）、Cmd/Ctrl + N（聚焦快速录入）、Esc、Cmd/Ctrl + 1..9 切视图
+  // 全局快捷键：Cmd/Ctrl + K（聚焦搜索）、Cmd/Ctrl + N（派发语义新建事件）、Esc、Cmd/Ctrl + 1..9 切视图
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
       if (e.key === 'Escape') {
+        if (hasOpenDialog()) return;
         if (mobileModalOpen) {
           setMobileModalOpen(false);
           return;
@@ -332,26 +367,23 @@ export function App() {
         openInspector(null);
         return;
       }
-      if (!(e.metaKey || e.ctrlKey)) return;
+      if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return;
+      const modalBlocking =
+        hasOpenDialog() ||
+        mobileModalOpen ||
+        quickCapturePreviewOpen ||
+        updateModalOpen;
       const lower = e.key.toLowerCase();
       if (lower === 'k') {
+        if (modalBlocking && !commandPaletteOpen) return;
         e.preventDefault();
         setCommandPaletteOpen(!commandPaletteOpen);
         return;
       }
+      if (modalBlocking || commandPaletteOpen) return;
       if (lower === 'n') {
-        const input = document.getElementById('quick-capture-input');
-        if (input) {
-          e.preventDefault();
-          const editable = input.querySelector<HTMLElement>('.ProseMirror') || input;
-          editable.focus();
-          return;
-        }
-        const newStickyBtn = document.getElementById('sticky-new-btn') as HTMLButtonElement | null;
-        if (newStickyBtn) {
-          e.preventDefault();
-          newStickyBtn.click();
-        }
+        e.preventDefault();
+        window.dispatchEvent(new CustomEvent('anchor:new-item'));
         return;
       }
       const num = Number(e.key);
@@ -366,6 +398,7 @@ export function App() {
     commandPaletteOpen,
     quickCapturePreviewOpen,
     mobileModalOpen,
+    updateModalOpen,
     openInspector,
     setCommandPaletteOpen,
     setQuickCapturePreviewOpen,

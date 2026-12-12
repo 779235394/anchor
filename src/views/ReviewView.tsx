@@ -16,7 +16,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { isActive, type Priority, type TaskStatus } from '@/domain/types';
-import { dayDiff, formatClock, quarterStart, shiftDate, todayStr } from '@/domain/date';
+import { formatClock, quarterStart, shiftDate } from '@/domain/date';
 import {
   getBaseName,
   getParentRelPath,
@@ -39,7 +39,7 @@ import { storageApi } from '@/services/storage';
 import { useWorkbenchStore } from '@/store/workbenchStore';
 import { PRIO_COLORS } from '@/components/CircularCheck';
 import { SegmentedControl } from '@/components/SegmentedControl';
-import { STATUS_COLORS } from '@/components/TaskInspector';
+import { STATUS_COLORS, TaskInspector } from '@/components/TaskInspector';
 
 const DONE_PREVIEW_LIMIT = 15;
 const CREATED_PREVIEW_LIMIT = 12;
@@ -56,31 +56,66 @@ function formatItemTime(ts: number | null | undefined, singleDay: boolean): stri
 }
 
 export function ReviewView() {
-  const { lang, dataDir, storageMode, data, openDoc, pushToast } = useWorkbenchStore(
+  const {
+    today,
+    lang,
+    dataDir,
+    storageMode,
+    data,
+    inspector,
+    reviewViewState,
+    patchViewState,
+    openInspector,
+    openDoc,
+    focusNote,
+    pushToast,
+  } = useWorkbenchStore(
     useShallow((s) => ({
+      today: s.today,
       lang: s.config.lang,
       dataDir: s.config.dataDir,
       storageMode: s.config.storageMode,
       data: s.data,
+      inspector: s.inspector,
+      reviewViewState: s.viewState.review,
+      patchViewState: s.patchViewState,
+      openInspector: s.openInspector,
       openDoc: s.openDoc,
+      focusNote: s.focusNote,
       pushToast: s.pushToast,
     })),
   );
   const t = getDict(lang);
-  const today = todayStr();
 
-  const [granularity, setGranularity] = useState<ReviewGranularity>('week');
-  const [offset, setOffset] = useState(0);
-  const [customStart, setCustomStart] = useState(() => shiftDate(today, -6));
-  const [customEnd, setCustomEnd] = useState(today);
+  const granularity = reviewViewState.granularity;
+  const offset = reviewViewState.offset;
+  const customStart = reviewViewState.customStart;
+  const customEnd = reviewViewState.customEnd;
+  const setGranularity = (next: ReviewGranularity) => patchViewState('review', { granularity: next });
+  const setOffset = (next: number | ((prev: number) => number)) => {
+    const resolved =
+      typeof next === 'function'
+        ? next(useWorkbenchStore.getState().viewState.review.offset)
+        : next;
+    patchViewState('review', { offset: resolved });
+  };
+  const setCustomStart = (next: string) => patchViewState('review', { customStart: next });
+  const setCustomEnd = (next: string) => patchViewState('review', { customEnd: next });
+
   const [docEntries, setDocEntries] = useState<DocEntry[]>([]);
   const [copiedFlag, setCopiedFlag] = useState(false);
   const [savingDoc, setSavingDoc] = useState(false);
   const [lastSavedDocPath, setLastSavedDocPath] = useState<string | null>(null);
+  const [docsRefreshSeq, setDocsRefreshSeq] = useState(0);
   const [showAllDone, setShowAllDone] = useState(false);
   const [showAllCreated, setShowAllCreated] = useState(false);
   const [showAllDocs, setShowAllDocs] = useState(false);
   const [showAllNotes, setShowAllNotes] = useState(false);
+
+  const selectedTask = useMemo(() => {
+    if (inspector?.kind !== 'task') return null;
+    return data.tasks.find((k) => k.id === inspector.id && isActive(k)) || null;
+  }, [inspector, data.tasks]);
 
   // Load Knowledge Base entries so Review displays concrete docs updated in the period
   useEffect(() => {
@@ -96,7 +131,7 @@ export function ReviewView() {
     return () => {
       cancelled = true;
     };
-  }, [dataDir, storageMode, lastSavedDocPath]);
+  }, [dataDir, storageMode, docsRefreshSeq]);
 
   const period = useMemo(
     () =>
@@ -110,6 +145,11 @@ export function ReviewView() {
       }),
     [granularity, today, offset, customStart, customEnd, lang],
   );
+
+  // 切换回顾周期时重置「查看已存报告」快捷按钮，避免打开旧周期文档
+  useEffect(() => {
+    setLastSavedDocPath(null);
+  }, [period.granularity, period.periodKey]);
 
   const review = useMemo(
     () => computeReview(data, period, today, docEntries),
@@ -206,6 +246,7 @@ export function ReviewView() {
       const { relPath } = resolveUniqueDocRelPath(existingFiles, folderRelPath, baseTitle);
       await storageApi.writeDocFile(relPath, md);
       setLastSavedDocPath(relPath);
+      setDocsRefreshSeq((n) => n + 1);
       pushToast(t.revSavedMd(relPath), 'ok', {
         label: t.noteOpenInKb,
         onClick: () => openDoc(relPath),
@@ -231,7 +272,17 @@ export function ReviewView() {
     : review.personal.notes.slice(0, NOTES_PREVIEW_LIMIT);
 
   return (
-    <div className="relative h-full flex flex-col overflow-hidden">
+    <div
+      className="relative h-full flex flex-col overflow-hidden"
+      onClick={(e) => {
+        if (!selectedTask) return;
+        const target = e.target as HTMLElement | null;
+        if (target?.closest('[data-review-task], button, input, select, textarea, a, [role="button"]')) {
+          return;
+        }
+        openInspector(null);
+      }}
+    >
       {/* Scroll-Behind Frosted Header (Skeleton D) */}
       <header
         data-tauri-drag-region="deep"
@@ -519,9 +570,12 @@ export function ReviewView() {
                     const noteSummary = getTaskSecondaryPreview(task);
                     const timeStr = formatItemTime(task.doneAt, isSingleDay);
                     return (
-                      <div
+                      <button
                         key={task.id}
-                        className="py-2.5 first:pt-0 last:pb-0 flex items-start justify-between gap-3 text-[13px]"
+                        type="button"
+                        data-review-task="true"
+                        onClick={() => openInspector({ kind: 'task', id: task.id })}
+                        className="w-full py-2.5 px-1.5 -mx-1.5 rounded-[8px] first:pt-1 last:pb-1 flex items-start justify-between gap-3 text-[13px] text-left hover:bg-[var(--bg-subtle)] ap-ease cursor-pointer"
                       >
                         <div className="flex items-start gap-2.5 min-w-0 flex-1">
                           <span
@@ -566,7 +620,7 @@ export function ReviewView() {
                             {timeStr}
                           </span>
                         )}
-                      </div>
+                      </button>
                     );
                   })}
                 </div>
@@ -616,9 +670,12 @@ export function ReviewView() {
                       const projColor = proj ? getProjectColorMeta(proj) : null;
                       const timeStr = formatItemTime(task.createdAt, isSingleDay);
                       return (
-                        <div
+                        <button
                           key={task.id}
-                          className="py-2 first:pt-0 last:pb-0 flex items-center justify-between gap-2 text-[13px]"
+                          type="button"
+                          data-review-task="true"
+                          onClick={() => openInspector({ kind: 'task', id: task.id })}
+                          className="w-full py-2 px-1.5 -mx-1.5 rounded-[8px] first:pt-1 last:pb-1 flex items-center justify-between gap-2 text-[13px] text-left hover:bg-[var(--bg-subtle)] ap-ease cursor-pointer"
                         >
                           <div className="flex items-center gap-1.5 min-w-0">
                             <span
@@ -647,7 +704,7 @@ export function ReviewView() {
                               {timeStr}
                             </span>
                           )}
-                        </div>
+                        </button>
                       );
                     })}
                   </div>
@@ -772,7 +829,12 @@ export function ReviewView() {
                   {visibleNotes.map((note) => {
                     const plain = markdownToPlainText(note.text).replace(/\s+/g, ' ').trim();
                     return (
-                      <div key={note.id} className="py-2.5 first:pt-0 last:pb-0 space-y-1.5">
+                      <button
+                        key={note.id}
+                        type="button"
+                        onClick={() => focusNote(note.id)}
+                        className="w-full py-2.5 px-1.5 -mx-1.5 rounded-[8px] first:pt-1 last:pb-1 space-y-1.5 text-left hover:bg-[var(--bg-subtle)] ap-ease cursor-pointer"
+                      >
                         <p
                           className="text-[13px] leading-relaxed line-clamp-3"
                           style={{ color: 'var(--text-1)' }}
@@ -795,7 +857,7 @@ export function ReviewView() {
                             {formatClock(note.createdAt, lang, today)}
                           </span>
                         </div>
-                      </div>
+                      </button>
                     );
                   })}
                 </div>
@@ -978,57 +1040,43 @@ export function ReviewView() {
               </div>
             ) : (
               <div className="ap-divide">
-                {review.blockers.confirmTasks.map((k) => {
+                {review.blockers.items.map((item) => {
+                  const k = item.task;
                   const proj = k.projectId ? projectMap.get(k.projectId) : null;
                   const projColor = proj ? getProjectColorMeta(proj) : null;
+                  const od = item.overdueDays;
                   return (
-                    <div
-                      key={`cfm-${k.id}`}
-                      className="py-3 first:pt-0 last:pb-0 flex items-start gap-2.5"
-                    >
-                      <Clock
-                        className="w-4 h-4 shrink-0 mt-0.5"
-                        style={{ color: 'var(--status-orange)' }}
-                      />
-                      <div className="text-[13.5px] flex flex-wrap items-center gap-1.5">
-                        <span
-                          className="ap-pill"
-                          style={{
-                            background: 'var(--status-orange-soft)',
-                            color: 'var(--status-orange)',
-                          }}
-                        >
-                          {t.statusConfirm}
-                        </span>
-                        <span className="font-medium">{k.title}</span>
-                        {proj && projColor && (
-                          <span
-                            className="ap-pill"
-                            style={{ background: projColor.soft, color: projColor.dot }}
-                          >
-                            {proj.name}
-                          </span>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-
-                {review.blockers.overdueTasks.map((k) => {
-                  const od = -dayDiff(today, k.due);
-                  const proj = k.projectId ? projectMap.get(k.projectId) : null;
-                  const projColor = proj ? getProjectColorMeta(proj) : null;
-                  return (
-                    <div
+                    <button
                       key={k.id}
-                      className="py-3 first:pt-0 last:pb-0 flex items-start gap-2.5"
+                      type="button"
+                      data-review-task="true"
+                      onClick={() => openInspector({ kind: 'task', id: k.id })}
+                      className="w-full py-3 px-1.5 -mx-1.5 rounded-[8px] first:pt-1 last:pb-1 flex items-start gap-2.5 text-left hover:bg-[var(--bg-subtle)] ap-ease cursor-pointer"
                     >
-                      <AlertTriangle
-                        className="w-4 h-4 shrink-0 mt-0.5"
-                        style={{ color: 'var(--status-orange)' }}
-                      />
+                      {item.isConfirm ? (
+                        <Clock
+                          className="w-4 h-4 shrink-0 mt-0.5"
+                          style={{ color: 'var(--status-orange)' }}
+                        />
+                      ) : (
+                        <AlertTriangle
+                          className="w-4 h-4 shrink-0 mt-0.5"
+                          style={{ color: 'var(--status-orange)' }}
+                        />
+                      )}
                       <div className="text-[13.5px] flex flex-wrap items-center gap-1.5">
-                        <span className="font-medium">{k.title}</span>
+                        {item.isConfirm && (
+                          <span
+                            className="ap-pill"
+                            style={{
+                              background: 'var(--status-orange-soft)',
+                              color: 'var(--status-orange)',
+                            }}
+                          >
+                            {t.statusConfirm}
+                          </span>
+                        )}
+                        <span className="font-medium">{getTaskDisplayTitle(k, lang)}</span>
                         {proj && projColor && (
                           <span
                             className="ap-pill"
@@ -1037,16 +1085,18 @@ export function ReviewView() {
                             {proj.name}
                           </span>
                         )}
-                        <span style={{ color: 'var(--status-red)' }}>
-                          {lang === 'zh' ? `逾期 ${od} 天` : `${od}d overdue`}
-                        </span>
+                        {od > 0 && (
+                          <span style={{ color: 'var(--status-red)' }}>
+                            {lang === 'zh' ? `逾期 ${od} 天` : `${od}d overdue`}
+                          </span>
+                        )}
                         {k.rolls > 0 && (
                           <span style={{ color: 'var(--status-orange)' }}>
                             ({t.rollsBadge(k.rolls)})
                           </span>
                         )}
                       </div>
-                    </div>
+                    </button>
                   );
                 })}
               </div>
@@ -1055,6 +1105,9 @@ export function ReviewView() {
         </section>
         </div>
       </div>
+
+      {/* 悬浮任务详情抽屉：点击复盘内任意任务条同页打开查看或修改 */}
+      <TaskInspector task={selectedTask} overlay />
     </div>
   );
 }

@@ -16,6 +16,7 @@ import { formatPairingCountdown } from '@/domain/mobileSync';
 import { getDict } from '@/i18n';
 import { isTauriRuntime } from '@/services/storage';
 import { useWorkbenchStore } from '@/store/workbenchStore';
+import { useDialogA11y } from '@/hooks/useDialogA11y';
 
 /**
  * 独立隔离的配对码倒计时徽章子组件：仅自身每秒刷新倒计时文案，避免整棵扫码弹窗与 SVG 二维码每秒重绘。
@@ -71,6 +72,43 @@ function formatRelativeTime(ts: number, lang: 'zh' | 'en'): string {
   return lang === 'zh' ? `${diffHr} 小时前` : `${diffHr}h ago`;
 }
 
+/** 根据服务开关与安全通道运行状态计算移动端状态徽章样式与文案 */
+function resolveMobileStatusTone(
+  running: boolean,
+  tunnelState: string | undefined,
+  t: ReturnType<typeof getDict>,
+): { bg: string; color: string; label: string } {
+  if (!running) {
+    return { bg: 'var(--bg-subtle-hover)', color: 'var(--text-3)', label: t.mobileStatusOff };
+  }
+  if (tunnelState === 'starting') {
+    return { bg: 'var(--status-orange-soft)', color: 'var(--status-orange)', label: t.mobileStatusStarting };
+  }
+  if (tunnelState === 'error') {
+    return { bg: 'var(--status-red-soft)', color: 'var(--status-red)', label: t.mobileStatusError };
+  }
+  return { bg: 'var(--status-green-soft)', color: 'var(--status-green)', label: t.mobileStatusRunning };
+}
+
+/** 优先按后端结构化隧道错误码映射当前语言文案，避免英文界面出现中文错误 */
+function resolveTunnelErrorText(
+  tunnel: { error?: string | null; errorCode?: string | null } | undefined,
+  t: ReturnType<typeof getDict>,
+): string {
+  switch (tunnel?.errorCode) {
+    case 'tunnel_binary_missing':
+      return t.mobileTunnelErrBinaryMissing;
+    case 'tunnel_spawn_failed':
+      return t.mobileTunnelErrSpawnFailed;
+    case 'tunnel_exited':
+      return t.mobileTunnelErrExited;
+    case 'tunnel_timeout':
+      return t.mobileTunnelErrTimeout;
+    default:
+      return tunnel?.error || t.mobileTunnelErrGeneric;
+  }
+}
+
 export function MobileAccessModal() {
   const {
     lang,
@@ -106,6 +144,8 @@ export function MobileAccessModal() {
   const desktop = isTauriRuntime();
 
   const [busy, setBusy] = useState(false);
+  const [retryingTunnel, setRetryingTunnel] = useState(false);
+  const [refreshingQr, setRefreshingQr] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [qrSvg, setQrSvg] = useState<string>('');
   const [copied, setCopied] = useState(false);
@@ -150,6 +190,8 @@ export function MobileAccessModal() {
     };
   }, [activePairUrl]);
 
+  useDialogA11y(mobileModalOpen, () => setMobileModalOpen(false));
+
   if (!mobileModalOpen) return null;
 
   const handleStart = async () => {
@@ -179,11 +221,29 @@ export function MobileAccessModal() {
   };
 
   const handleRetryTunnel = async () => {
+    if (retryingTunnel) return;
+    setRetryingTunnel(true);
     setErrorMsg(null);
     try {
       await retryMobileTunnel();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRetryingTunnel(false);
+    }
+  };
+
+  /** 防连点刷新一次性配对二维码 */
+  const handleRefreshPairing = async () => {
+    if (refreshingQr) return;
+    setRefreshingQr(true);
+    setErrorMsg(null);
+    try {
+      await refreshMobilePairing();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRefreshingQr(false);
     }
   };
 
@@ -209,13 +269,7 @@ export function MobileAccessModal() {
     }
   };
 
-  const statusTone = !running
-    ? { bg: 'var(--bg-subtle-hover)', color: 'var(--text-3)', label: t.mobileStatusOff }
-    : tunnel?.state === 'starting'
-      ? { bg: 'var(--status-orange-soft)', color: 'var(--status-orange)', label: t.mobileStatusStarting }
-      : tunnel?.state === 'error'
-        ? { bg: 'var(--status-red-soft)', color: 'var(--status-red)', label: t.mobileStatusOff }
-        : { bg: 'var(--status-green-soft)', color: 'var(--status-green)', label: t.mobileStatusRunning };
+  const statusTone = resolveMobileStatusTone(running, tunnel?.state, t);
 
   return (
     <div
@@ -224,6 +278,8 @@ export function MobileAccessModal() {
       onClick={() => setMobileModalOpen(false)}
     >
       <div
+        role="dialog"
+        aria-modal="true"
         className="w-full max-w-[560px] max-h-[88vh] rounded-[16px] flex flex-col overflow-hidden ap-glass-modal"
         onClick={(e) => e.stopPropagation()}
       >
@@ -340,13 +396,15 @@ export function MobileAccessModal() {
                 <div className="py-6 flex flex-col items-center text-center gap-3.5">
                   <AlertTriangle className="w-6 h-6" style={{ color: 'var(--status-orange)' }} />
                   <p className="text-[13px] leading-relaxed max-w-[360px]" style={{ color: 'var(--text-2)' }}>
-                    {tunnel.error || 'Connection failed'}
+                    {resolveTunnelErrorText(tunnel, t)}
                   </p>
                   <button
                     type="button"
+                    disabled={retryingTunnel}
                     onClick={() => void handleRetryTunnel()}
-                    className="ap-btn-primary px-4 py-2 rounded-[10px] text-[13px] font-medium"
+                    className="ap-btn-primary px-4 py-2 rounded-[10px] text-[13px] font-medium inline-flex items-center gap-1.5 disabled:opacity-55"
                   >
+                    {retryingTunnel && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                     {t.mobileTunnelRetryBtn}
                   </button>
                 </div>
@@ -402,23 +460,28 @@ export function MobileAccessModal() {
                       </button>
                       <button
                         type="button"
-                        onClick={() => void refreshMobilePairing()}
-                        className="px-3 py-1.5 rounded-[9px] text-[12.5px] font-medium inline-flex items-center gap-1.5 whitespace-nowrap ap-ease hover:opacity-85"
+                        disabled={refreshingQr}
+                        onClick={() => void handleRefreshPairing()}
+                        className="px-3 py-1.5 rounded-[9px] text-[12.5px] font-medium inline-flex items-center gap-1.5 whitespace-nowrap ap-ease hover:opacity-85 disabled:opacity-55"
                         style={{
                           background: 'var(--bg-card)',
                           border: '1px solid var(--hairline)',
                           color: 'var(--text-1)',
                         }}
                       >
-                        <RefreshCw className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--text-2)' }} />
+                        <RefreshCw
+                          className={`w-3.5 h-3.5 shrink-0 ${refreshingQr ? 'animate-spin' : ''}`}
+                          style={{ color: 'var(--text-2)' }}
+                        />
                         {t.mobileRefreshQrBtn}
                       </button>
                     </div>
                     <div className="pt-0.5">
                       <button
                         type="button"
+                        disabled={retryingTunnel}
                         onClick={() => void handleRetryTunnel()}
-                        className="text-[11.5px] hover:underline"
+                        className="text-[11.5px] hover:underline disabled:opacity-55"
                         style={{ color: 'var(--text-3)' }}
                       >
                         {t.mobileTunnelSwitchLink}
@@ -437,10 +500,11 @@ export function MobileAccessModal() {
                   </p>
                   <button
                     type="button"
-                    onClick={() => void refreshMobilePairing()}
-                    className="ap-btn-primary px-4 py-2 rounded-[10px] text-[12.5px] font-medium inline-flex items-center gap-1.5 whitespace-nowrap mt-1.5"
+                    disabled={refreshingQr}
+                    onClick={() => void handleRefreshPairing()}
+                    className="ap-btn-primary px-4 py-2 rounded-[10px] text-[12.5px] font-medium inline-flex items-center gap-1.5 whitespace-nowrap mt-1.5 disabled:opacity-55"
                   >
-                    <RefreshCw className="w-3.5 h-3.5" />
+                    <RefreshCw className={`w-3.5 h-3.5 ${refreshingQr ? 'animate-spin' : ''}`} />
                     {t.mobileRefreshQrBtn}
                   </button>
                 </div>

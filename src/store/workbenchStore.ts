@@ -25,7 +25,7 @@ import {
 } from '@/domain/types';
 import { createStickyNote, isStickyEmpty, normalizeSticky } from '@/domain/stickies';
 import { mergeMobileShardItems } from '@/domain/mobileSync';
-import { deriveTaskTitle } from '@/domain/taskContent';
+import { buildTaskFieldsFromContent, getTaskDisplayTitle } from '@/domain/taskContent';
 import { pickNextProjectColor } from '@/domain/projectColor';
 import { shiftDate, todayStr } from '@/domain/date';
 import {
@@ -78,8 +78,141 @@ export interface InspectorTarget {
   id: string;
 }
 
+export type TaskSegKey = 'today' | 'overdue' | 'week' | 'month' | 'all' | 'done';
+export type KanbanSchedFilterKey = 'all' | 'scheduled' | 'unscheduled' | 'overdue';
+export type CalendarModeKey = 'day' | 'week' | 'month';
+export type ProjectViewModeKey = 'board' | 'grid';
+export type KnowledgeViewModeKey = 'view' | 'edit' | 'source' | 'split';
+export type StickyStatusFilterKey = 'all' | 'open' | 'autoOpen';
+export type ReviewGranularityKey = 'day' | 'week' | 'month' | 'year' | 'custom';
+
+/** 跨视图切换保持的筛选、折叠与浏览态（切换工作区或清空数据时统一重置） */
+export interface ViewStateSlice {
+  tasks: {
+    seg: TaskSegKey;
+    collapsedGroups: Record<string, boolean>;
+  };
+  kanban: {
+    query: string;
+    prioFilter: Priority | 0;
+    schedFilter: KanbanSchedFilterKey;
+    showOlderDone: boolean;
+  };
+  schedule: {
+    mode: CalendarModeKey;
+    cursorDate: string;
+    miniMonthOffset: number;
+    sidebarOpen: boolean;
+    searchQuery: string;
+    showTasksLayer: boolean;
+    showDoneLayer: boolean;
+    showNotesLayer: boolean;
+    showLunar: boolean;
+    hiddenProjectIds: string[];
+    unscheduledOpen: boolean;
+    showAllUnscheduled: boolean;
+  };
+  projects: {
+    viewMode: ProjectViewModeKey;
+    searchQuery: string;
+    showDone: boolean;
+  };
+  knowledge: {
+    treeQuery: string;
+    viewMode: KnowledgeViewModeKey;
+    sidebarCollapsed: boolean;
+    tocOpen: boolean;
+    collapsedFolders: string[];
+  };
+  notes: {
+    query: string;
+    activeTag: string;
+  };
+  stickies: {
+    query: string;
+    statusFilter: StickyStatusFilterKey;
+    colorFilter: StickyColor | '';
+  };
+  review: {
+    granularity: ReviewGranularityKey;
+    offset: number;
+    customStart: string;
+    customEnd: string;
+  };
+}
+
+/** 读取本地持久化的项目视图模式偏好 */
+function readSavedProjectViewMode(): ProjectViewModeKey {
+  try {
+    const raw = localStorage.getItem('anchor_projects_view_mode_v1');
+    if (raw === 'board' || raw === 'grid') return raw;
+  } catch {
+    // 忽略受限存储异常
+  }
+  return 'board';
+}
+
+/** 构造默认的跨视图状态切片 */
+function createDefaultViewState(today: string): ViewStateSlice {
+  return {
+    tasks: {
+      seg: 'today',
+      collapsedGroups: {},
+    },
+    kanban: {
+      query: '',
+      prioFilter: 0,
+      schedFilter: 'all',
+      showOlderDone: false,
+    },
+    schedule: {
+      mode: 'month',
+      cursorDate: today,
+      miniMonthOffset: 0,
+      sidebarOpen: true,
+      searchQuery: '',
+      showTasksLayer: true,
+      showDoneLayer: true,
+      showNotesLayer: false,
+      showLunar: true,
+      hiddenProjectIds: [],
+      unscheduledOpen: true,
+      showAllUnscheduled: false,
+    },
+    projects: {
+      viewMode: readSavedProjectViewMode(),
+      searchQuery: '',
+      showDone: false,
+    },
+    knowledge: {
+      treeQuery: '',
+      viewMode: 'view',
+      sidebarCollapsed: false,
+      tocOpen: false,
+      collapsedFolders: [],
+    },
+    notes: {
+      query: '',
+      activeTag: '',
+    },
+    stickies: {
+      query: '',
+      statusFilter: 'all',
+      colorFilter: '',
+    },
+    review: {
+      granularity: 'week',
+      offset: 0,
+      customStart: shiftDate(today, -6),
+      customEnd: today,
+    },
+  };
+}
+
 interface WorkbenchState {
   ready: boolean;
+  /** 响应式当前自然日（YYYY-MM-DD），跨午夜自动推进并驱动全站重算 */
+  today: string;
   config: AppConfig;
   data: WorkspaceData;
   view: ViewKey;
@@ -88,6 +221,11 @@ interface WorkbenchState {
   quickCapturePreviewOpen: boolean;
   taskProjectFilter: string;
   activeDocPath: string | null;
+  /** 从搜索面板或日程跳转到指定灵感卡片的目标编号与递增序号 */
+  focusedNoteId: string | null;
+  focusedNoteSeq: number;
+  /** 跨视图切换保留的筛选与折叠状态 */
+  viewState: ViewStateSlice;
   openStickyIds: string[];
   syncStatus: SyncStatus;
   lastError: string | null;
@@ -120,6 +258,8 @@ interface WorkbenchState {
 
   // Lifecycle
   init: () => Promise<void>;
+  /** 核对系统日期是否跨越午夜；跨日时自动推进 today、执行待办顺延并刷新托盘 */
+  syncCurrentDate: () => boolean;
   handleExternalChange: (opts?: {
     source?: 'watcher' | 'focus' | 'quick-capture' | 'manual';
   }) => Promise<void>;
@@ -136,6 +276,17 @@ interface WorkbenchState {
   setTaskProjectFilter: (projectId: string) => void;
   setActiveDocPath: (relPath: string | null) => void;
   openDoc: (relPath: string) => void;
+  /** 跳转到灵感视图并定位高亮指定灵感卡片 */
+  focusNote: (noteId: string) => void;
+  /** 消费完灵感定位状态后清空标记 */
+  clearFocusedNote: () => void;
+  /** 增量更新指定视图的持久化筛选/折叠状态 */
+  patchViewState: <K extends keyof ViewStateSlice>(
+    section: K,
+    patch: Partial<ViewStateSlice[K]>,
+  ) => void;
+  /** 重置全部视图筛选与折叠状态（切工作区或清空数据时调用） */
+  resetViewState: () => void;
   togglePinDoc: (relPath: string) => Promise<void>;
   setDocOrder: (docOrder: Record<string, string[]>) => void;
   pushToast: (message: string, tone?: 'ok' | 'err' | 'info', action?: ToastAction) => void;
@@ -215,6 +366,8 @@ interface WorkbenchState {
     >,
   ) => void;
   moveTaskStatus: (id: string, status: TaskStatus, order?: number) => void;
+  /** 看板列重编号落盘：当局部拖拽中点精度不足时将整列等距重排并更新拖入任务状态 */
+  reorderKanbanColumn: (status: TaskStatus, orderedIds: string[], movedTaskId?: string) => void;
   scheduleTask: (
     id: string,
     schedule: { startDate?: string; due: string; startTime?: string; endTime?: string },
@@ -477,8 +630,11 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
     return { next: base, touchedShards: [], rolled: 0 };
   };
 
+  const initialToday = todayStr();
+
   return {
     ready: false,
+    today: initialToday,
     config: {
       storageMode: 'local',
       localDataDir: '',
@@ -511,6 +667,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
     quickCapturePreviewOpen: false,
     taskProjectFilter: '',
     activeDocPath: null,
+    focusedNoteId: null,
+    focusedNoteSeq: 0,
+    viewState: createDefaultViewState(initialToday),
     openStickyIds: [],
     syncStatus: 'idle',
     lastError: null,
@@ -543,6 +702,88 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
       set((s) => ({ warnings: s.warnings.filter((_, i) => i !== idx) }));
     },
 
+    syncCurrentDate: () => {
+      const nextToday = todayStr();
+      const prevToday = get().today;
+      if (nextToday === prevToday) return false;
+      const { next, touchedShards, rolled } = applyRolloversIfNeeded(get().data);
+      const prevViewState = get().viewState;
+      const nextScheduleCursor =
+        prevViewState.schedule.cursorDate === prevToday
+          ? nextToday
+          : prevViewState.schedule.cursorDate;
+      const nextReviewEnd =
+        prevViewState.review.customEnd === prevToday
+          ? nextToday
+          : prevViewState.review.customEnd;
+      const nextReviewStart =
+        prevViewState.review.customEnd === prevToday &&
+        prevViewState.review.customStart === shiftDate(prevToday, -6)
+          ? shiftDate(nextToday, -6)
+          : prevViewState.review.customStart;
+
+      set({
+        today: nextToday,
+        data: next,
+        viewState: {
+          ...prevViewState,
+          schedule: {
+            ...prevViewState.schedule,
+            cursorDate: nextScheduleCursor,
+          },
+          review: {
+            ...prevViewState.review,
+            customStart: nextReviewStart,
+            customEnd: nextReviewEnd,
+          },
+        },
+      });
+      syncTrayForData(next, get().config.lang, true);
+      if (touchedShards.length > 0) {
+        schedulePersist(touchedShards);
+      }
+      if (rolled > 0) {
+        const zh = get().config.lang === 'zh';
+        get().pushToast(
+          zh
+            ? `昨日有 ${rolled} 件待办未完成，已自动带到今天`
+            : `${rolled} unfinished task(s) carried into today`,
+          'info',
+        );
+      }
+      return true;
+    },
+
+    focusNote: (noteId) => {
+      set((s) => ({
+        focusedNoteId: noteId,
+        focusedNoteSeq: s.focusedNoteSeq + 1,
+      }));
+      get().setView('notes', null);
+    },
+
+    clearFocusedNote: () => {
+      set({ focusedNoteId: null });
+    },
+
+    patchViewState: (section, patch) => {
+      set((s) => ({
+        viewState: {
+          ...s.viewState,
+          [section]: {
+            ...s.viewState[section],
+            ...patch,
+          },
+        },
+      }));
+    },
+
+    resetViewState: () => {
+      set((s) => ({
+        viewState: createDefaultViewState(s.today),
+      }));
+    },
+
     init: async () => {
       // Run startup disk reads sequentially so macOS TCC never receives overlapping
       // concurrent folder-access requests from parallel IPC worker threads.
@@ -571,6 +812,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
 
       set({
         ready: true,
+        today: todayStr(),
         config: effectiveConfig,
         data: next,
         warnings: loaded.warnings,
@@ -703,7 +945,13 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
 
     checkForUpdates: async (silent = false) => {
       const current = get().updateState;
-      if (current.status === 'checking' || current.status === 'downloading') return;
+      if (
+        current.status === 'checking' ||
+        current.status === 'downloading' ||
+        current.status === 'ready'
+      ) {
+        return;
+      }
       const zh = get().config.lang === 'zh';
       set({ lastUpdateCheckAt: Date.now() });
       if (!silent) {
@@ -745,6 +993,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
               version: res.version,
               fallbackUrl: res.fallbackUrl,
             },
+            updateModalOpen: false,
           });
           get().pushToast(zh ? '当前已是最新版本' : 'You are up to date');
         }
@@ -855,7 +1104,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
 
     downloadAndInstallUpdate: async () => {
       const st = get().updateState;
-      if (st.status === 'downloading') return;
+      if (st.status === 'downloading' || st.status === 'ready') return;
       const zh = get().config.lang === 'zh';
 
       await flushRegisteredBeforeHooks();
@@ -911,6 +1160,18 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
     relaunchToApplyUpdate: async () => {
       await flushRegisteredBeforeHooks();
       await get().flushPendingWrites();
+      try {
+        await storageApi.flushAllWindows(false);
+      } catch {
+        // 跨窗刷盘失败不阻塞更新重启
+      }
+      if (get().mobileStatus?.running) {
+        try {
+          await storageApi.stopMobileServer();
+        } catch {
+          // 停服失败不阻塞更新重启
+        }
+      }
       await relaunchApplication();
     },
 
@@ -1228,6 +1489,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
           gitStatus,
           warnings: loaded.warnings,
           inspector: null,
+          taskProjectFilter: '',
+          focusedNoteId: null,
+          viewState: createDefaultViewState(get().today),
           syncStatus: 'saved',
         });
         syncTrayForData(next, config.lang);
@@ -1269,6 +1533,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
           warnings: workspace.warnings,
           inspector: null,
           taskProjectFilter: '',
+          focusedNoteId: null,
+          viewState: createDefaultViewState(get().today),
           syncStatus: 'saved',
         });
         syncTrayForData(next, config.lang);
@@ -1552,7 +1818,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
       const now = Date.now();
       const trimmedNote = note.trim();
       const trimmedTitle = title.trim();
-      const finalTitle = trimmedTitle || deriveTaskTitle(trimmedNote, attachments);
+      const derivedFromNote = buildTaskFieldsFromContent(trimmedNote, attachments, true).title;
+      const finalTitle = trimmedTitle || derivedFromNote;
       const finalNote = trimmedNote || finalTitle;
       const raw: Task = {
         id: createId(),
@@ -1627,13 +1894,14 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
     moveTaskStatus: (id, status, order) => {
       const now = Date.now();
       const prev = get().data;
+      const lang = get().config.lang;
       let projToTouch = '';
       let becameDoneTitle = '';
 
       const tasks = prev.tasks.map((t) => {
         if (t.id !== id) return t;
         const done = status === 'done';
-        if (done && !t.done) becameDoneTitle = t.title;
+        if (done && !t.done) becameDoneTitle = getTaskDisplayTitle(t, lang);
         if (t.projectId) projToTouch = t.projectId;
         return {
           ...t,
@@ -1645,17 +1913,87 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
         };
       });
 
-      const projects = projToTouch
-        ? prev.projects.map((p) => (p.id === projToTouch ? { ...p, updatedAt: now } : p))
-        : prev.projects;
+      let projects = prev.projects;
+      if (projToTouch) {
+        projects = prev.projects.map((p) => {
+          if (p.id === projToTouch) {
+            return { ...p, updatedAt: now };
+          }
+          return p;
+        });
+      }
 
       const data: WorkspaceData = { ...prev, tasks, projects };
       set({ data });
-      syncTrayForData(data, get().config.lang);
+      syncTrayForData(data, lang);
       schedulePersist(projToTouch ? ['tasks', 'projects'] : ['tasks']);
 
       if (becameDoneTitle) {
-        const zh = get().config.lang === 'zh';
+        const zh = lang === 'zh';
+        get().pushToast(
+          zh ? `已完成：${becameDoneTitle.slice(0, 18)}` : `Done: ${becameDoneTitle.slice(0, 22)}`,
+        );
+      }
+    },
+
+    reorderKanbanColumn: (status, orderedIds, movedTaskId) => {
+      const now = Date.now();
+      const prev = get().data;
+      const lang = get().config.lang;
+      const orderById = new Map<string, number>();
+      const baseOrder = Math.max(now, orderedIds.length * 1000 + 10000);
+      orderedIds.forEach((taskId, idx) => {
+        orderById.set(taskId, baseOrder - idx * 1000);
+      });
+
+      let projToTouch = '';
+      let becameDoneTitle = '';
+      const tasks = prev.tasks.map((t) => {
+        const nextOrder = orderById.get(t.id);
+        if (nextOrder === undefined) return t;
+        const isMoved = t.id === movedTaskId;
+        let nextStatus: TaskStatus;
+        if (isMoved) {
+          nextStatus = status;
+        } else if (t.status) {
+          nextStatus = t.status;
+        } else {
+          nextStatus = t.done ? 'done' : 'todo';
+        }
+        const nextDone = nextStatus === 'done';
+        if (isMoved && nextDone && !t.done) {
+          becameDoneTitle = getTaskDisplayTitle(t, lang);
+        }
+        if (isMoved && t.projectId) {
+          projToTouch = t.projectId;
+        }
+        return {
+          ...t,
+          status: nextStatus,
+          done: nextDone,
+          doneAt: nextDone ? (t.doneAt ?? now) : null,
+          order: nextOrder,
+          updatedAt: now,
+        };
+      });
+
+      let projects = prev.projects;
+      if (projToTouch) {
+        projects = prev.projects.map((p) => {
+          if (p.id === projToTouch) {
+            return { ...p, updatedAt: now };
+          }
+          return p;
+        });
+      }
+
+      const data: WorkspaceData = { ...prev, tasks, projects };
+      set({ data });
+      syncTrayForData(data, lang);
+      schedulePersist(projToTouch ? ['tasks', 'projects'] : ['tasks']);
+
+      if (becameDoneTitle) {
+        const zh = lang === 'zh';
         get().pushToast(
           zh ? `已完成：${becameDoneTitle.slice(0, 18)}` : `Done: ${becameDoneTitle.slice(0, 22)}`,
         );
@@ -1687,9 +2025,15 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
         return next;
       });
 
-      const projects = projToTouch
-        ? prev.projects.map((p) => (p.id === projToTouch ? { ...p, updatedAt: now } : p))
-        : prev.projects;
+      let projects = prev.projects;
+      if (projToTouch) {
+        projects = prev.projects.map((p) => {
+          if (p.id === projToTouch) {
+            return { ...p, updatedAt: now };
+          }
+          return p;
+        });
+      }
 
       const data: WorkspaceData = { ...prev, tasks, projects };
       set({ data });
@@ -1697,10 +2041,11 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
       schedulePersist(projToTouch ? ['tasks', 'projects'] : ['tasks']);
 
       if (completedTask) {
-        const zh = get().config.lang === 'zh';
-        const ct = completedTask as Task;
+        const lang = get().config.lang;
+        const zh = lang === 'zh';
+        const displayTitle = getTaskDisplayTitle(completedTask as Task, lang);
         get().pushToast(
-          zh ? `已完成：${ct.title.slice(0, 18)}` : `Done: ${ct.title.slice(0, 22)}`,
+          zh ? `已完成：${displayTitle.slice(0, 18)}` : `Done: ${displayTitle.slice(0, 22)}`,
         );
       }
     },
@@ -1709,23 +2054,38 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
       const now = Date.now();
       const tomorrow = shiftDate(todayStr(), 1);
       const prev = get().data;
+      let targetDue = tomorrow;
       const tasks = prev.tasks.map((t) => {
         if (t.id !== id) return t;
-        const nextStart = t.startDate && t.startDate > tomorrow ? '' : t.startDate;
+        // 截止日在明天及之后的未来待办按当前截止日顺延 +1 天并保留原开始日期；其余待办顺延至明天
+        const isFutureTask = !!t.due && t.due >= tomorrow;
+        const nextDue = isFutureTask ? shiftDate(t.due, 1) : tomorrow;
+        targetDue = nextDue;
+        let nextStart = t.startDate;
+        if (!isFutureTask && nextStart && nextStart > nextDue) {
+          nextStart = '';
+        }
         return {
           ...t,
           startDate: nextStart,
-          due: tomorrow,
+          due: nextDue,
           rolls: (t.rolls || 0) + 1,
           carriedDate: null,
           updatedAt: now,
         };
       });
       const data: WorkspaceData = { ...prev, tasks };
+      const lang = get().config.lang;
+      const zh = lang === 'zh';
       set({ data });
-      syncTrayForData(data, get().config.lang);
+      syncTrayForData(data, lang);
       schedulePersist(['tasks']);
-      get().pushToast(get().config.lang === 'zh' ? '已顺延到明天' : 'Postponed to tomorrow');
+      if (targetDue === tomorrow) {
+        get().pushToast(zh ? '已顺延到明天' : 'Postponed to tomorrow');
+      } else {
+        const shortDate = targetDue.slice(5).replace('-', '/');
+        get().pushToast(zh ? `已顺延至 ${shortDate}` : `Postponed to ${shortDate}`);
+      }
     },
 
     postponeAllOverdue: () => {
@@ -1883,6 +2243,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
         scheduleAutoPushIfEnabled();
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
+        dirtyShards.add('stickies');
         set({ syncStatus: 'error', lastError: msg });
         get().pushToast(msg, 'err');
       }
@@ -1909,6 +2270,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
         scheduleAutoPushIfEnabled();
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
+        dirtyShards.add('stickies');
         set({ syncStatus: 'error', lastError: msg });
         get().pushToast(msg, 'err');
       }
@@ -1936,6 +2298,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
         scheduleAutoPushIfEnabled();
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
+        dirtyShards.add('stickies');
         set({ syncStatus: 'error', lastError: msg });
         get().pushToast(msg, 'err');
       }
@@ -1978,14 +2341,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
       const target = (get().data.stickies || []).find((s) => s.id === id && isActive(s));
       if (!target) return;
       const nextPinned = !target.pinned;
+      // updateSticky 会调用 upsert_sticky_cmd 同步落盘并刷新对应便签窗的置顶状态，无需再发起重复写盘
       await get().updateSticky(id, { pinned: nextPinned });
-      if (isTauriRuntime()) {
-        try {
-          await storageApi.setStickyPinned(id, nextPinned);
-        } catch {
-          // updateSticky already persisted & applied pin
-        }
-      }
     },
 
     toggleStickyAutoOpen: async (id) => {
@@ -2130,7 +2487,17 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
       const normalized = normalizeWorkspace(incoming);
       const prev = get().data;
       const next = mode === 'replace' ? normalized : mergeWorkspaces(prev, normalized);
-      set({ data: next, inspector: null });
+      set({
+        data: next,
+        inspector: null,
+        ...(mode === 'replace'
+          ? {
+              taskProjectFilter: '',
+              focusedNoteId: null,
+              viewState: createDefaultViewState(get().today),
+            }
+          : {}),
+      });
       syncTrayForData(next, get().config.lang);
       const shards = allPersonalShards();
       if (mode === 'replace') {
@@ -2170,7 +2537,13 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
         notes: markTombstone(prev.notes),
         stickies: markTombstone(prev.stickies),
       };
-      set({ data: wiped, inspector: null, taskProjectFilter: '' });
+      set({
+        data: wiped,
+        inspector: null,
+        taskProjectFilter: '',
+        focusedNoteId: null,
+        viewState: createDefaultViewState(get().today),
+      });
       syncTrayForData(wiped, get().config.lang);
       void storageApi.closeAllStickyWindows();
       schedulePersist(allPersonalShards());

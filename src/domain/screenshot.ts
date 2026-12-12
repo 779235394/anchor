@@ -436,6 +436,38 @@ export function undoAnnotation(stack: readonly AnnotationOp[]): AnnotationOp[] {
   return stack.slice(0, -1);
 }
 
+/** 按给定逻辑像素偏移量平移单条截图标注（移动选区时保持标注与画面同步） */
+export function translateAnnotationOp(op: AnnotationOp, dx: number, dy: number): AnnotationOp {
+  if (dx === 0 && dy === 0) return op;
+  if (op.kind === 'rect') {
+    return { ...op, x: op.x + dx, y: op.y + dy };
+  }
+  if (op.kind === 'arrow') {
+    return {
+      ...op,
+      from: { x: op.from.x + dx, y: op.from.y + dy },
+      to: { x: op.to.x + dx, y: op.to.y + dy },
+    };
+  }
+  if (op.kind === 'mosaic') {
+    return {
+      ...op,
+      points: op.points.map((pt) => ({ x: pt.x + dx, y: pt.y + dy })),
+    };
+  }
+  return { ...op, x: op.x + dx, y: op.y + dy };
+}
+
+/** 批量平移截图标注列表 */
+export function translateAnnotations(
+  ops: readonly AnnotationOp[],
+  dx: number,
+  dy: number,
+): AnnotationOp[] {
+  if (dx === 0 && dy === 0 || ops.length === 0) return [...ops];
+  return ops.map((op) => translateAnnotationOp(op, dx, dy));
+}
+
 export function rgbToHex(r: number, g: number, b: number): string {
   const hex = (n: number) => clamp(Math.round(n), 0, 255).toString(16).padStart(2, '0');
   return `#${hex(r)}${hex(g)}${hex(b)}`.toUpperCase();

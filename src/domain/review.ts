@@ -20,6 +20,7 @@ import {
 } from './date';
 import { getBaseName, getParentRelPath, stripMdExtension, type DocEntry } from './docs';
 import { markdownToPlainText } from './markdown';
+import { getTaskDisplayTitle } from './taskContent';
 
 export type ReviewGranularity = 'day' | 'week' | 'month' | 'year' | 'custom';
 
@@ -37,6 +38,12 @@ export interface ProjectEffortItem {
   name: string;
   count: number;
   share: number;
+}
+
+export interface ReviewBlockerItem {
+  task: Task;
+  isConfirm: boolean;
+  overdueDays: number;
 }
 
 export interface ReviewSnapshot {
@@ -64,6 +71,8 @@ export interface ReviewSnapshot {
   blockers: {
     overdueTasks: Task[];
     confirmTasks: Task[];
+    /** 按任务编号去重合并后的待跟进与逾期清单（避免既待确认又逾期的任务重复计数与展示） */
+    items: ReviewBlockerItem[];
     totalCount: number;
   };
 }
@@ -252,6 +261,19 @@ export function computeReview(
     .filter((t) => t.status === 'confirm' && !t.done)
     .sort((a, b) => a.prio - b.prio || b.updatedAt - a.updatedAt);
 
+  // 按任务 id 去重汇总阻塞项：既待确认又逾期的任务合并为单条并保留双态标签
+  const blockerMap = new Map<string, ReviewBlockerItem>();
+  for (const t of confirmTasks) {
+    const overdueDays = t.due && t.due < today ? Math.max(0, -dayDiff(today, t.due)) : 0;
+    blockerMap.set(t.id, { task: t, isConfirm: true, overdueDays });
+  }
+  for (const t of overdueTasks) {
+    if (blockerMap.has(t.id)) continue;
+    const overdueDays = Math.max(0, -dayDiff(today, t.due));
+    blockerMap.set(t.id, { task: t, isConfirm: false, overdueDays });
+  }
+  const blockerItems = [...blockerMap.values()];
+
   return {
     period,
     weekStart: startDate,
@@ -276,7 +298,8 @@ export function computeReview(
     blockers: {
       overdueTasks,
       confirmTasks,
-      totalCount: overdueTasks.length + confirmTasks.length,
+      items: blockerItems,
+      totalCount: blockerItems.length,
     },
   };
 }
@@ -333,7 +356,7 @@ function formatReportHeading(period: ReviewPeriod, lang: Lang): string {
 export function generateReviewMarkdown(
   review: ReviewSnapshot,
   data: WorkspaceData,
-  today: string,
+  _today: string,
   lang: Lang,
 ): string {
   const activeProjects = data.projects.filter(isActive);
@@ -373,7 +396,8 @@ export function generateReviewMarkdown(
       for (const t of review.personal.doneTasks) {
         const pn = t.projectId && projName(t.projectId) ? ` [${projName(t.projectId)}]` : '';
         const dt = t.doneAt ? ` (${formatMdTimestamp(t.doneAt, isSingleDay)})` : '';
-        lines.push(`- **(P${t.prio})** ${t.title}${pn}${dt}`);
+        const displayTitle = getTaskDisplayTitle(t, 'en');
+        lines.push(`- **(P${t.prio})** ${displayTitle}${pn}${dt}`);
       }
     }
 
@@ -382,7 +406,8 @@ export function generateReviewMarkdown(
       for (const t of review.personal.createdTasks) {
         const st: TaskStatus = t.status || (t.done ? 'done' : 'todo');
         const pn = t.projectId && projName(t.projectId) ? ` [${projName(t.projectId)}]` : '';
-        lines.push(`- **[${statusTag(st, 'en')}]** (P${t.prio}) ${t.title}${pn}`);
+        const displayTitle = getTaskDisplayTitle(t, 'en');
+        lines.push(`- **[${statusTag(st, 'en')}]** (P${t.prio}) ${displayTitle}${pn}`);
       }
     }
 
@@ -412,13 +437,18 @@ export function generateReviewMarkdown(
     if (review.blockers.totalCount === 0) {
       lines.push('- No pending confirmations or overdue items.');
     } else {
-      for (const t of review.blockers.confirmTasks) {
-        lines.push(`- **[Pending Confirm] ${t.title}**`);
-      }
-      for (const t of review.blockers.overdueTasks) {
-        const od = -dayDiff(today, t.due);
-        const rolls = t.rolls ? ` (postponed ${t.rolls}×)` : '';
-        lines.push(`- **[Overdue ${od}d] ${t.title}**${rolls}`);
+      for (const item of review.blockers.items) {
+        const displayTitle = getTaskDisplayTitle(item.task, 'en');
+        const rolls = item.overdueDays > 0 && item.task.rolls ? ` (postponed ${item.task.rolls}×)` : '';
+        let badge = '';
+        if (item.isConfirm && item.overdueDays > 0) {
+          badge = `[Pending Confirm · Overdue ${item.overdueDays}d]`;
+        } else if (item.isConfirm) {
+          badge = '[Pending Confirm]';
+        } else {
+          badge = `[Overdue ${item.overdueDays}d]`;
+        }
+        lines.push(`- **${badge} ${displayTitle}**${rolls}`);
       }
     }
     return lines.join('\n') + '\n';
@@ -455,7 +485,8 @@ export function generateReviewMarkdown(
     for (const t of review.personal.doneTasks) {
       const pn = t.projectId && projName(t.projectId) ? ` [${projName(t.projectId)}]` : '';
       const dt = t.doneAt ? `（${formatMdTimestamp(t.doneAt, isSingleDay)}）` : '';
-      lines.push(`- **(P${t.prio})** ${t.title}${pn}${dt}`);
+      const displayTitle = getTaskDisplayTitle(t, 'zh');
+      lines.push(`- **(P${t.prio})** ${displayTitle}${pn}${dt}`);
     }
   }
 
@@ -464,7 +495,8 @@ export function generateReviewMarkdown(
     for (const t of review.personal.createdTasks) {
       const st: TaskStatus = t.status || (t.done ? 'done' : 'todo');
       const pn = t.projectId && projName(t.projectId) ? ` [${projName(t.projectId)}]` : '';
-      lines.push(`- **【${statusTag(st, 'zh')}】** (P${t.prio}) ${t.title}${pn}`);
+      const displayTitle = getTaskDisplayTitle(t, 'zh');
+      lines.push(`- **【${statusTag(st, 'zh')}】** (P${t.prio}) ${displayTitle}${pn}`);
     }
   }
 
@@ -494,13 +526,18 @@ export function generateReviewMarkdown(
   if (review.blockers.totalCount === 0) {
     lines.push('- 当前没有待确认或逾期事项，推进顺畅。');
   } else {
-    for (const t of review.blockers.confirmTasks) {
-      lines.push(`- **【待确认】${t.title}**`);
-    }
-    for (const t of review.blockers.overdueTasks) {
-      const od = -dayDiff(today, t.due);
-      const rolls = t.rolls ? `（已顺延 ${t.rolls} 次）` : '';
-      lines.push(`- **【待办逾期 ${od} 天】${t.title}**${rolls}`);
+    for (const item of review.blockers.items) {
+      const displayTitle = getTaskDisplayTitle(item.task, 'zh');
+      const rolls = item.overdueDays > 0 && item.task.rolls ? `（已顺延 ${item.task.rolls} 次）` : '';
+      let badge = '';
+      if (item.isConfirm && item.overdueDays > 0) {
+        badge = `【待确认 · 逾期 ${item.overdueDays} 天】`;
+      } else if (item.isConfirm) {
+        badge = '【待确认】';
+      } else {
+        badge = `【待办逾期 ${item.overdueDays} 天】`;
+      }
+      lines.push(`- **${badge}${displayTitle}**${rolls}`);
     }
   }
 

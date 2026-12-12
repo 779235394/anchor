@@ -2,7 +2,9 @@ use crate::quick_capture::toggle_quick_capture_window;
 use std::sync::Mutex;
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
-use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::tray::TrayIconBuilder;
+#[cfg(not(target_os = "macos"))]
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 
 pub const TRAY_ID: &str = "anchor-main-tray";
@@ -126,12 +128,22 @@ pub fn setup_tray(app: &AppHandle<tauri::Wry>) -> Result<TrayState, Box<dyn std:
 
     let tray_icon = Image::from_bytes(icon_bytes)?;
 
+    // macOS 菜单栏图标遵循系统习惯：左键直接弹出菜单；Windows/其他平台保持左键切主窗显隐、右键弹菜单
+    let show_menu_on_left = cfg!(target_os = "macos");
+
     let builder = TrayIconBuilder::with_id(TRAY_ID)
         .icon(tray_icon)
         .menu(&menu)
         .tooltip("Anchor 锚点")
-        .show_menu_on_left_click(false)
-        .on_menu_event(|app, event| match event.id.as_ref() {
+        .show_menu_on_left_click(show_menu_on_left)
+        .on_menu_event(|app, event| {
+            let spec = crate::current_shortcuts_spec(app);
+            crate::hotkey_diag::log_tray_snapshot(
+                app,
+                &format!("menu:{}", event.id.as_ref()),
+                spec.as_ref(),
+            ); // [DEBUG-hk91]
+            match event.id.as_ref() {
             MENU_OPEN => show_main_window(app),
             MENU_QUICK_CAPTURE => {
                 let app_handle = app.clone();
@@ -171,24 +183,29 @@ pub fn setup_tray(app: &AppHandle<tauri::Wry>) -> Result<TrayState, Box<dyn std:
                 crate::request_graceful_exit(app);
             }
             _ => {}
-        })
-        .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = event
-            {
-                let app = tray.app_handle();
-                if let Some(win) = app.get_webview_window("main") {
-                    if win.is_visible().unwrap_or(false) && win.is_focused().unwrap_or(false) {
-                        let _ = win.hide();
-                    } else {
-                        show_main_window(app);
-                    }
-                }
             }
         });
+
+    #[cfg(not(target_os = "macos"))]
+    let builder = builder.on_tray_icon_event(|tray, event| {
+        if let TrayIconEvent::Click {
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+            ..
+        } = event
+        {
+            let app = tray.app_handle();
+            let spec = crate::current_shortcuts_spec(app);
+            crate::hotkey_diag::log_tray_snapshot(app, "tray_left_click", spec.as_ref()); // [DEBUG-hk91]
+            if let Some(win) = app.get_webview_window("main") {
+                if win.is_visible().unwrap_or(false) && win.is_focused().unwrap_or(false) {
+                    let _ = win.hide();
+                } else {
+                    show_main_window(app);
+                }
+            }
+        }
+    });
 
     #[cfg(target_os = "macos")]
     let builder = builder.icon_as_template(false);

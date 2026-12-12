@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, BookOpen, Check, FolderPlus, X } from 'lucide-react';
 import type { Note } from '@/domain/types';
-import { todayStr } from '@/domain/date';
 import {
   buildConsolidatedNotesMarkdown,
   getBaseName,
@@ -15,6 +14,7 @@ import {
 import { getDict } from '@/i18n';
 import { storageApi } from '@/services/storage';
 import { useWorkbenchStore } from '@/store/workbenchStore';
+import { isImeComposing, useDialogA11y } from '@/hooks/useDialogA11y';
 
 interface ConsolidateNotesModalProps {
   notes: Note[] | null;
@@ -27,11 +27,11 @@ export function ConsolidateNotesModal({
   onClose,
   onSuccess,
 }: ConsolidateNotesModalProps) {
+  const today = useWorkbenchStore((s) => s.today);
   const lang = useWorkbenchStore((s) => s.config.lang);
   const deleteNote = useWorkbenchStore((s) => s.deleteNote);
   const pushToast = useWorkbenchStore((s) => s.pushToast);
   const t = getDict(lang);
-  const today = todayStr();
 
   const [entries, setEntries] = useState<DocEntry[]>([]);
   const [title, setTitle] = useState('');
@@ -71,18 +71,7 @@ export function ConsolidateNotesModal({
     };
   }, [notes, today, lang]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        onClose();
-      }
-    };
-    window.addEventListener('keydown', onKeyDown, true);
-    return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [open, onClose]);
+  useDialogA11y(open, onClose);
 
   const folderPaths = useMemo(
     () =>
@@ -165,9 +154,12 @@ export function ConsolidateNotesModal({
       onClick={onClose}
     >
       <div
+        role="dialog"
+        aria-modal="true"
         className="w-full max-w-[500px] rounded-[16px] p-6 space-y-4 ap-glass-modal"
         onClick={(e) => e.stopPropagation()}
         onKeyDown={(e) => {
+          if (isImeComposing(e)) return;
           if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
             e.preventDefault();
             void handleSubmit();
@@ -261,6 +253,7 @@ export function ConsolidateNotesModal({
                 value={newDirName}
                 onChange={(e) => setNewDirName(e.target.value)}
                 onKeyDown={(e) => {
+                  if (isImeComposing(e)) return;
                   if (e.key === 'Enter') {
                     e.preventDefault();
                     void handleCreateFolder();

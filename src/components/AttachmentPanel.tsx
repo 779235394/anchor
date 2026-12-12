@@ -14,9 +14,10 @@ import {
 import { createId, type Attachment } from '@/domain/types';
 import { extractLocalFilePaths } from '@/domain/markdown';
 import { getDict } from '@/i18n';
-import { isTauriRuntime, storageApi } from '@/services/storage';
+import { isTauriRuntime, registerNativeDropZone, storageApi } from '@/services/storage';
 import { workspaceImageCache } from '@/services/boundedImageCache';
 import { useWorkbenchStore } from '@/store/workbenchStore';
+import { isImeComposing, useDialogA11y } from '@/hooks/useDialogA11y';
 
 function formatBytes(bytes?: number): string {
   if (!bytes || bytes <= 0) return '';
@@ -371,20 +372,23 @@ export function AttachmentPanel({
   const [dragOver, setDragOver] = useState(false);
   const [lightbox, setLightbox] = useState<{ att: Attachment; src: string } | null>(null);
 
+  const rootRef = useRef<HTMLDivElement | null>(null);
   const webImgRef = useRef<HTMLInputElement | null>(null);
   const webFileRef = useRef<HTMLInputElement | null>(null);
 
+  useDialogA11y(!!lightbox, () => setLightbox(null));
+
+  // 注册 Tauri 原生文件拖拽区域，使操作系统拖入图片或文件时与普通 DOM 拖拽体验一致
   useEffect(() => {
-    if (!lightbox) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.stopPropagation();
-        setLightbox(null);
-      }
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
-  }, [lightbox]);
+    return registerNativeDropZone({
+      getElement: () => rootRef.current,
+      priority: embedded ? 4 : 3,
+      onHoverChange: (hover) => setDragOver(hover),
+      onDropPaths: (paths) => {
+        void ingestLocalPathsToAttachments(paths, onAdd, pushToast, t.attAdded, t.attLargeWarn);
+      },
+    });
+  }, [embedded, onAdd, pushToast, t.attAdded, t.attLargeWarn]);
 
   const ingestFileList = async (files: FileList | File[]) => {
     await ingestBrowserFilesToAttachments(files, onAdd, pushToast, t.attAdded, t.attLargeWarn);
@@ -441,27 +445,27 @@ export function AttachmentPanel({
   };
 
   const handlePaste = (e: React.ClipboardEvent) => {
-    const items = e.clipboardData?.items;
-    if (!items) return;
-    const pastedFiles: File[] = [];
-    for (const item of Array.from(items)) {
-      if (item.kind === 'file') {
-        const f = item.getAsFile();
-        if (f) pastedFiles.push(f);
-      }
-    }
-    if (pastedFiles.length > 0) {
-      e.preventDefault();
-      void ingestFileList(pastedFiles);
+    if (e.defaultPrevented) return;
+    interceptSmartPaste(e, onAdd, pushToast, t.attAdded, t.attLargeWarn);
+  };
+
+  const handleDragOver = (e: React.DragEvent) => {
+    if (!Array.from(e.dataTransfer.types).includes('Files')) return;
+    e.preventDefault();
+    setDragOver(true);
+  };
+
+  const handleDragLeave = (e: React.DragEvent) => {
+    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+      setDragOver(false);
     }
   };
 
   const handleDrop = (e: React.DragEvent) => {
+    if (!e.dataTransfer?.files?.length) return;
     e.preventDefault();
     setDragOver(false);
-    if (e.dataTransfer?.files?.length) {
-      void ingestFileList(e.dataTransfer.files);
-    }
+    void ingestFileList(e.dataTransfer.files);
   };
 
   const images = attachments.filter((a) => a.kind === 'image');
@@ -497,6 +501,8 @@ export function AttachmentPanel({
     lightbox &&
     createPortal(
       <div
+        role="dialog"
+        aria-modal="true"
         className="fixed inset-0 z-50 flex flex-col items-center justify-center p-6 gap-3"
         style={{ background: 'rgba(10, 12, 18, 0.84)' }}
         onClick={() => setLightbox(null)}
@@ -556,6 +562,7 @@ export function AttachmentPanel({
   if (embedded) {
     return (
       <div
+        ref={rootRef}
         className="shrink-0 ap-ease"
         style={{
           background: dragOver
@@ -564,11 +571,8 @@ export function AttachmentPanel({
           borderTop: dragOver ? '1px dashed var(--accent)' : '1px solid var(--hairline-soft)',
         }}
         onPaste={handlePaste}
-        onDragOver={(e) => {
-          e.preventDefault();
-          setDragOver(true);
-        }}
-        onDragLeave={() => setDragOver(false)}
+        onDragOver={handleDragOver}
+        onDragLeave={handleDragLeave}
         onDrop={handleDrop}
       >
         {hiddenInputs}
@@ -667,6 +671,14 @@ export function AttachmentPanel({
               type="text"
               value={linkUrl}
               onChange={(e) => setLinkUrl(e.target.value)}
+              onKeyDown={(e) => {
+                if (isImeComposing(e)) return;
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setAddingLink(false);
+                }
+              }}
               placeholder={t.attUrlPh}
               className="ap-input w-full py-1 text-[12px]"
               autoFocus
@@ -676,6 +688,14 @@ export function AttachmentPanel({
                 type="text"
                 value={linkName}
                 onChange={(e) => setLinkName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (isImeComposing(e)) return;
+                  if (e.key === 'Escape') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setAddingLink(false);
+                  }
+                }}
                 placeholder={t.attNamePh}
                 className="ap-input flex-1 py-1 text-[12px]"
               />
@@ -762,17 +782,15 @@ export function AttachmentPanel({
 
   return (
     <div
+      ref={rootRef}
       className="space-y-2.5 rounded-[11px] p-2.5 -mx-1 ap-ease"
       style={{
         background: dragOver ? 'var(--accent-soft)' : 'transparent',
         border: dragOver ? '1.5px dashed var(--accent)' : '1.5px dashed transparent',
       }}
       onPaste={handlePaste}
-      onDragOver={(e) => {
-        e.preventDefault();
-        setDragOver(true);
-      }}
-      onDragLeave={() => setDragOver(false)}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
       onDrop={handleDrop}
     >
       {/* Header + 3 Quick Action Buttons */}
@@ -819,6 +837,14 @@ export function AttachmentPanel({
             type="text"
             value={linkUrl}
             onChange={(e) => setLinkUrl(e.target.value)}
+            onKeyDown={(e) => {
+              if (isImeComposing(e)) return;
+              if (e.key === 'Escape') {
+                e.preventDefault();
+                e.stopPropagation();
+                setAddingLink(false);
+              }
+            }}
             placeholder={t.attUrlPh}
             className="ap-input w-full py-1.5 text-[12.5px]"
             autoFocus
@@ -828,6 +854,14 @@ export function AttachmentPanel({
               type="text"
               value={linkName}
               onChange={(e) => setLinkName(e.target.value)}
+              onKeyDown={(e) => {
+                if (isImeComposing(e)) return;
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setAddingLink(false);
+                }
+              }}
               placeholder={t.attNamePh}
               className="ap-input flex-1 py-1.5 text-[12.5px]"
             />

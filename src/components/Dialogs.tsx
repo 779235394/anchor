@@ -1,5 +1,6 @@
 import { AlertTriangle, CheckCircle2, Info } from 'lucide-react';
 import { useWorkbenchStore } from '@/store/workbenchStore';
+import { useDialogA11y } from '@/hooks/useDialogA11y';
 
 interface ConfirmDialogProps {
   open: boolean;
@@ -22,6 +23,7 @@ export function ConfirmDialog({
   onConfirm,
   onCancel,
 }: ConfirmDialogProps) {
+  useDialogA11y(open, onCancel);
   if (!open) return null;
   return (
     <div
@@ -30,6 +32,8 @@ export function ConfirmDialog({
       onClick={onCancel}
     >
       <div
+        role="dialog"
+        aria-modal="true"
         className="w-full max-w-[420px] rounded-[16px] p-6 space-y-4 ap-glass-modal"
         onClick={(e) => e.stopPropagation()}
       >
@@ -82,6 +86,7 @@ export function ChoiceDialog<T extends string>({
   onSelect,
   onCancel,
 }: ChoiceDialogProps<T>) {
+  useDialogA11y(open, onCancel);
   if (!open) return null;
   return (
     <div
@@ -90,6 +95,8 @@ export function ChoiceDialog<T extends string>({
       onClick={onCancel}
     >
       <div
+        role="dialog"
+        aria-modal="true"
         className="w-full max-w-[450px] rounded-[16px] p-6 space-y-4 ap-glass-modal"
         onClick={(e) => e.stopPropagation()}
       >
@@ -103,18 +110,24 @@ export function ChoiceDialog<T extends string>({
           <button type="button" onClick={onCancel} className="ap-btn">
             {cancelLabel}
           </button>
-          {options.map((opt) => (
-            <button
-              key={opt.value}
-              type="button"
-              onClick={() => onSelect(opt.value)}
-              className={`ap-btn ${
-                opt.danger ? 'ap-btn-danger' : opt.primary ? 'ap-btn-primary' : ''
-              }`}
-            >
-              {opt.label}
-            </button>
-          ))}
+          {options.map((opt) => {
+            let btnVariant = '';
+            if (opt.danger) {
+              btnVariant = 'ap-btn-danger';
+            } else if (opt.primary) {
+              btnVariant = 'ap-btn-primary';
+            }
+            return (
+              <button
+                key={opt.value}
+                type="button"
+                onClick={() => onSelect(opt.value)}
+                className={`ap-btn ${btnVariant}`}
+              >
+                {opt.label}
+              </button>
+            );
+          })}
         </div>
       </div>
     </div>
@@ -129,14 +142,15 @@ export function ToastHost() {
   return (
     <div className="fixed bottom-5 right-6 z-50 flex flex-col items-end gap-2 pointer-events-none">
       {toasts.map((item) => {
-        const Icon =
-          item.tone === 'err' ? AlertTriangle : item.tone === 'info' ? Info : CheckCircle2;
-        const iconColor =
-          item.tone === 'err'
-            ? 'var(--status-red)'
-            : item.tone === 'info'
-              ? 'var(--status-sky)'
-              : 'var(--status-green)';
+        let Icon = CheckCircle2;
+        let iconColor = 'var(--status-green)';
+        if (item.tone === 'err') {
+          Icon = AlertTriangle;
+          iconColor = 'var(--status-red)';
+        } else if (item.tone === 'info') {
+          Icon = Info;
+          iconColor = 'var(--status-sky)';
+        }
         return (
           <div
             key={item.id}

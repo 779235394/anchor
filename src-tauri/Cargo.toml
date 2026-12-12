@@ -1,6 +1,6 @@
 [package]
 name = "anchor"
-version = "1.3.0"
+version = "1.3.1"
 description = "Anchor — Local-First Personal Desktop Workbench for Tasks, Kanban, Lunar Calendar, Clipboard Clothesline, Smart Screenshot & Pins, Knowledge Base, Floating Stickies, Reviews & QR Mobile Companion"
 homepage = "https://779235394.github.io/anchor/"
 repository = "https://github.com/779235394/anchor"
@@ -44,7 +44,7 @@ ruzstd = "0.7"
 tauri-nspanel = { git = "https://github.com/ahkohd/tauri-nspanel", branch = "v2.1" }
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSBitmapImageRep", "NSEvent", "NSImage", "NSImageRep", "NSPasteboard", "NSPrintInfo", "NSPrintOperation", "NSResponder", "NSRunningApplication", "NSScreen", "NSView", "NSWindow", "NSWorkspace"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSDictionary", "NSGeometry", "NSObject", "NSString", "NSThread", "NSURL"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSData", "NSDictionary", "NSDistributedNotificationCenter", "NSGeometry", "NSNotification", "NSObject", "NSString", "NSThread", "NSURL"] }
 objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "WKWebView"] }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFCGTypes"] }
 objc2-vision = { version = "0.3", default-features = false, features = ["std", "VNRequest", "VNRecognizeTextRequest", "VNRequestHandler", "VNObservation", "VNTypes", "objc2-core-foundation"] }
@@ -53,7 +53,7 @@ objc2-vision = { version = "0.3", default-features = false, features = ["std", "
 webview2-com = "0.39"
 windows = { version = "0.62", features = ["Media_Ocr", "Graphics_Imaging", "Storage_Streams", "Globalization", "Foundation", "Foundation_Collections", "Security_Cryptography"] }
 windows-core = "0.62"
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
 tempfile = "3"

@@ -29,7 +29,14 @@ import { createEmptyWorkspace, normalizeTask } from '@/domain/merge';
 import type { DocEntry } from '@/domain/docs';
 import { todayStr } from '@/domain/date';
 import { extractPairTokenFromSearch, mergeMobileShardItems } from '@/domain/mobileSync';
-import { mobileApi, MOBILE_TAB_CLIENT_ID, MobileApiError } from './api';
+import {
+  formatMobileApiError,
+  mobileApi,
+  MOBILE_TAB_CLIENT_ID,
+  MobileApiError,
+  type MobileBootstrapPayload,
+} from './api';
+import { MobileConfirmDialog, type MobileConfirmOptions } from './MobileConfirmDialog';
 import { MobileTasksTab } from './MobileTasksTab';
 import { MobileScheduleTab } from './MobileScheduleTab';
 import { MobileKnowledgeTab } from './MobileKnowledgeTab';
@@ -41,6 +48,21 @@ import { MobileSearchModal } from './MobileSearchModal';
 type MobileTab = 'tasks' | 'schedule' | 'knowledge' | 'notes' | 'review';
 type AuthPhase = 'checking' | 'authenticated' | 'unauthenticated';
 
+/** 根据手机浏览器首选语言推断初始界面语言，登录或同步桌面配置后自动对齐桌面端 */
+function detectInitialMobileLang(): Lang {
+  if (typeof navigator !== 'undefined' && typeof navigator.language === 'string') {
+    if (/^en\b/i.test(navigator.language)) return 'en';
+  }
+  return 'zh';
+}
+
+/** 计算距离本地次日 00:00:00.200 的毫秒数，供跨午夜自动刷新定时器调度 */
+function msUntilNextMidnight(): number {
+  const now = new Date();
+  const next = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 0, 200);
+  return Math.max(1000, next.getTime() - now.getTime());
+}
+
 interface ToastMsg {
   id: number;
   text: string;
@@ -50,7 +72,7 @@ interface ToastMsg {
 export function MobileApp() {
   const [phase, setPhase] = useState<AuthPhase>('checking');
   const [authError, setAuthError] = useState<string>('');
-  const [lang, setLang] = useState<Lang>('zh');
+  const [lang, setLang] = useState<Lang>(() => detectInitialMobileLang());
   const [accent, setAccent] = useState<AccentColor>('blue');
   const [themePref, setThemePref] = useState<'system' | 'light' | 'dark'>('system');
   const [resolvedTheme, setResolvedTheme] = useState<'light' | 'dark'>(() =>
@@ -58,6 +80,7 @@ export function MobileApp() {
       ? 'dark'
       : 'light',
   );
+  const [today, setToday] = useState<string>(() => todayStr());
 
   const [tab, setTab] = useState<MobileTab>('tasks');
   const [workspace, setWorkspace] = useState<WorkspaceData>(() => createEmptyWorkspace(todayStr()));
@@ -74,18 +97,80 @@ export function MobileApp() {
     defaultProjectId?: string;
     defaultStatus?: TaskStatus;
   }>({ open: false, task: null });
+  const [externalProjectFilter, setExternalProjectFilter] = useState<{
+    projectId: string;
+    seq: number;
+  } | null>(null);
+  const [externalOpenNoteId, setExternalOpenNoteId] = useState<string | null>(null);
   const [externalOpenDocPath, setExternalOpenDocPath] = useState<string | null>(null);
   const [lightboxUrl, setLightboxUrl] = useState<string | null>(null);
   const [toast, setToast] = useState<ToastMsg | null>(null);
+  const [confirmState, setConfirmState] = useState<{
+    open: boolean;
+    options: MobileConfirmOptions | null;
+  }>({ open: false, options: null });
+
+  // 子页签编辑脏态与返回栈协同状态
+  const [noteEditorOpen, setNoteEditorOpen] = useState(false);
+  const [kbBackDepth, setKbBackDepth] = useState(0);
 
   const reloadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const sessionIdRef = useRef<string | null>(null);
   const dirtyEventsRef = useRef<Set<string>>(new Set());
+  const lastDesktopThemeRef = useRef<'system' | 'light' | 'dark' | null>(null);
+  const confirmResolverRef = useRef<((confirmed: boolean) => void) | null>(null);
+  const kbDirtyRef = useRef(false);
+  const taskEditorBackRef = useRef<(() => void) | null>(null);
+  const notesBackRef = useRef<(() => void) | null>(null);
+  const knowledgeBackRef = useRef<(() => void) | null>(null);
+  const historyDepthRef = useRef(0);
+  const ignorePopCountRef = useRef(0);
+  const langRef = useRef<Lang>(lang);
   const zhRef = useRef<boolean>(lang !== 'en');
 
   const zh = lang !== 'en';
+  langRef.current = lang;
   zhRef.current = zh;
+
+  /** 弹出移动端统一自绘确认对话框并返回 Promise<boolean> */
+  const requestConfirm = useCallback((options: MobileConfirmOptions): Promise<boolean> => {
+    if (confirmResolverRef.current) {
+      confirmResolverRef.current(false);
+      confirmResolverRef.current = null;
+    }
+    setConfirmState({ open: true, options });
+    return new Promise<boolean>((resolve) => {
+      confirmResolverRef.current = resolve;
+    });
+  }, []);
+
+  /** 结束当前确认弹窗并向调用方派发结果 */
+  const resolveConfirm = useCallback((confirmed: boolean) => {
+    setConfirmState({ open: false, options: null });
+    const resolver = confirmResolverRef.current;
+    confirmResolverRef.current = null;
+    resolver?.(confirmed);
+  }, []);
+
+  /** 将桌面端推送或拉取到的外观与语言偏好同步到移动端（桌面主题未实际变化时保留用户在移动端的手动深浅色切换） */
+  const syncDesktopPrefs = useCallback((prefs?: MobileBootstrapPayload['prefs']) => {
+    if (!prefs) return;
+    if (prefs.lang === 'en' || prefs.lang === 'zh') {
+      setLang(prefs.lang);
+      langRef.current = prefs.lang;
+      zhRef.current = prefs.lang !== 'en';
+    }
+    if (prefs.accent) {
+      setAccent(prefs.accent);
+    }
+    if (prefs.theme === 'system' || prefs.theme === 'light' || prefs.theme === 'dark') {
+      if (lastDesktopThemeRef.current === null || lastDesktopThemeRef.current !== prefs.theme) {
+        lastDesktopThemeRef.current = prefs.theme;
+        setThemePref(prefs.theme);
+      }
+    }
+  }, []);
 
   const showToast = useCallback((text: string, tone: 'ok' | 'err' = 'ok') => {
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
@@ -113,8 +198,7 @@ export function MobileApp() {
     if (!silent) setRefreshing(true);
     try {
       const boot = await mobileApi.bootstrap();
-      setLang(boot.prefs?.lang === 'en' ? 'en' : 'zh');
-      if (boot.prefs?.accent) setAccent(boot.prefs.accent);
+      syncDesktopPrefs(boot.prefs);
       setWorkspace({
         meta: boot.meta || createEmptyWorkspace(todayStr()).meta,
         tasks: (boot.tasks || []).map((t) => normalizeTask(t)),
@@ -133,12 +217,12 @@ export function MobileApp() {
             : 'Session expired or revoked on desktop. Please scan a fresh QR code.',
         );
       } else if (!silent) {
-        showToast(err instanceof Error ? err.message : String(err), 'err');
+        showToast(formatMobileApiError(err, langRef.current), 'err');
       }
     } finally {
       if (!silent) setRefreshing(false);
     }
-  }, [showToast]);
+  }, [showToast, syncDesktopPrefs]);
 
   const refreshDocsTree = useCallback(async () => {
     try {
@@ -169,6 +253,7 @@ export function MobileApp() {
           // Maybe the user already had a valid session cookie and re-opened an old link
           try {
             const sess = await mobileApi.checkSession();
+            if (!cancelled) syncDesktopPrefs(sess.prefs);
             if (sess.authenticated && !cancelled) {
               sessionIdRef.current = sess.sessionId || null;
               setPhase('authenticated');
@@ -178,11 +263,7 @@ export function MobileApp() {
           } catch {
             // ignore
           }
-          setAuthError(
-            err instanceof Error
-              ? err.message
-              : '配对码已失效，请在电脑端点击「刷新二维码」重新扫码。',
-          );
+          setAuthError(formatMobileApiError(err, langRef.current));
           setPhase('unauthenticated');
           return;
         }
@@ -191,17 +272,26 @@ export function MobileApp() {
       try {
         const sess = await mobileApi.checkSession();
         if (cancelled) return;
+        syncDesktopPrefs(sess.prefs);
         if (sess.authenticated) {
           sessionIdRef.current = sess.sessionId || null;
           setPhase('authenticated');
           await loadBootstrap(false);
         } else {
-          setAuthError('请使用手机扫描 Anchor 桌面端「手机访问」面板中的二维码接入。');
+          setAuthError(
+            zhRef.current
+              ? '请使用手机扫描 Anchor 桌面端「手机访问」面板中的二维码接入。'
+              : 'Please scan the QR code in Anchor desktop’s "Mobile Access" panel to connect.',
+          );
           setPhase('unauthenticated');
         }
       } catch {
         if (!cancelled) {
-          setAuthError('无法连接到 Anchor 桌面端，请确认电脑开机且已开启「手机访问」。');
+          setAuthError(
+            zhRef.current
+              ? '无法连接到 Anchor 桌面端，请确认电脑开机且已开启「手机访问」。'
+              : 'Unable to reach Anchor desktop. Ensure your computer is awake and "Mobile Access" is running.',
+          );
           setPhase('unauthenticated');
         }
       }
@@ -211,6 +301,116 @@ export function MobileApp() {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // 跨午夜精准定时刷新 + 切回前台兜底检测，确保今日待办、日程高亮与复盘周期零延迟结转
+  useEffect(() => {
+    if (phase !== 'authenticated') return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let lastKnownToday = todayStr();
+    const checkDateRollover = () => {
+      const fresh = todayStr();
+      if (lastKnownToday !== fresh) {
+        lastKnownToday = fresh;
+        setToday(fresh);
+        void loadBootstrap(true);
+      }
+    };
+    const schedule = () => {
+      timer = setTimeout(() => {
+        checkDateRollover();
+        schedule();
+      }, msUntilNextMidnight());
+    };
+    schedule();
+    const onWakeCheck = () => {
+      if (!document.hidden) checkDateRollover();
+    };
+    window.addEventListener('focus', onWakeCheck);
+    document.addEventListener('visibilitychange', onWakeCheck);
+    return () => {
+      if (timer) clearTimeout(timer);
+      window.removeEventListener('focus', onWakeCheck);
+      document.removeEventListener('visibilitychange', onWakeCheck);
+    };
+  }, [phase, loadBootstrap]);
+
+  // 移动端轻量返回栈：覆盖层（确认框/灯箱/搜索/编辑器/知识库深层）入栈，底部 Tab 切换不入栈
+  const activeBackDepth = useMemo(() => {
+    if (phase !== 'authenticated') return 0;
+    let d = 0;
+    if (tab === 'knowledge') d += kbBackDepth;
+    if (tab === 'notes' && noteEditorOpen) d += 1;
+    if (taskEditor.open) d += 1;
+    if (searchOpen) d += 1;
+    if (lightboxUrl) d += 1;
+    if (confirmState.open) d += 1;
+    return d;
+  }, [
+    phase,
+    tab,
+    kbBackDepth,
+    noteEditorOpen,
+    taskEditor.open,
+    searchOpen,
+    lightboxUrl,
+    confirmState.open,
+  ]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const cur = historyDepthRef.current;
+    if (activeBackDepth > cur) {
+      for (let i = cur + 1; i <= activeBackDepth; i += 1) {
+        window.history.pushState({ anchorMobileBack: i }, '');
+      }
+      historyDepthRef.current = activeBackDepth;
+    } else if (activeBackDepth < cur) {
+      const diff = cur - activeBackDepth;
+      historyDepthRef.current = activeBackDepth;
+      ignorePopCountRef.current += 1;
+      window.history.go(-diff);
+    }
+  }, [activeBackDepth]);
+
+  const popStateActionRef = useRef<() => void>(() => {});
+  popStateActionRef.current = () => {
+    if (confirmState.open) {
+      resolveConfirm(false);
+      return;
+    }
+    if (lightboxUrl) {
+      setLightboxUrl(null);
+      return;
+    }
+    if (searchOpen) {
+      setSearchOpen(false);
+      return;
+    }
+    if (taskEditor.open) {
+      taskEditorBackRef.current?.();
+      return;
+    }
+    if (tab === 'notes' && noteEditorOpen) {
+      notesBackRef.current?.();
+      return;
+    }
+    if (tab === 'knowledge' && kbBackDepth > 0) {
+      knowledgeBackRef.current?.();
+    }
+  };
+
+  useEffect(() => {
+    const onPopState = () => {
+      if (ignorePopCountRef.current > 0) {
+        ignorePopCountRef.current -= 1;
+        return;
+      }
+      historyDepthRef.current = Math.max(0, historyDepthRef.current - 1);
+      popStateActionRef.current();
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
   // Live SSE sync stream from desktop (支持定向会话吊销、事件脏集合合并防吞事件、指数退避重连与重连补拉)
@@ -281,6 +481,15 @@ export function MobileApp() {
       }
       if (pending.has('docs')) {
         void refreshDocsTree();
+      }
+      if (pending.has('prefs')) {
+        void mobileApi
+          .getShard<MobileBootstrapPayload['prefs']>('prefs')
+          .then((res) => {
+            if (disposed || !res.data) return;
+            syncDesktopPrefs(res.data);
+          })
+          .catch(() => {});
       }
     };
 
@@ -426,7 +635,7 @@ export function MobileApp() {
       if (reloadTimerRef.current) clearTimeout(reloadTimerRef.current);
       dirtyEventsRef.current.clear();
     };
-  }, [phase, loadBootstrap, refreshDocsTree]);
+  }, [phase, loadBootstrap, refreshDocsTree, syncDesktopPrefs]);
 
   const activeTasks = useMemo(() => workspace.tasks.filter(isActive), [workspace.tasks]);
   const activeProjects = useMemo(() => workspace.projects.filter(isActive), [workspace.projects]);
@@ -467,9 +676,13 @@ export function MobileApp() {
   }, []);
 
   const handleLogout = async () => {
-    if (!window.confirm(zh ? '确定退出当前手机连接？下次需要重新扫码。' : 'Disconnect this device?')) {
-      return;
-    }
+    const ok = await requestConfirm({
+      title: zh ? '退出当前手机连接？' : 'Disconnect this device?',
+      body: zh ? '退出后如需再次访问，需要重新扫描桌面端二维码。' : 'You will need to scan the desktop QR code again to reconnect.',
+      confirmLabel: zh ? '退出连接' : 'Disconnect',
+      danger: true,
+    });
+    if (!ok) return;
     try {
       await mobileApi.logout();
     } catch {
@@ -477,6 +690,25 @@ export function MobileApp() {
     }
     setPhase('unauthenticated');
     setAuthError(zh ? '已安全退出连接，如需使用请重新扫码。' : 'Disconnected cleanly. Scan QR to reconnect.');
+  };
+
+  /** 切换底部页签前检查知识库未保存编辑状态，避免切换页签卸载组件导致文档草稿丢失 */
+  const handleSwitchTab = async (nextTab: MobileTab) => {
+    if (nextTab === tab) return;
+    if (tab === 'knowledge' && kbDirtyRef.current) {
+      const ok = await requestConfirm({
+        title: zh ? '放弃未保存的文档修改？' : 'Discard unsaved document edits?',
+        body: zh
+          ? '离开知识库页签后，当前正在编辑但未保存的文档修改将会丢失。'
+          : 'Leaving the Docs tab will discard your unsaved edits.',
+        confirmLabel: zh ? '放弃并切换' : 'Discard & Switch',
+        cancelLabel: zh ? '继续编辑' : 'Keep Editing',
+        danger: true,
+      });
+      if (!ok) return;
+      kbDirtyRef.current = false;
+    }
+    setTab(nextTab);
   };
 
   const toggleTheme = () => {
@@ -566,7 +798,7 @@ export function MobileApp() {
     >
       {/* Top App Header (Frosted Glass Bar) */}
       <header
-        className="px-4 py-2.5 flex items-center justify-between gap-2 shrink-0 m-safe-top m-glass-bar"
+        className="px-4 pb-2.5 flex items-center justify-between gap-2 shrink-0 m-safe-header-top m-glass-bar"
         style={{
           borderBottom: '1px solid var(--hairline-soft)',
         }}
@@ -585,7 +817,10 @@ export function MobileApp() {
             style={{
               background: sseDisconnected ? 'var(--status-orange)' : 'var(--status-green)',
             }}
-            title={sseDisconnected ? 'Reconnecting…' : 'Live synced'}
+            title={(() => {
+              if (sseDisconnected) return zh ? '正在重连…' : 'Reconnecting…';
+              return zh ? '实时同步中' : 'Live synced';
+            })()}
           />
         </div>
 
@@ -595,7 +830,7 @@ export function MobileApp() {
             onClick={() => setSearchOpen(true)}
             className="p-2 rounded-[9px]"
             style={{ color: 'var(--text-2)' }}
-            aria-label="Global Search"
+            aria-label={zh ? '全局搜索' : 'Global Search'}
           >
             <Search className="w-[18px] h-[18px]" />
           </button>
@@ -604,7 +839,7 @@ export function MobileApp() {
             onClick={() => void loadBootstrap(false)}
             className="p-2 rounded-[9px]"
             style={{ color: 'var(--text-2)' }}
-            aria-label="Refresh"
+            aria-label={zh ? '刷新数据' : 'Refresh'}
           >
             <RefreshCw className={`w-[17px] h-[17px] ${refreshing ? 'animate-spin' : ''}`} />
           </button>
@@ -613,7 +848,7 @@ export function MobileApp() {
             onClick={toggleTheme}
             className="p-2 rounded-[9px]"
             style={{ color: 'var(--text-2)' }}
-            aria-label="Toggle Theme"
+            aria-label={zh ? '切换深浅色主题' : 'Toggle Theme'}
           >
             {resolvedTheme === 'dark' ? (
               <Sun className="w-[17px] h-[17px]" />
@@ -626,7 +861,7 @@ export function MobileApp() {
             onClick={() => void handleLogout()}
             className="p-2 rounded-[9px]"
             style={{ color: 'var(--text-3)' }}
-            aria-label="Disconnect"
+            aria-label={zh ? '退出连接' : 'Disconnect'}
           >
             <LogOut className="w-[17px] h-[17px]" />
           </button>
@@ -663,8 +898,10 @@ export function MobileApp() {
         {tab === 'tasks' && (
           <MobileTasksTab
             lang={lang}
+            today={today}
             tasks={activeTasks}
             projects={activeProjects}
+            externalProjectFilter={externalProjectFilter}
             onTaskUpdated={handleTaskSaved}
             onProjectUpdated={handleProjectSaved}
             onProjectDeleted={handleProjectDeleted}
@@ -679,12 +916,14 @@ export function MobileApp() {
               })
             }
             onToast={showToast}
+            requestConfirm={requestConfirm}
           />
         )}
 
         {tab === 'schedule' && (
           <MobileScheduleTab
             lang={lang}
+            today={today}
             tasks={activeTasks}
             projects={activeProjects}
             onTaskUpdated={handleTaskSaved}
@@ -705,16 +944,26 @@ export function MobileApp() {
             onRefreshDocsTree={refreshDocsTree}
             onPreviewImage={setLightboxUrl}
             onToast={showToast}
+            requestConfirm={requestConfirm}
+            onDirtyChange={(dirty) => {
+              kbDirtyRef.current = dirty;
+            }}
+            onBackDepthChange={setKbBackDepth}
+            backHandlerRef={knowledgeBackRef}
           />
         )}
 
         {tab === 'notes' && (
           <MobileNotesTab
             lang={lang}
+            today={today}
             notes={activeNotes}
             docsTree={docsTree}
+            externalOpenNoteId={externalOpenNoteId}
+            onConsumeExternalOpenNote={() => setExternalOpenNoteId(null)}
             onNoteSaved={handleNoteSaved}
             onNoteDeleted={handleNoteSaved}
+            onTaskCreated={handleTaskSaved}
             onRefreshDocsTree={refreshDocsTree}
             onOpenDocInKnowledge={(relPath) => {
               setExternalOpenDocPath(relPath);
@@ -722,12 +971,16 @@ export function MobileApp() {
             }}
             onPreviewImage={setLightboxUrl}
             onToast={showToast}
+            requestConfirm={requestConfirm}
+            onEditorOpenChange={setNoteEditorOpen}
+            backHandlerRef={notesBackRef}
           />
         )}
 
         {tab === 'review' && (
           <MobileReviewTab
             lang={lang}
+            today={today}
             workspace={workspace}
             docsTree={docsTree}
             onRefreshDocsTree={refreshDocsTree}
@@ -742,7 +995,7 @@ export function MobileApp() {
 
       {/* Bottom 5-Tab Bar (Frosted Glass Navigation) */}
       <nav
-        className="grid grid-cols-5 px-1.5 pt-1.5 pb-1.5 shrink-0 m-safe-bottom m-glass-bar"
+        className="grid grid-cols-5 px-1.5 pt-1.5 shrink-0 m-safe-nav-bottom m-glass-bar"
         style={{
           borderTop: '1px solid var(--hairline-soft)',
         }}
@@ -754,7 +1007,7 @@ export function MobileApp() {
             <button
               key={item.key}
               type="button"
-              onClick={() => setTab(item.key)}
+              onClick={() => void handleSwitchTab(item.key)}
               className="flex flex-col items-center justify-center gap-0.5 py-1 rounded-[10px] ap-ease"
               style={{
                 background: active ? 'var(--accent-soft)' : 'transparent',
@@ -774,6 +1027,7 @@ export function MobileApp() {
       {taskEditor.open && (
         <MobileTaskEditor
           lang={lang}
+          today={today}
           task={taskEditor.task}
           defaultDue={taskEditor.defaultDue}
           defaultProjectId={taskEditor.defaultProjectId}
@@ -784,6 +1038,8 @@ export function MobileApp() {
           onDeleted={handleTaskSaved}
           onPreviewImage={setLightboxUrl}
           onToast={showToast}
+          requestConfirm={requestConfirm}
+          backHandlerRef={taskEditorBackRef}
         />
       )}
 
@@ -800,7 +1056,14 @@ export function MobileApp() {
             setTaskEditor({ open: true, task: found });
           }
         }}
-        onSelectNote={() => setTab('notes')}
+        onSelectProject={(projectId) => {
+          setExternalProjectFilter({ projectId, seq: Date.now() });
+          setTab('tasks');
+        }}
+        onSelectNote={(noteId) => {
+          setExternalOpenNoteId(noteId);
+          setTab('notes');
+        }}
         onSelectDoc={(relPath) => {
           setExternalOpenDocPath(relPath);
           setTab('knowledge');
@@ -817,17 +1080,26 @@ export function MobileApp() {
             type="button"
             onClick={() => setLightboxUrl(null)}
             className="absolute top-4 right-4 w-9 h-9 rounded-full bg-white/15 text-white inline-flex items-center justify-center m-safe-top"
+            aria-label={zh ? '关闭预览' : 'Close preview'}
           >
             <X className="w-5 h-5" />
           </button>
           <img
             src={lightboxUrl}
-            alt="Preview"
+            alt={zh ? '图片预览' : 'Image preview'}
             className="max-w-full max-h-[88vh] object-contain rounded-[10px]"
             onClick={(e) => e.stopPropagation()}
           />
         </div>
       )}
+
+      {/* Unified Mobile Confirm Dialog */}
+      <MobileConfirmDialog
+        open={confirmState.open}
+        lang={lang}
+        options={confirmState.options}
+        onResolve={resolveConfirm}
+      />
 
       {/* Toast */}
       {toast && (

@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_dialog::DialogExt;
 use xcap::Monitor;
@@ -805,19 +806,151 @@ mod macos_capture {
 #[cfg(target_os = "windows")]
 mod win_capture {
     use super::{clip_window_rect_to_monitor, push_unique_window_rect, DetectedWindowRect};
-    use windows_sys::Win32::Foundation::POINT;
-    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, POINT, RECT};
+    use windows_sys::Win32::Graphics::Dwm::{
+        DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetClassNameW, GetWindowLongW, GetWindowRect, GetWindowTextW,
+        GetWindowThreadProcessId, IsIconic, IsWindowVisible, GWL_EXSTYLE, WS_EX_TOOLWINDOW,
+    };
 
     pub fn cursor_physical_point() -> (i32, i32) {
         unsafe {
             let mut pt = POINT { x: 0, y: 0 };
-            if GetCursorPos(&mut pt) != 0 {
+            if windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt) != 0 {
                 return (pt.x, pt.y);
             }
         }
         (0, 0)
     }
 
+    struct EnumWindowCtx {
+        phys_x: i32,
+        phys_y: i32,
+        sf: f64,
+        mon_w: f64,
+        mon_h: f64,
+        my_pid: u32,
+        out: Vec<DetectedWindowRect>,
+    }
+
+    /// 读取 Win32 窗口类名为 UTF-8 字符串，用于过滤系统桌面外壳与虚拟层窗口
+    unsafe fn read_window_class(hwnd: HWND) -> String {
+        let mut buf = [0u16; 128];
+        let len = GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if len <= 0 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&buf[..len as usize])
+    }
+
+    /// 读取 Win32 窗口标题为 UTF-8 字符串
+    unsafe fn read_window_title(hwnd: HWND) -> Option<String> {
+        let mut buf = [0u16; 256];
+        let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if len <= 0 {
+            return None;
+        }
+        let s = String::from_utf16_lossy(&buf[..len as usize])
+            .trim()
+            .to_string();
+        if s.is_empty() {
+            None
+        } else {
+            Some(s)
+        }
+    }
+
+    /// Win32 `EnumWindows` 回调：按真实 Z-Order 过滤隐藏/Cloaked/外壳窗并获取去阴影 DWM 外框
+    unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam as *mut EnumWindowCtx);
+        if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+            return 1;
+        }
+
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex_style & WS_EX_TOOLWINDOW) != 0 {
+            return 1;
+        }
+
+        // 跳过 UWP 挂起窗、其他虚拟桌面窗等 DWM Cloaked 幽灵窗口
+        let mut cloaked: u32 = 0;
+        let hr_cloaked = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED as u32,
+            (&mut cloaked as *mut u32).cast::<c_void>(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        if hr_cloaked == 0 && cloaked != 0 {
+            return 1;
+        }
+
+        let class_name = read_window_class(hwnd);
+        if matches!(
+            class_name.as_str(),
+            "Progman"
+                | "WorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "Windows.UI.Core.CoreWindow"
+                | "ApplicationFrameInputSinkWindow"
+        ) {
+            return 1;
+        }
+
+        let title = read_window_title(hwnd);
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == ctx.my_pid {
+            if let Some(ref t) = title {
+                if t == "Anchor Screenshot" || t == "Anchor Clipboard" {
+                    return 1;
+                }
+            }
+        }
+
+        // 优先取 DWM 真实可见外框（消除 Windows 10/11 不可见透明阴影边框），失败再退回 GetWindowRect
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        let hr_bounds = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+            (&mut rect as *mut RECT).cast::<c_void>(),
+            std::mem::size_of::<RECT>() as u32,
+        );
+        if hr_bounds != 0 && GetWindowRect(hwnd, &mut rect) == 0 {
+            return 1;
+        }
+
+        let ww = (rect.right - rect.left).max(0);
+        let wh = (rect.bottom - rect.top).max(0);
+        if ww < 28 || wh < 28 {
+            return 1;
+        }
+
+        if let Some(clipped) = clip_window_rect_to_monitor(
+            (rect.left - ctx.phys_x) as f64 / ctx.sf,
+            (rect.top - ctx.phys_y) as f64 / ctx.sf,
+            ww as f64 / ctx.sf,
+            wh as f64 / ctx.sf,
+            0.0,
+            0.0,
+            ctx.mon_w,
+            ctx.mon_h,
+            title,
+        ) {
+            push_unique_window_rect(&mut ctx.out, clipped);
+        }
+        1
+    }
+
+    /// 基于原生 Win32 `EnumWindows` 与 DWM 属性枚举当前屏可见窗口矩形（精准去阴影且排除幽灵窗）
     pub fn collect_visible_window_rects(
         phys_x: i32,
         phys_y: i32,
@@ -825,43 +958,24 @@ mod win_capture {
         mon_w: f64,
         mon_h: f64,
     ) -> Vec<DetectedWindowRect> {
-        let mut out = Vec::new();
         let sf = if scale_factor.is_finite() && scale_factor > 0.25 {
             scale_factor
         } else {
             1.0
         };
-        let Ok(windows) = xcap::Window::all() else {
-            return out;
+        let mut ctx = EnumWindowCtx {
+            phys_x,
+            phys_y,
+            sf,
+            mon_w,
+            mon_h,
+            my_pid: std::process::id(),
+            out: Vec::new(),
         };
-        for w in windows {
-            if w.is_minimized().unwrap_or(false) {
-                continue;
-            }
-            let Ok(wx) = w.x() else { continue };
-            let Ok(wy) = w.y() else { continue };
-            let Ok(ww) = w.width() else { continue };
-            let Ok(wh) = w.height() else { continue };
-            let title = w
-                .app_name()
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| w.title().ok().filter(|s| !s.trim().is_empty()));
-            if let Some(clipped) = clip_window_rect_to_monitor(
-                (wx - phys_x) as f64 / sf,
-                (wy - phys_y) as f64 / sf,
-                ww as f64 / sf,
-                wh as f64 / sf,
-                0.0,
-                0.0,
-                mon_w,
-                mon_h,
-                title,
-            ) {
-                push_unique_window_rect(&mut out, clipped);
-            }
+        unsafe {
+            let _ = EnumWindows(Some(enum_windows_proc), (&mut ctx as *mut EnumWindowCtx) as LPARAM);
         }
-        out
+        ctx.out
     }
 }
 
@@ -1070,8 +1184,10 @@ pub fn reveal_screenshot_overlay(app: &AppHandle, session_id: &str) -> Result<()
 pub fn start_screenshot_blocking(
     app: &AppHandle,
 ) -> Result<Option<ScreenshotMonitorSession>, String> {
+    crate::hotkey_diag::log_event("ACTION_SS_START", "entered"); // [DEBUG-hk91]
     // 1. macOS Screen Recording TCC check -> directly invoke native OS prompt if ungranted!
     if !permissions::check_screen_recording_permission() {
+        crate::hotkey_diag::log_event("ACTION_SS_NO_TCC", "screen_recording=false"); // [DEBUG-hk91]
         let _ = permissions::request_screen_recording_permission();
         let _ = app.emit_to(
             "main",
@@ -1171,6 +1287,7 @@ pub fn start_screenshot_blocking(
     }
 
     // Emit ready event so frontend paints the frozen bitmap onto canvas and invokes `reveal_screenshot_overlay_cmd`.
+    crate::hotkey_diag::log_event("ACTION_SS_READY", &format!("session={}", session.session_id)); // [DEBUG-hk91]
     let _ = app.emit_to(SCREENSHOT_OVERLAY_LABEL, "screenshot://ready", &session);
 
     // 兜底保护：若预热渲染进程仍在冷启动初始化阶段，确保最多 600ms 后自动揭幕显示截图遮罩
@@ -1276,7 +1393,7 @@ pub fn copy_screenshot_text(app: &AppHandle, text: &str) -> Result<(), String> {
     let cb = app
         .try_state::<Arc<ClipboardRuntime>>()
         .ok_or_else(|| "ClipboardRuntime not initialized".to_string())?;
-    cb.record_anchor_screenshot_color(app, text)?;
+    cb.record_anchor_screenshot_text(app, text)?;
     Ok(())
 }
 
@@ -1640,6 +1757,155 @@ pub fn save_pin_image_blocking(app: &AppHandle, pin_id: &str) -> Result<Option<S
     }
     fs::write(&dest_path, &bytes).map_err(|e| format!("保存贴图失败：{e}"))?;
     Ok(Some(dest_path.to_string_lossy().to_string()))
+}
+
+const PIN_CTX_PREFIX: &str = "pin-ctx:";
+
+/// 为屏幕贴图弹出系统级原生右键菜单（突破极小贴图窗口边界，避免自绘 DOM 菜单被裁切）
+pub fn show_pin_context_menu(
+    app: &AppHandle,
+    pin_id: &str,
+    opacity: f64,
+    lang: &str,
+) -> Result<(), String> {
+    validate_pin_id(pin_id)?;
+    let label = format!("{SCREEN_PIN_LABEL_PREFIX}{pin_id}");
+    let win = app
+        .get_webview_window(&label)
+        .ok_or_else(|| "屏幕贴图窗口已关闭".to_string())?;
+    let en = lang.eq_ignore_ascii_case("en");
+    let open_count = app
+        .try_state::<Arc<ScreenshotRuntime>>()
+        .map(|rt| rt.open_pin_count())
+        .unwrap_or(1);
+
+    let mk_id = |action: &str| format!("{PIN_CTX_PREFIX}{pin_id}:{action}");
+    let copy_item = MenuItem::with_id(
+        app,
+        mk_id("copy"),
+        if en { "Copy Image" } else { "复制图片" },
+        true,
+        None::<&str>,
+    )
+    .map_err(|e| format!("构建贴图菜单失败：{e}"))?;
+    let save_item = MenuItem::with_id(
+        app,
+        mk_id("save"),
+        if en { "Save as PNG" } else { "另存为 PNG" },
+        true,
+        None::<&str>,
+    )
+    .map_err(|e| format!("构建贴图菜单失败：{e}"))?;
+    let reset_item = MenuItem::with_id(
+        app,
+        mk_id("reset-scale"),
+        if en { "Reset 1:1" } else { "复位 1:1 比例" },
+        true,
+        None::<&str>,
+    )
+    .map_err(|e| format!("构建贴图菜单失败：{e}"))?;
+
+    let sep1 = PredefinedMenuItem::separator(app).map_err(|e| format!("构建贴图菜单失败：{e}"))?;
+    let op_100 = CheckMenuItem::with_id(
+        app,
+        mk_id("opacity:1"),
+        if en { "Opacity 100%" } else { "不透明度 100%" },
+        true,
+        (opacity - 1.0).abs() < 0.05,
+        None::<&str>,
+    )
+    .map_err(|e| format!("构建贴图菜单失败：{e}"))?;
+    let op_80 = CheckMenuItem::with_id(
+        app,
+        mk_id("opacity:0.8"),
+        if en { "Opacity 80%" } else { "不透明度 80%" },
+        true,
+        (opacity - 0.8).abs() < 0.05,
+        None::<&str>,
+    )
+    .map_err(|e| format!("构建贴图菜单失败：{e}"))?;
+    let op_60 = CheckMenuItem::with_id(
+        app,
+        mk_id("opacity:0.6"),
+        if en { "Opacity 60%" } else { "不透明度 60%" },
+        true,
+        (opacity - 0.6).abs() < 0.05,
+        None::<&str>,
+    )
+    .map_err(|e| format!("构建贴图菜单失败：{e}"))?;
+    let op_40 = CheckMenuItem::with_id(
+        app,
+        mk_id("opacity:0.4"),
+        if en { "Opacity 40%" } else { "不透明度 40%" },
+        true,
+        (opacity - 0.4).abs() < 0.05,
+        None::<&str>,
+    )
+    .map_err(|e| format!("构建贴图菜单失败：{e}"))?;
+
+    let sep2 = PredefinedMenuItem::separator(app).map_err(|e| format!("构建贴图菜单失败：{e}"))?;
+    let close_item = MenuItem::with_id(
+        app,
+        mk_id("close"),
+        if en { "Close Pin" } else { "关闭贴图" },
+        true,
+        None::<&str>,
+    )
+    .map_err(|e| format!("构建贴图菜单失败：{e}"))?;
+    let close_all_item = MenuItem::with_id(
+        app,
+        mk_id("close-all"),
+        if en {
+            format!("Close All Pins ({open_count})")
+        } else {
+            format!("关闭全部贴图（{open_count}）")
+        },
+        open_count > 1,
+        None::<&str>,
+    )
+    .map_err(|e| format!("构建贴图菜单失败：{e}"))?;
+
+    let menu = Menu::with_items(
+        app,
+        &[
+            &copy_item,
+            &save_item,
+            &reset_item,
+            &sep1,
+            &op_100,
+            &op_80,
+            &op_60,
+            &op_40,
+            &sep2,
+            &close_item,
+            &close_all_item,
+        ],
+    )
+    .map_err(|e| format!("构建贴图菜单失败：{e}"))?;
+
+    win.popup_menu(&menu)
+        .map_err(|e| format!("弹出原生贴图右键菜单失败：{e}"))?;
+    Ok(())
+}
+
+/// 路由原生屏幕贴图右键菜单项点击事件到对应贴图窗口执行
+pub fn handle_pin_context_menu_event(app: &AppHandle, menu_id: &str) -> bool {
+    let Some(rest) = menu_id.strip_prefix(PIN_CTX_PREFIX) else {
+        return false;
+    };
+    let Some((pin_id, action)) = rest.split_once(':') else {
+        return false;
+    };
+    if validate_pin_id(pin_id).is_err() {
+        return false;
+    }
+    if action == "close-all" {
+        close_all_pin_windows(app);
+        return true;
+    }
+    let label = format!("{SCREEN_PIN_LABEL_PREFIX}{pin_id}");
+    let _ = app.emit_to(&label, "screenshot-pin://menu-action", action.to_string());
+    true
 }
 
 #[cfg(test)]

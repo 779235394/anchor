@@ -1,5 +1,5 @@
 import { createId, isActive, type StickyColor, type StickyNote } from './types';
-import { markdownToPlainText } from './markdown';
+import { countMarkdownChecklist, markdownToPlainText } from './markdown';
 
 export const STICKY_COLORS: readonly StickyColor[] = [
   'yellow',
@@ -87,19 +87,7 @@ export function getStickyPreviewText(sticky: StickyNote): string {
 }
 
 export function getStickyChecklistStats(content: string): { done: number; total: number } {
-  const lines = (content || '').split(/\r?\n/);
-  let total = 0;
-  let done = 0;
-  for (const line of lines) {
-    const match = line.match(/^\s*[-*]\s+\[([ xX])\]\s+/);
-    if (match) {
-      total += 1;
-      if (match[1].toLowerCase() === 'x') {
-        done += 1;
-      }
-    }
-  }
-  return { done, total };
+  return countMarkdownChecklist(content || '');
 }
 
 export type StickyStatusFilter = 'all' | 'open' | 'autoOpen';

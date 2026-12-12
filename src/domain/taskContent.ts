@@ -60,16 +60,17 @@ export function getTaskEditorContent(
 }
 
 /**
- * Builds `{ title, note }` from unified editor Markdown without trimming trailing
- * whitespace/newlines in `note` (safe for live controlled TipTap editing).
+ * 根据统一编辑器正文构建持久化字段 `{ title, note }`。
+ * 仅从正文首行提取显式文本标题，不再将附件文件名回写进持久化 `title`（展示兜底交由 `getTaskDisplayTitle` 负责），
+ * 防止带附件待办清空正文后编辑器反复回填附件名。
  */
 export function buildTaskFieldsFromContent(
   content: string,
-  attachments?: Attachment[],
+  _attachments?: Attachment[],
   trimNote = false,
 ): { title: string; note: string } {
   const note = trimNote ? content.trim() : content;
-  const title = deriveTaskTitle(content, attachments);
+  const title = firstNonEmptyPlainLine(content);
   return { title, note };
 }
 

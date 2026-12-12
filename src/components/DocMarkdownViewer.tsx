@@ -4,6 +4,7 @@ import { markdownToHtml, sanitizeHref } from '@/domain/markdown';
 import { getDict } from '@/i18n';
 import { storageApi } from '@/services/storage';
 import { useWorkbenchStore } from '@/store/workbenchStore';
+import { useDialogA11y } from '@/hooks/useDialogA11y';
 
 interface DocMarkdownViewerProps {
   markdown: string;
@@ -23,6 +24,8 @@ export function DocMarkdownViewer({
   const t = getDict(lang);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [lightboxSrc, setLightboxSrc] = useState<string | null>(null);
+
+  useDialogA11y(!!lightboxSrc, () => setLightboxSrc(null));
 
   const html = useMemo(
     () =>
@@ -153,6 +156,8 @@ export function DocMarkdownViewer({
 
       {lightboxSrc && (
         <div
+          role="dialog"
+          aria-modal="true"
           className="fixed inset-0 z-50 flex items-center justify-center p-6"
           style={{ background: 'rgba(0,0,0,0.78)' }}
           onClick={() => setLightboxSrc(null)}

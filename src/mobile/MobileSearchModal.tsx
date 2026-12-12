@@ -11,7 +11,8 @@ interface MobileSearchModalProps {
   workspace: WorkspaceData;
   onClose: () => void;
   onSelectTask: (taskId: string) => void;
-  onSelectNote: () => void;
+  onSelectProject: (projectId: string) => void;
+  onSelectNote: (noteId: string) => void;
   onSelectDoc: (relPath: string) => void;
 }
 
@@ -21,42 +22,60 @@ export function MobileSearchModal({
   workspace,
   onClose,
   onSelectTask,
+  onSelectProject,
   onSelectNote,
   onSelectDoc,
 }: MobileSearchModalProps) {
   const zh = lang !== 'en';
   const [query, setQuery] = useState('');
-  const [docHits, setDocHits] = useState<DocSearchHit[]>([]);
+  const [docSearchResult, setDocSearchResult] = useState<{ query: string; hits: DocSearchHit[] }>({
+    query: '',
+    hits: [],
+  });
 
   useEffect(() => {
     if (!open) {
       setQuery('');
-      setDocHits([]);
+      setDocSearchResult({ query: '', hits: [] });
     }
   }, [open]);
 
   const localHits = useMemo(() => {
     if (!query.trim()) return [];
-    return searchWorkspace(workspace, query, 20).filter((h) => h.kind !== 'sticky');
-  }, [workspace, query]);
+    return searchWorkspace(workspace, query, 20, lang, { excludeKinds: ['sticky'] });
+  }, [workspace, query, lang]);
 
   useEffect(() => {
     const q = query.trim();
     if (!open || !q) {
-      setDocHits([]);
+      setDocSearchResult({ query: '', hits: [] });
       return;
     }
+    let cancelled = false;
     const timer = setTimeout(() => {
       void mobileApi
         .searchDocs(q)
-        .then((hits) => setDocHits(hits.slice(0, 10)))
-        .catch(() => setDocHits([]));
+        .then((hits) => {
+          if (!cancelled) {
+            setDocSearchResult({ query: q, hits: hits.slice(0, 10) });
+          }
+        })
+        .catch(() => {
+          if (!cancelled) {
+            setDocSearchResult({ query: q, hits: [] });
+          }
+        });
     }, 180);
-    return () => clearTimeout(timer);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
   }, [open, query]);
 
   if (!open) return null;
 
+  const trimmedQuery = query.trim();
+  const docHits = docSearchResult.query === trimmedQuery ? docSearchResult.hits : [];
   const hasResults = localHits.length > 0 || docHits.length > 0;
 
   return (
@@ -93,6 +112,7 @@ export function MobileSearchModal({
               onClick={() => setQuery('')}
               className="absolute right-2.5 top-1/2 -translate-y-1/2"
               style={{ color: 'var(--text-3)' }}
+              aria-label={zh ? '清空搜索' : 'Clear search'}
             >
               <X className="w-4 h-4" />
             </button>
@@ -109,8 +129,8 @@ export function MobileSearchModal({
       </div>
 
       {/* Results */}
-      <div className="flex-1 overflow-y-auto m-scroll px-4 py-3 space-y-2 m-safe-bottom">
-        {!query.trim() ? (
+      <div className="flex-1 overflow-y-auto m-scroll px-4 py-3 space-y-2 m-safe-panel-bottom">
+        {!trimmedQuery ? (
           <div className="py-16 text-center text-[13.5px]" style={{ color: 'var(--text-3)' }}>
             {zh ? '输入关键词跨全工作台即时检索' : 'Type keywords to search your entire workspace'}
           </div>
@@ -121,12 +141,12 @@ export function MobileSearchModal({
         ) : (
           <>
             {localHits.map((hit) => {
-              const Icon =
-                hit.kind === 'task'
-                  ? CheckCircle2
-                  : hit.kind === 'project'
-                    ? FolderKanban
-                    : Lightbulb;
+              let Icon = Lightbulb;
+              if (hit.kind === 'task') {
+                Icon = CheckCircle2;
+              } else if (hit.kind === 'project') {
+                Icon = FolderKanban;
+              }
               return (
                 <button
                   key={hit.id}
@@ -135,8 +155,10 @@ export function MobileSearchModal({
                     onClose();
                     if (hit.kind === 'task') {
                       onSelectTask(hit.entityId);
+                    } else if (hit.kind === 'project') {
+                      onSelectProject(hit.entityId);
                     } else if (hit.kind === 'note') {
-                      onSelectNote();
+                      onSelectNote(hit.entityId);
                     }
                   }}
                   className="w-full text-left rounded-[14px] px-3.5 py-2.5 flex items-start gap-2.5 ap-card"

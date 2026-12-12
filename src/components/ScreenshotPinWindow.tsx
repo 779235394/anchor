@@ -12,7 +12,7 @@ import {
 import type { Lang } from '@/domain/types';
 import { clipboardApi } from '@/services/clipboard';
 import { screenshotApi } from '@/services/screenshot';
-import { isMacPlatform, storageApi } from '@/services/storage';
+import { isMacPlatform, isTauriRuntime, storageApi } from '@/services/storage';
 
 interface Props {
   pinId: string;
@@ -38,6 +38,7 @@ export const ScreenshotPinWindow: React.FC<Props> = ({ pinId }) => {
   const scaleGuardTimerRef = useRef<number | null>(null);
   const hudTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const menuActionHandlerRef = useRef<(action: string) => void>(() => {});
   const isMac = isMacPlatform();
   const isEn = lang === 'en';
 
@@ -62,6 +63,7 @@ export const ScreenshotPinWindow: React.FC<Props> = ({ pinId }) => {
     let urlToRevoke: string | null = null;
     let unlistenPrefs: (() => void) | null = null;
     let unlistenResized: (() => void) | null = null;
+    let unlistenMenuAction: (() => void) | null = null;
 
     storageApi.getAppConfig().then((cfg) => {
       if (!disposed) setLang(cfg.lang);
@@ -71,6 +73,13 @@ export const ScreenshotPinWindow: React.FC<Props> = ({ pinId }) => {
     }).then((fn) => {
       unlistenPrefs = fn;
     });
+    screenshotApi
+      .onPinMenuAction((action) => {
+        if (!disposed) menuActionHandlerRef.current(action);
+      })
+      .then((fn) => {
+        unlistenMenuAction = fn;
+      });
 
     Promise.all([
       screenshotApi.getPinMeta(pinId),
@@ -153,6 +162,7 @@ export const ScreenshotPinWindow: React.FC<Props> = ({ pinId }) => {
       disposed = true;
       unlistenPrefs?.();
       unlistenResized?.();
+      unlistenMenuAction?.();
       if (resizeTimerRef.current) window.clearTimeout(resizeTimerRef.current);
       if (scaleGuardTimerRef.current) window.clearTimeout(scaleGuardTimerRef.current);
       if (urlToRevoke) URL.revokeObjectURL(urlToRevoke);
@@ -256,6 +266,24 @@ export const ScreenshotPinWindow: React.FC<Props> = ({ pinId }) => {
     void handleSelectOpacity(next);
   }, [opacity, handleSelectOpacity]);
 
+  /** 响应原生右键菜单下发的贴图动作 */
+  menuActionHandlerRef.current = (action: string) => {
+    if (action === 'copy') {
+      void handleCopy();
+    } else if (action === 'save') {
+      void handleSave();
+    } else if (action === 'reset-scale') {
+      void applyScale(1.0);
+    } else if (action === 'close') {
+      void handleClose();
+    } else if (action.startsWith('opacity:')) {
+      const parsed = Number.parseFloat(action.slice('opacity:'.length));
+      if (Number.isFinite(parsed)) {
+        void handleSelectOpacity(parsed);
+      }
+    }
+  };
+
   // Esc closes pin window; +/- zooms; 0 resets to 1:1
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -299,6 +327,16 @@ export const ScreenshotPinWindow: React.FC<Props> = ({ pinId }) => {
       }}
       onContextMenu={(e) => {
         e.preventDefault();
+        if (isTauriRuntime()) {
+          setMenuPos(null);
+          void screenshotApi.showPinContextMenu(pinId, opacity, lang).catch(() => {
+            setMenuPos({
+              x: Math.min(e.clientX, Math.max(8, window.innerWidth - 156)),
+              y: Math.min(e.clientY, Math.max(8, window.innerHeight - 190)),
+            });
+          });
+          return;
+        }
         setMenuPos({
           x: Math.min(e.clientX, Math.max(8, window.innerWidth - 156)),
           y: Math.min(e.clientY, Math.max(8, window.innerHeight - 190)),

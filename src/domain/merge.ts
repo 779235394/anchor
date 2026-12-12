@@ -213,13 +213,80 @@ export function normalizeTask(t: Task, activeProjIds?: Set<string>): Task {
   };
 }
 
+/** 校验条目列表是否全部为具备非空字符串 `id` 的对象 */
+function isValidEntityArray(raw: unknown): raw is BaseEntity[] {
+  if (!Array.isArray(raw)) return false;
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      return false;
+    }
+    const id = (item as { id?: unknown }).id;
+    if (typeof id !== 'string' || !id.trim()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * 校验外部 JSON 备份文件结构是否合法（兼容 v0.9.3 之前无 `stickies` 字段的历史备份）。
+ */
+export function validateBackupPayload(
+  raw: unknown,
+): { ok: true; data: WorkspaceData } | { ok: false; code: string } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, code: 'not_object' };
+  }
+  const obj = raw as Record<string, unknown>;
+  if (
+    !isValidEntityArray(obj.tasks) ||
+    !isValidEntityArray(obj.projects) ||
+    !isValidEntityArray(obj.notes)
+  ) {
+    return { ok: false, code: 'missing_collections' };
+  }
+  if (obj.stickies !== undefined && !isValidEntityArray(obj.stickies)) {
+    return { ok: false, code: 'invalid_stickies' };
+  }
+  if (
+    obj.meta !== undefined &&
+    (!obj.meta || typeof obj.meta !== 'object' || Array.isArray(obj.meta))
+  ) {
+    return { ok: false, code: 'invalid_meta' };
+  }
+  const base = createEmptyWorkspace();
+  const rawMeta = (obj.meta as Partial<Meta> | undefined) ?? {};
+  const data: WorkspaceData = {
+    meta: {
+      ...base.meta,
+      ...rawMeta,
+      schemaVersion: 1,
+    },
+    tasks: obj.tasks as Task[],
+    projects: obj.projects as Project[],
+    notes: obj.notes as Note[],
+    stickies: Array.isArray(obj.stickies) ? (obj.stickies as StickyNote[]) : [],
+  };
+  return { ok: true, data };
+}
+
 /** Ensures referential integrity without deleting orphaned tasks. */
 export function normalizeWorkspace(data: WorkspaceData): WorkspaceData {
-  const activeProjIds = new Set(data.projects.filter(isActive).map((p) => p.id));
+  const rawProjects = Array.isArray(data.projects)
+    ? data.projects.filter((p) => p && typeof p === 'object' && typeof p.id === 'string')
+    : [];
+  const rawTasks = Array.isArray(data.tasks)
+    ? data.tasks.filter((t) => t && typeof t === 'object' && typeof t.id === 'string')
+    : [];
+  const rawNotes = Array.isArray(data.notes)
+    ? data.notes.filter((n) => n && typeof n === 'object' && typeof n.id === 'string')
+    : [];
 
-  const tasks: Task[] = data.tasks.map((t) => normalizeTask(t, activeProjIds));
+  const activeProjIds = new Set(rawProjects.filter(isActive).map((p) => p.id));
 
-  const projects: Project[] = data.projects.map((p) => {
+  const tasks: Task[] = rawTasks.map((t) => normalizeTask(t, activeProjIds));
+
+  const projects: Project[] = rawProjects.map((p) => {
     const clean: Project = {
       id: p.id,
       name: typeof p.name === 'string' ? p.name : '',
@@ -232,14 +299,16 @@ export function normalizeWorkspace(data: WorkspaceData): WorkspaceData {
     return clean;
   });
 
-  const notes: Note[] = data.notes.map((n) => ({
+  const notes: Note[] = rawNotes.map((n) => ({
     ...n,
     tags: Array.isArray(n.tags) ? n.tags.filter(Boolean).slice(0, 6) : [],
     attachments: normalizeAttachments(n.attachments),
   }));
 
   const stickies: StickyNote[] = Array.isArray(data.stickies)
-    ? data.stickies.filter((s) => s && typeof s === 'object').map((s) => normalizeSticky(s))
+    ? data.stickies
+        .filter((s) => s && typeof s === 'object' && typeof s.id === 'string')
+        .map((s) => normalizeSticky(s))
     : [];
 
   const hasSample =

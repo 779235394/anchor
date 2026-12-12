@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type MutableRefObject } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -39,7 +39,41 @@ import {
   buildRelativeAttachmentMarkdown,
   toggleCheckboxInMarkdown,
 } from '@/domain/mobileSync';
-import { mobileApi, MobileApiError } from './api';
+import { formatMobileApiError, mobileApi, MobileApiError } from './api';
+import type { MobileConfirmOptions } from './MobileConfirmDialog';
+
+interface PromptModalState {
+  kind: 'new-doc' | 'new-folder' | 'rename';
+  initialValue: string;
+  targetRelPath?: string;
+  isDir?: boolean;
+}
+
+/** 计算知识库新建/重命名输入弹窗的标题与占位提示（区分目录与文档） */
+function resolvePromptDialogCopy(modal: PromptModalState, zh: boolean): { title: string; placeholder: string } {
+  if (modal.kind === 'new-folder') {
+    return {
+      title: zh ? '新建文件夹' : 'New Folder',
+      placeholder: zh ? '输入文件夹名' : 'Folder name',
+    };
+  }
+  if (modal.kind === 'new-doc') {
+    return {
+      title: zh ? '新建 Markdown 文档' : 'New Document',
+      placeholder: zh ? '输入文档标题' : 'Document title',
+    };
+  }
+  if (modal.isDir) {
+    return {
+      title: zh ? '重命名文件夹' : 'Rename Folder',
+      placeholder: zh ? '输入新的文件夹名' : 'New folder name',
+    };
+  }
+  return {
+    title: zh ? '重命名文档' : 'Rename Document',
+    placeholder: zh ? '输入新的文档标题' : 'New document title',
+  };
+}
 
 interface MobileKnowledgeTabProps {
   lang: Lang;
@@ -49,6 +83,10 @@ interface MobileKnowledgeTabProps {
   onRefreshDocsTree: () => Promise<void>;
   onPreviewImage: (url: string) => void;
   onToast: (msg: string, tone?: 'ok' | 'err') => void;
+  requestConfirm: (options: MobileConfirmOptions) => Promise<boolean>;
+  onDirtyChange?: (dirty: boolean) => void;
+  onBackDepthChange?: (depth: number) => void;
+  backHandlerRef?: MutableRefObject<(() => void) | null>;
 }
 
 function formatUpdated(ts: number): string {
@@ -69,6 +107,10 @@ export function MobileKnowledgeTab({
   onRefreshDocsTree,
   onPreviewImage,
   onToast,
+  requestConfirm,
+  onDirtyChange,
+  onBackDepthChange,
+  backHandlerRef,
 }: MobileKnowledgeTabProps) {
   const zh = lang !== 'en';
 
@@ -85,23 +127,105 @@ export function MobileKnowledgeTab({
   const [draftContent, setDraftContent] = useState('');
   const [savingDoc, setSavingDoc] = useState(false);
   const [uploadingImg, setUploadingImg] = useState(false);
+  const [uploadPercent, setUploadPercent] = useState(0);
   const [copiedMd, setCopiedMd] = useState(false);
   const [docMenuOpen, setDocMenuOpen] = useState(false);
+  const [entryMenuPath, setEntryMenuPath] = useState<string | null>(null);
   const [conflictDiskDoc, setConflictDiskDoc] = useState<DocFileContent | null>(null);
 
   // Create / Rename modal
-  const [promptModal, setPromptModal] = useState<{
-    kind: 'new-doc' | 'new-folder' | 'rename';
-    initialValue: string;
-    targetRelPath?: string;
-    isDir?: boolean;
-  } | null>(null);
+  const [promptModal, setPromptModal] = useState<PromptModalState | null>(null);
   const [promptValue, setPromptValue] = useState('');
   const [promptBusy, setPromptBusy] = useState(false);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const imgInputRef = useRef<HTMLInputElement | null>(null);
   const togglingCheckboxRef = useRef(false);
+
+  const isDocDirty = Boolean(activeDoc && editing && draftContent !== activeDoc.content);
+
+  useEffect(() => {
+    onDirtyChange?.(isDocDirty);
+  }, [isDocDirty, onDirtyChange]);
+
+  useEffect(() => {
+    return () => {
+      onDirtyChange?.(false);
+    };
+  }, [onDirtyChange]);
+
+  /** 关闭当前打开的文档详情（存在未保存内容时弹自绘确认框防丢稿） */
+  const handleCloseActiveDoc = useCallback(async () => {
+    if (isDocDirty) {
+      const ok = await requestConfirm({
+        title: zh ? '放弃未保存的文档修改？' : 'Discard unsaved document changes?',
+        body: zh
+          ? '当前文档仍有未保存内容，返回后修改将丢失。'
+          : 'Your edits to this document have not been saved yet.',
+        confirmLabel: zh ? '放弃修改' : 'Discard',
+        cancelLabel: zh ? '继续编辑' : 'Keep Editing',
+        danger: true,
+      });
+      if (!ok) return;
+    }
+    setDocMenuOpen(false);
+    setActiveDoc(null);
+    setEditing(false);
+    setConflictDiskDoc(null);
+  }, [isDocDirty, requestConfirm, zh]);
+
+  // 计算知识库内部可返回层数（弹窗 / 文档详情 / 子目录深度）并注册移动端返回键处理回调
+  const backDepth = useMemo(() => {
+    let depth = 0;
+    if (currentDir) depth += 1;
+    if (activeDoc) depth += 1;
+    if (promptModal) depth += 1;
+    return depth;
+  }, [currentDir, activeDoc, promptModal]);
+
+  useEffect(() => {
+    onBackDepthChange?.(backDepth);
+  }, [backDepth, onBackDepthChange]);
+
+  useEffect(() => {
+    if (!backHandlerRef) return;
+    backHandlerRef.current =
+      backDepth > 0
+        ? () => {
+            if (promptModal) {
+              setPromptModal(null);
+              return;
+            }
+            if (docMenuOpen) {
+              setDocMenuOpen(false);
+              return;
+            }
+            if (entryMenuPath) {
+              setEntryMenuPath(null);
+              return;
+            }
+            if (activeDoc) {
+              void handleCloseActiveDoc();
+              return;
+            }
+            if (currentDir) {
+              setCurrentDir(getParentRelPath(currentDir));
+            }
+          }
+        : null;
+    return () => {
+      backHandlerRef.current = null;
+    };
+  }, [
+    backHandlerRef,
+    backDepth,
+    promptModal,
+    docMenuOpen,
+    entryMenuPath,
+    activeDoc,
+    currentDir,
+    handleCloseActiveDoc,
+  ]);
 
   const openDocument = async (relPath: string, startInEdit = false) => {
     setLoadingDoc(true);
@@ -290,17 +414,21 @@ export function MobileKnowledgeTab({
   const handleInsertImage = async (file: File | undefined) => {
     if (!file || !activeDoc) return;
     setUploadingImg(true);
+    setUploadPercent(0);
     try {
-      const att = await mobileApi.uploadImage(file);
+      const att = await mobileApi.uploadImage(file, {
+        onProgress: (pct) => setUploadPercent(pct),
+      });
       if (att.relPath) {
         const md = `\n${buildRelativeAttachmentMarkdown(activeDoc.relPath, att.relPath, att.name)}\n`;
         insertMarkdownSnippet(md);
         onToast(zh ? '图片已插入文档' : 'Image inserted', 'ok');
       }
     } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), 'err');
+      onToast(formatMobileApiError(err, lang), 'err');
     } finally {
       setUploadingImg(false);
+      setUploadPercent(0);
       if (imgInputRef.current) imgInputRef.current.value = '';
     }
   };
@@ -318,11 +446,28 @@ export function MobileKnowledgeTab({
   };
 
   const handleDeleteEntry = async (relPath: string, isDir: boolean) => {
-    const ok = window.confirm(
-      zh
-        ? `确认删除${isDir ? '文件夹及其内全部文档' : '文档'}「${getBaseName(relPath)}」？此操作不可撤销。`
-        : `Delete ${isDir ? 'folder and all contents' : 'document'} "${getBaseName(relPath)}"?`,
-    );
+    const baseName = getBaseName(relPath);
+    let title: string;
+    let body: string;
+    if (isDir) {
+      title = zh ? `删除文件夹「${baseName}」？` : `Delete folder "${baseName}"?`;
+      body = zh
+        ? '该文件夹及其内部全部文档将被永久删除，此操作不可撤销。'
+        : 'This folder and all documents inside it will be permanently deleted.';
+    } else {
+      title = zh
+        ? `删除文档「${stripMdExtension(baseName)}」？`
+        : `Delete document "${stripMdExtension(baseName)}"?`;
+      body = zh
+        ? '该文档将被永久删除，此操作不可撤销。'
+        : 'This document will be permanently deleted.';
+    }
+    const ok = await requestConfirm({
+      title,
+      body,
+      confirmLabel: zh ? '删除' : 'Delete',
+      danger: true,
+    });
     if (!ok) return;
     try {
       await mobileApi.deleteDocEntry(relPath);
@@ -333,7 +478,7 @@ export function MobileKnowledgeTab({
       await onRefreshDocsTree();
       onToast(zh ? '已删除' : 'Deleted', 'ok');
     } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), 'err');
+      onToast(formatMobileApiError(err, lang), 'err');
     }
   };
 
@@ -400,74 +545,65 @@ export function MobileKnowledgeTab({
     }
   };
 
-  const promptDialog = promptModal ? (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center p-4"
-      style={{ background: 'var(--backdrop-mask)' }}
-      onClick={() => setPromptModal(null)}
-    >
+  const promptCopy = promptModal ? resolvePromptDialogCopy(promptModal, zh) : null;
+  const promptDialog =
+    promptModal && promptCopy ? (
       <div
-        className="w-full max-w-[360px] rounded-[16px] p-4 space-y-3.5 ap-glass-modal"
-        onClick={(e) => e.stopPropagation()}
+        className="fixed inset-0 z-50 flex items-center justify-center p-4"
+        style={{ background: 'var(--backdrop-mask)' }}
+        onClick={() => setPromptModal(null)}
       >
-        <div className="text-[15px] font-semibold" style={{ color: 'var(--text-1)' }}>
-          {promptModal.kind === 'new-folder'
-            ? zh
-              ? '新建文件夹'
-              : 'New Folder'
-            : promptModal.kind === 'new-doc'
-              ? zh
-                ? '新建 Markdown 文档'
-                : 'New Document'
-              : zh
-                ? '重命名'
-                : 'Rename'}
-        </div>
-        <input
-          type="text"
-          autoFocus
-          value={promptValue}
-          onChange={(e) => setPromptValue(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter') void handleSubmitPrompt();
-          }}
-          placeholder={
-            promptModal.kind === 'new-folder'
-              ? zh
-                ? '输入文件夹名'
-                : 'Folder name'
-              : zh
-                ? '输入文档标题'
-                : 'Document title'
-          }
-          className="ap-input w-full text-[14px]"
-        />
-        <div className="flex justify-end gap-2">
-          <button
-            type="button"
-            onClick={() => setPromptModal(null)}
-            className="px-3.5 py-2 rounded-[10px] text-[13px]"
-            style={{ background: 'var(--bg-subtle)', color: 'var(--text-2)' }}
-          >
-            {zh ? '取消' : 'Cancel'}
-          </button>
-          <button
-            type="button"
-            disabled={promptBusy}
-            onClick={() => void handleSubmitPrompt()}
-            className="ap-btn-primary px-4 py-2 rounded-[10px] text-[13px] font-semibold"
-          >
-            {zh ? '确定' : 'Confirm'}
-          </button>
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="w-full max-w-[360px] rounded-[16px] p-4 space-y-3.5 ap-glass-modal"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="text-[15px] font-semibold" style={{ color: 'var(--text-1)' }}>
+            {promptCopy.title}
+          </div>
+          <input
+            type="text"
+            autoFocus
+            value={promptValue}
+            onChange={(e) => setPromptValue(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing) void handleSubmitPrompt();
+            }}
+            placeholder={promptCopy.placeholder}
+            className="ap-input w-full text-[14px]"
+          />
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setPromptModal(null)}
+              className="px-3.5 py-2 rounded-[10px] text-[13px]"
+              style={{ background: 'var(--bg-subtle)', color: 'var(--text-2)' }}
+            >
+              {zh ? '取消' : 'Cancel'}
+            </button>
+            <button
+              type="button"
+              disabled={promptBusy}
+              onClick={() => void handleSubmitPrompt()}
+              className="ap-btn-primary px-4 py-2 rounded-[10px] text-[13px] font-semibold"
+            >
+              {zh ? '确定' : 'Confirm'}
+            </button>
+          </div>
         </div>
       </div>
-    </div>
-  ) : null;
+    ) : null;
 
   // Document Reading / Editing View
   if (activeDoc) {
     const docTitle = stripMdExtension(getBaseName(activeDoc.relPath));
-    const dirty = editing && draftContent !== activeDoc.content;
+    let toggleEditPreviewTitle: string;
+    if (editTab === 'source') {
+      toggleEditPreviewTitle = zh ? '预览' : 'Preview';
+    } else {
+      toggleEditPreviewTitle = zh ? '源码' : 'Edit';
+    }
 
     return (
       <div className="h-full flex flex-col">
@@ -480,17 +616,10 @@ export function MobileKnowledgeTab({
         >
           <button
             type="button"
-            onClick={() => {
-              if (dirty && !window.confirm(zh ? '放弃未保存的修改并返回？' : 'Discard unsaved changes?')) {
-                return;
-              }
-              setDocMenuOpen(false);
-              setActiveDoc(null);
-              setEditing(false);
-            }}
+            onClick={() => void handleCloseActiveDoc()}
             className="p-1.5 rounded-[8px] shrink-0"
             style={{ color: 'var(--text-2)' }}
-            aria-label="Back"
+            aria-label={zh ? '返回列表' : 'Back'}
           >
             <ArrowLeft className="w-5 h-5" />
           </button>
@@ -511,7 +640,8 @@ export function MobileKnowledgeTab({
                 onClick={() => setEditTab((t) => (t === 'source' ? 'preview' : 'source'))}
                 className="p-2 rounded-[9px]"
                 style={{ background: 'var(--bg-subtle)', color: 'var(--text-2)' }}
-                title={editTab === 'source' ? (zh ? '预览' : 'Preview') : zh ? '源码' : 'Edit'}
+                title={toggleEditPreviewTitle}
+                aria-label={toggleEditPreviewTitle}
               >
                 {editTab === 'source' ? <Eye className="w-4 h-4" /> : <Edit3 className="w-4 h-4" />}
               </button>
@@ -622,51 +752,74 @@ export function MobileKnowledgeTab({
         {/* Editing quick Markdown toolbar */}
         {editing && editTab === 'source' && (
           <div
-            className="px-3 py-1.5 flex items-center gap-1.5 overflow-x-auto shrink-0"
+            className="px-3 py-1.5 space-y-1.5 shrink-0"
             style={{
               background: 'var(--bg-subtle)',
               borderBottom: '1px solid var(--hairline-soft)',
             }}
           >
-            {[
-              { label: 'H2', val: '\n## ' },
-              { label: 'B', val: '**文本**' },
-              { label: '- [ ]', val: '\n- [ ] ' },
-              { label: '列表', val: '\n- ' },
-              { label: '代码', val: '\n```\n\n```\n' },
-              { label: '引用', val: '\n> ' },
-            ].map((btn) => (
+            <div className="flex items-center gap-1.5 overflow-x-auto">
+              {[
+                { label: 'H2', val: '\n## ' },
+                { label: 'B', val: zh ? '**文本**' : '**bold**' },
+                { label: '- [ ]', val: '\n- [ ] ' },
+                { label: zh ? '列表' : 'List', val: '\n- ' },
+                { label: zh ? '代码' : 'Code', val: '\n```\n\n```\n' },
+                { label: zh ? '引用' : 'Quote', val: '\n> ' },
+              ].map((btn) => (
+                <button
+                  key={btn.label}
+                  type="button"
+                  onClick={() => insertMarkdownSnippet(btn.val)}
+                  className="px-2.5 py-1 rounded-[7px] text-[12px] font-semibold shrink-0"
+                  style={{ background: 'var(--bg-card)', color: 'var(--text-1)' }}
+                >
+                  {btn.label}
+                </button>
+              ))}
+              <input
+                ref={imgInputRef}
+                type="file"
+                accept="image/*"
+                className="hidden"
+                onChange={(e) => void handleInsertImage(e.target.files?.[0])}
+              />
               <button
-                key={btn.label}
                 type="button"
-                onClick={() => insertMarkdownSnippet(btn.val)}
-                className="px-2.5 py-1 rounded-[7px] text-[12px] font-semibold shrink-0"
-                style={{ background: 'var(--bg-card)', color: 'var(--text-1)' }}
+                disabled={uploadingImg}
+                onClick={() => imgInputRef.current?.click()}
+                className="px-2.5 py-1 rounded-[7px] text-[12px] font-semibold inline-flex items-center gap-1 shrink-0"
+                style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
               >
-                {btn.label}
+                {uploadingImg ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>
+                      {(() => {
+                        if (uploadPercent > 0) return `${uploadPercent}%`;
+                        return zh ? '上传中…' : 'Uploading…';
+                      })()}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <ImagePlus className="w-3.5 h-3.5" />
+                    <span>{zh ? '插图' : 'Photo'}</span>
+                  </>
+                )}
               </button>
-            ))}
-            <input
-              ref={imgInputRef}
-              type="file"
-              accept="image/*"
-              className="hidden"
-              onChange={(e) => void handleInsertImage(e.target.files?.[0])}
-            />
-            <button
-              type="button"
-              disabled={uploadingImg}
-              onClick={() => imgInputRef.current?.click()}
-              className="px-2.5 py-1 rounded-[7px] text-[12px] font-semibold inline-flex items-center gap-1 shrink-0"
-              style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
-            >
-              {uploadingImg ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <ImagePlus className="w-3.5 h-3.5" />
-              )}
-              {zh ? '插图' : 'Photo'}
-            </button>
+            </div>
+            {uploadingImg && (
+              <div className="h-1 w-full rounded-full overflow-hidden" style={{ background: 'var(--bg-card)' }}>
+                <div
+                  className="h-full rounded-full transition-all duration-150"
+                  style={{
+                    width: `${Math.max(8, uploadPercent)}%`,
+                    background: 'var(--accent)',
+                  }}
+                />
+              </div>
+            )}
           </div>
         )}
 
@@ -874,48 +1027,98 @@ export function MobileKnowledgeTab({
             {zh ? '该目录下暂无文档，点右上角新建吧' : 'Empty folder — tap + above to create a doc'}
           </div>
         ) : (
-          visibleEntries.map((entry) => (
-            <div
-              key={entry.relPath}
-              className="ap-card px-3.5 py-3 flex items-center gap-3"
-            >
-              <button
-                type="button"
-                onClick={() => {
-                  if (entry.isDir) {
-                    setCurrentDir(entry.relPath);
-                  } else {
-                    void openDocument(entry.relPath, false);
-                  }
-                }}
-                className="flex-1 min-w-0 flex items-center gap-3 text-left"
+          visibleEntries.map((entry) => {
+            const menuOpen = entryMenuPath === entry.relPath;
+            const entryDisplayName = entry.isDir ? entry.name : stripMdExtension(entry.name);
+            return (
+              <div
+                key={entry.relPath}
+                className="ap-card px-3.5 py-3 flex items-center gap-2.5 relative"
               >
-                {entry.isDir ? (
-                  <Folder className="w-5 h-5 shrink-0" style={{ color: 'var(--accent)' }} />
-                ) : (
-                  <FileText className="w-5 h-5 shrink-0" style={{ color: 'var(--text-2)' }} />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEntryMenuPath(null);
+                    if (entry.isDir) {
+                      setCurrentDir(entry.relPath);
+                    } else {
+                      void openDocument(entry.relPath, false);
+                    }
+                  }}
+                  className="flex-1 min-w-0 flex items-center gap-3 text-left"
+                >
+                  {entry.isDir ? (
+                    <Folder className="w-5 h-5 shrink-0" style={{ color: 'var(--accent)' }} />
+                  ) : (
+                    <FileText className="w-5 h-5 shrink-0" style={{ color: 'var(--text-2)' }} />
+                  )}
+                  <div className="min-w-0 flex-1">
+                    <div className="text-[14.5px] font-medium truncate" style={{ color: 'var(--text-1)' }}>
+                      {entryDisplayName}
+                    </div>
+                    <div className="text-[11.5px]" style={{ color: 'var(--text-3)' }}>
+                      {formatUpdated(entry.updatedAt)}
+                    </div>
+                  </div>
+                  {entry.isDir && <ChevronRight className="w-4 h-4 shrink-0" style={{ color: 'var(--text-4)' }} />}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setEntryMenuPath(menuOpen ? null : entry.relPath)}
+                  className="p-2 rounded-[8px] shrink-0"
+                  style={{
+                    background: menuOpen ? 'var(--bg-subtle)' : 'transparent',
+                    color: 'var(--text-3)',
+                  }}
+                  aria-label={zh ? '更多操作' : 'More actions'}
+                >
+                  <MoreHorizontal className="w-4 h-4" />
+                </button>
+
+                {menuOpen && (
+                  <>
+                    <div
+                      className="fixed inset-0 z-30"
+                      onClick={() => setEntryMenuPath(null)}
+                    />
+                    <div className="absolute right-3 top-12 z-40 w-[148px] rounded-[11px] py-1.5 ap-glass-float">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEntryMenuPath(null);
+                          setPromptValue(entryDisplayName);
+                          setPromptModal({
+                            kind: 'rename',
+                            initialValue: entryDisplayName,
+                            targetRelPath: entry.relPath,
+                            isDir: entry.isDir,
+                          });
+                        }}
+                        className="w-full px-3.5 py-2.5 text-left text-[13.5px] flex items-center gap-2.5"
+                        style={{ color: 'var(--text-1)' }}
+                      >
+                        <Pencil className="w-4 h-4 shrink-0" style={{ color: 'var(--text-2)' }} />
+                        {zh ? '重命名' : 'Rename'}
+                      </button>
+                      <div className="my-1" style={{ borderTop: '1px solid var(--hairline-soft)' }} />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEntryMenuPath(null);
+                          void handleDeleteEntry(entry.relPath, entry.isDir);
+                        }}
+                        className="w-full px-3.5 py-2.5 text-left text-[13.5px] flex items-center gap-2.5"
+                        style={{ color: 'var(--status-red)' }}
+                      >
+                        <Trash2 className="w-4 h-4 shrink-0" />
+                        {zh ? '删除' : 'Delete'}
+                      </button>
+                    </div>
+                  </>
                 )}
-                <div className="min-w-0 flex-1">
-                  <div className="text-[14.5px] font-medium truncate" style={{ color: 'var(--text-1)' }}>
-                    {entry.isDir ? entry.name : stripMdExtension(entry.name)}
-                  </div>
-                  <div className="text-[11.5px]" style={{ color: 'var(--text-3)' }}>
-                    {formatUpdated(entry.updatedAt)}
-                  </div>
-                </div>
-                {entry.isDir && <ChevronRight className="w-4 h-4 shrink-0" style={{ color: 'var(--text-4)' }} />}
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleDeleteEntry(entry.relPath, entry.isDir)}
-                className="p-1.5 rounded-[8px] shrink-0"
-                style={{ color: 'var(--text-3)' }}
-                aria-label="Delete"
-              >
-                <Trash2 className="w-4 h-4" />
-              </button>
-            </div>
-          ))
+              </div>
+            );
+          })
         )}
       </div>
 

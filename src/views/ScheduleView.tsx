@@ -29,7 +29,6 @@ import {
   isoWeekKey,
   parseLocalDate,
   shiftDate,
-  todayStr,
   weekdayLabel,
 } from '@/domain/date';
 import { getLunarDate } from '@/domain/lunar';
@@ -42,17 +41,20 @@ import {
   isTimestampOnDate,
   layoutMonthWeekBars,
   layoutTimedEvents,
+  parseTimeToMinutes,
   shiftTaskSchedule,
 } from '@/domain/schedule';
 import { markdownToPlainText } from '@/domain/markdown';
+import { getTaskDisplayTitle } from '@/domain/taskContent';
 import { getDict, taskStatusLabel } from '@/i18n';
 import { getProjectColorMeta } from '@/domain/projectColor';
-import { useWorkbenchStore } from '@/store/workbenchStore';
+import { useWorkbenchStore, type CalendarModeKey } from '@/store/workbenchStore';
+import { isImeComposing, useDialogA11y } from '@/hooks/useDialogA11y';
 import { CircularCheck, PRIO_COLORS } from '@/components/CircularCheck';
 import { SegmentedControl } from '@/components/SegmentedControl';
 import { STATUS_COLORS, TaskInspector } from '@/components/TaskInspector';
 
-type CalendarMode = 'day' | 'week' | 'month';
+type CalendarMode = CalendarModeKey;
 
 const HOUR_HEIGHT = 54;
 const HOURS = Array.from({ length: 24 }, (_, i) => i);
@@ -61,28 +63,41 @@ const WEEKDAY_HEADERS_EN = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const MINI_HEADERS_ZH = ['日', '一', '二', '三', '四', '五', '六'];
 const MINI_HEADERS_EN = ['S', 'M', 'T', 'W', 'T', 'F', 'S'];
 
+/** 根据小时槽位计算新建日程默认起止时间（23 点自动截止至 23:59，避免出现 23:00-23:00 零时长） */
+function buildHourSlotRange(hour: number): { startTime: string; endTime: string } {
+  const startTime = `${String(hour).padStart(2, '0')}:00`;
+  const endTime = hour >= 23 ? '23:59' : `${String(hour + 1).padStart(2, '0')}:00`;
+  return { startTime, endTime };
+}
+
 export function ScheduleView() {
   const {
+    today,
     lang,
     tasks,
     projects,
     notes,
     inspector,
+    scheduleViewState,
+    patchViewState,
     openInspector,
-    setView,
+    focusNote,
     addTask,
     toggleTask,
     scheduleTask,
     pushToast,
   } = useWorkbenchStore(
     useShallow((s) => ({
+      today: s.today,
       lang: s.config.lang,
       tasks: s.data.tasks,
       projects: s.data.projects,
       notes: s.data.notes,
       inspector: s.inspector,
+      scheduleViewState: s.viewState.schedule,
+      patchViewState: s.patchViewState,
       openInspector: s.openInspector,
-      setView: s.setView,
+      focusNote: s.focusNote,
       addTask: s.addTask,
       toggleTask: s.toggleTask,
       scheduleTask: s.scheduleTask,
@@ -92,25 +107,114 @@ export function ScheduleView() {
 
   const t = getDict(lang);
   const zh = lang === 'zh';
-  const today = todayStr();
 
-  const [mode, setMode] = useState<CalendarMode>('month');
-  const [cursorDate, setCursorDate] = useState<string>(today);
-  const [miniMonthOffset, setMiniMonthOffset] = useState(0);
-  const [sidebarOpen, setSidebarOpen] = useState(true);
-  const [searchQuery, setSearchQuery] = useState('');
+  const mode = scheduleViewState.mode;
+  const cursorDate = scheduleViewState.cursorDate || today;
+  const miniMonthOffset = scheduleViewState.miniMonthOffset;
+  const sidebarOpen = scheduleViewState.sidebarOpen;
+  const searchQuery = scheduleViewState.searchQuery;
+  const showTasksLayer = scheduleViewState.showTasksLayer;
+  const showDoneLayer = scheduleViewState.showDoneLayer;
+  const showNotesLayer = scheduleViewState.showNotesLayer;
+  const showLunar = scheduleViewState.showLunar;
+  const unscheduledOpen = scheduleViewState.unscheduledOpen;
+  const showAllUnscheduled = scheduleViewState.showAllUnscheduled;
 
-  // Layer checkboxes
-  const [showTasksLayer, setShowTasksLayer] = useState(true);
-  const [showDoneLayer, setShowDoneLayer] = useState(true);
-  const [showNotesLayer, setShowNotesLayer] = useState(false);
-  const [showLunar, setShowLunar] = useState(true);
-  const [hiddenProjectIds, setHiddenProjectIds] = useState<Set<string>>(() => new Set());
-  const [unscheduledOpen, setUnscheduledOpen] = useState(true);
+  const setMode = (next: CalendarMode) => patchViewState('schedule', { mode: next });
+  const setCursorDate = (next: string) => patchViewState('schedule', { cursorDate: next });
+  const setMiniMonthOffset = (next: number | ((prev: number) => number)) => {
+    const resolved =
+      typeof next === 'function'
+        ? next(useWorkbenchStore.getState().viewState.schedule.miniMonthOffset)
+        : next;
+    patchViewState('schedule', { miniMonthOffset: resolved });
+  };
+  const setSidebarOpen = (next: boolean | ((prev: boolean) => boolean)) => {
+    const resolved =
+      typeof next === 'function'
+        ? next(useWorkbenchStore.getState().viewState.schedule.sidebarOpen)
+        : next;
+    patchViewState('schedule', { sidebarOpen: resolved });
+  };
+  const setSearchQuery = (next: string) => patchViewState('schedule', { searchQuery: next });
+  const setShowTasksLayer = (next: boolean | ((prev: boolean) => boolean)) => {
+    const resolved =
+      typeof next === 'function'
+        ? next(useWorkbenchStore.getState().viewState.schedule.showTasksLayer)
+        : next;
+    patchViewState('schedule', { showTasksLayer: resolved });
+  };
+  const setShowDoneLayer = (next: boolean | ((prev: boolean) => boolean)) => {
+    const resolved =
+      typeof next === 'function'
+        ? next(useWorkbenchStore.getState().viewState.schedule.showDoneLayer)
+        : next;
+    patchViewState('schedule', { showDoneLayer: resolved });
+  };
+  const setShowNotesLayer = (next: boolean | ((prev: boolean) => boolean)) => {
+    const resolved =
+      typeof next === 'function'
+        ? next(useWorkbenchStore.getState().viewState.schedule.showNotesLayer)
+        : next;
+    patchViewState('schedule', { showNotesLayer: resolved });
+  };
+  const setShowLunar = (next: boolean | ((prev: boolean) => boolean)) => {
+    const resolved =
+      typeof next === 'function'
+        ? next(useWorkbenchStore.getState().viewState.schedule.showLunar)
+        : next;
+    patchViewState('schedule', { showLunar: resolved });
+  };
+  const setUnscheduledOpen = (next: boolean | ((prev: boolean) => boolean)) => {
+    const resolved =
+      typeof next === 'function'
+        ? next(useWorkbenchStore.getState().viewState.schedule.unscheduledOpen)
+        : next;
+    patchViewState('schedule', { unscheduledOpen: resolved });
+  };
+  const setShowAllUnscheduled = (next: boolean | ((prev: boolean) => boolean)) => {
+    const resolved =
+      typeof next === 'function'
+        ? next(useWorkbenchStore.getState().viewState.schedule.showAllUnscheduled)
+        : next;
+    patchViewState('schedule', { showAllUnscheduled: resolved });
+  };
+  const hiddenProjectIds = useMemo(
+    () => new Set(scheduleViewState.hiddenProjectIds),
+    [scheduleViewState.hiddenProjectIds],
+  );
+
+  // 周/日视图分钟对齐定时刷新当前时间红线，避免长时间停留时间线停滞
+  const [nowMinutes, setNowMinutes] = useState(() => {
+    const d = new Date();
+    return d.getHours() * 60 + d.getMinutes();
+  });
+
+  useEffect(() => {
+    if (mode !== 'week' && mode !== 'day') return;
+    let alignTimer: ReturnType<typeof setTimeout> | null = null;
+    let minuteInterval: ReturnType<typeof setInterval> | null = null;
+    const syncNow = () => {
+      const d = new Date();
+      setNowMinutes(d.getHours() * 60 + d.getMinutes());
+    };
+    syncNow();
+    const now = new Date();
+    const msToNextMin = (60 - now.getSeconds()) * 1000 - now.getMilliseconds() + 50;
+    alignTimer = setTimeout(() => {
+      syncNow();
+      minuteInterval = setInterval(syncNow, 60_000);
+    }, Math.max(200, msToNextMin));
+    return () => {
+      if (alignTimer) clearTimeout(alignTimer);
+      if (minuteInterval) clearInterval(minuteInterval);
+    };
+  }, [mode]);
 
   // Drag state
   const [dragTaskId, setDragTaskId] = useState<string | null>(null);
   const [dragHoverDate, setDragHoverDate] = useState<string | null>(null);
+  const [dayAllDayHover, setDayAllDayHover] = useState(false);
 
   // Day overflow popover & Quick Schedule create modal
   const [overflowDay, setOverflowDay] = useState<string | null>(null);
@@ -124,6 +228,28 @@ export function ScheduleView() {
     status: TaskStatus;
     projectId: string;
   } | null>(null);
+
+  useDialogA11y(!!overflowDay, () => setOverflowDay(null));
+  useDialogA11y(!!createDraft, () => setCreateDraft(null));
+
+  // 响应 Cmd/Ctrl+N 语义新建事件，弹出快速日程创建框
+  useEffect(() => {
+    const onNewItem = () => {
+      const curDate = useWorkbenchStore.getState().viewState.schedule.cursorDate || useWorkbenchStore.getState().today;
+      setCreateDraft({
+        title: '',
+        startDate: '',
+        due: curDate,
+        startTime: '',
+        endTime: '',
+        prio: 2,
+        status: 'todo',
+        projectId: '',
+      });
+    };
+    window.addEventListener('anchor:new-item', onNewItem);
+    return () => window.removeEventListener('anchor:new-item', onNewItem);
+  }, []);
 
   const timelineScrollRef = useRef<HTMLDivElement | null>(null);
 
@@ -168,12 +294,9 @@ export function ScheduleView() {
   const weekDates = useMemo(() => buildWeekDates(cursorDate, 0), [cursorDate]);
 
   const toggleProjectFilter = (key: string) => {
-    setHiddenProjectIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
-      return next;
-    });
+    const prev = useWorkbenchStore.getState().viewState.schedule.hiddenProjectIds;
+    const next = prev.includes(key) ? prev.filter((item) => item !== key) : [...prev, key];
+    patchViewState('schedule', { hiddenProjectIds: next });
   };
 
   const qLower = searchQuery.trim().toLowerCase();
@@ -184,8 +307,10 @@ export function ScheduleView() {
       if (hiddenProjectIds.has(projKey)) return false;
       if (qLower) {
         const pName = task.projectId ? projectIndexMap.get(task.projectId)?.name || '' : '';
+        const displayTitle = getTaskDisplayTitle(task, lang);
         if (
           !task.title.toLowerCase().includes(qLower) &&
+          !displayTitle.toLowerCase().includes(qLower) &&
           !task.note.toLowerCase().includes(qLower) &&
           !pName.toLowerCase().includes(qLower)
         ) {
@@ -194,7 +319,7 @@ export function ScheduleView() {
       }
       return true;
     });
-  }, [activeTasks, hiddenProjectIds, qLower, projectIndexMap]);
+  }, [activeTasks, hiddenProjectIds, qLower, projectIndexMap, lang]);
 
   const scheduledTasks = useMemo(() => {
     if (!showTasksLayer) return [];
@@ -266,22 +391,25 @@ export function ScheduleView() {
     });
   }, [monthWeeks, scheduledTasks]);
 
-  // Dates that have any scheduled task for mini-calendar dots
+  // 按迷你月历可见起止日期求区间交集标记日程圆点，彻底消除 62 天长跨度截断
   const busyDates = useMemo(() => {
     const set = new Set<string>();
+    const flatMini = miniWeeks.flat();
+    if (flatMini.length === 0) return set;
+    const gridStart = flatMini[0];
+    const gridEnd = flatMini[flatMini.length - 1];
     for (const task of scheduledTasks) {
       const r = getTaskDateRange(task);
-      if (!r) continue;
-      let cur = r.start;
-      let guard = 0;
-      while (cur <= r.end && guard < 62) {
+      if (!r || r.end < gridStart || r.start > gridEnd) continue;
+      let cur = r.start > gridStart ? r.start : gridStart;
+      const limitEnd = r.end < gridEnd ? r.end : gridEnd;
+      while (cur <= limitEnd) {
         set.add(cur);
         cur = shiftDate(cur, 1);
-        guard++;
       }
     }
     return set;
-  }, [scheduledTasks]);
+  }, [scheduledTasks, miniWeeks]);
 
   const navigatePeriod = (delta: -1 | 1) => {
     if (mode === 'month') {
@@ -317,6 +445,17 @@ export function ScheduleView() {
 
   const submitQuickCreate = () => {
     if (!createDraft || !createDraft.title.trim()) return;
+    if (
+      createDraft.startTime &&
+      createDraft.endTime &&
+      createDraft.endTime <= createDraft.startTime
+    ) {
+      pushToast(
+        zh ? '结束时间需晚于开始时间' : 'End time must be later than start time',
+        'err',
+      );
+      return;
+    }
     const task = addTask({
       title: createDraft.title,
       startDate: createDraft.startDate,
@@ -338,24 +477,45 @@ export function ScheduleView() {
     e.dataTransfer.setData('text/plain', taskId);
   };
 
-  const handleDropOnDate = (e: DragEvent, targetYmd: string, hour?: number) => {
+  /** 处理拖拽落位到日期、全天区或指定小时槽；拖到小时槽时尽量保留原任务时长，拖到全天条时清空起止时间 */
+  const handleDropOnDate = (
+    e: DragEvent,
+    targetYmd: string,
+    hour?: number,
+    options?: { clearTime?: boolean },
+  ) => {
     e.preventDefault();
     const id = e.dataTransfer.getData('text/anchor-sched-task') || dragTaskId;
     setDragTaskId(null);
     setDragHoverDate(null);
+    setDayAllDayHover(false);
     if (!id) return;
     const task = activeTasks.find((k) => k.id === id);
     if (!task) return;
     const shifted = shiftTaskSchedule(task, targetYmd);
     if (hour !== undefined) {
       const startMin = hour * 60;
+      const origStart = parseTimeToMinutes(task.startTime);
+      const origEnd = parseTimeToMinutes(task.endTime);
+      let durationMin = 60;
+      if (origStart !== null && origEnd !== null && origEnd > origStart) {
+        durationMin = origEnd - origStart;
+      }
+      const clampedEndMin = Math.min(23 * 60 + 59, startMin + durationMin);
       const startTime = formatMinutesToTime(startMin);
-      const endTime = formatMinutesToTime(Math.min(23 * 60 + 45, startMin + 60));
+      const endTime = formatMinutesToTime(Math.max(startMin + 15, clampedEndMin));
       scheduleTask(task.id, {
         startDate: '',
         due: targetYmd,
         startTime,
         endTime,
+      });
+    } else if (options?.clearTime) {
+      scheduleTask(task.id, {
+        startDate: shifted.startDate,
+        due: shifted.due,
+        startTime: '',
+        endTime: '',
       });
     } else {
       scheduleTask(task.id, {
@@ -387,9 +547,6 @@ export function ScheduleView() {
       ? `${cursorYear}年${cursorMonth + 1}月${cursorObj.getDate()}日 ${wd}${lunar ? ` · ${lunar.fullLabel}` : ''}`
       : `${cursorDate} · ${wd}`;
   }, [mode, zh, cursorYear, cursorMonth, cursorObj, weekDates, cursorDate, showLunar, lang]);
-
-  const nowDate = new Date();
-  const nowMinutes = nowDate.getHours() * 60 + nowDate.getMinutes();
 
   const barColorForTask = (task: Task) => {
     if (task.done) {
@@ -448,7 +605,6 @@ export function ScheduleView() {
               style={{ color: 'var(--text-3)' }}
             />
             <input
-              id="quick-capture-input"
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
@@ -669,29 +825,49 @@ export function ScheduleView() {
                     {t.scheduleUnscheduledHint}
                   </div>
                 ) : (
-                  unscheduledTasks.slice(0, 12).map((task) => (
-                    <div
-                      key={task.id}
-                      draggable
-                      onDragStart={(e) => handleTaskDragStart(e, task.id)}
-                      onDragEnd={() => {
-                        setDragTaskId(null);
-                        setDragHoverDate(null);
-                      }}
-                      onClick={() => openInspector({ kind: 'task', id: task.id })}
-                      className="px-2 py-1.5 rounded-[8px] text-[12px] flex items-center gap-1.5 cursor-grab active:cursor-grabbing ap-ease hover:bg-[var(--bg-subtle-hover)]"
-                      style={{
-                        background: 'var(--bg-subtle)',
-                        border: '1px solid var(--hairline-soft)',
-                      }}
-                    >
-                      <span
-                        className="w-1.5 h-1.5 rounded-full shrink-0"
-                        style={{ background: PRIO_COLORS[task.prio].color }}
-                      />
-                      <span className="truncate flex-1">{task.title}</span>
-                    </div>
-                  ))
+                  <>
+                    {(showAllUnscheduled ? unscheduledTasks : unscheduledTasks.slice(0, 12)).map((task) => (
+                      <div
+                        key={task.id}
+                        draggable
+                        onDragStart={(e) => handleTaskDragStart(e, task.id)}
+                        onDragEnd={() => {
+                          setDragTaskId(null);
+                          setDragHoverDate(null);
+                          setDayAllDayHover(false);
+                        }}
+                        onClick={() => openInspector({ kind: 'task', id: task.id })}
+                        className="px-2 py-1.5 rounded-[8px] text-[12px] flex items-center gap-1.5 cursor-grab active:cursor-grabbing ap-ease hover:bg-[var(--bg-subtle-hover)]"
+                        style={{
+                          background: 'var(--bg-subtle)',
+                          border: '1px solid var(--hairline-soft)',
+                        }}
+                      >
+                        <span
+                          className="w-1.5 h-1.5 rounded-full shrink-0"
+                          style={{ background: PRIO_COLORS[task.prio].color }}
+                        />
+                        <span className="truncate flex-1">{getTaskDisplayTitle(task, lang)}</span>
+                      </div>
+                    ))}
+                    {unscheduledTasks.length > 12 && (
+                      <button
+                        type="button"
+                        onClick={() => setShowAllUnscheduled((v) => !v)}
+                        className="w-full py-1 rounded-[7px] text-[11.5px] font-medium hover:bg-[var(--bg-subtle)] ap-ease"
+                        style={{ color: 'var(--accent)' }}
+                      >
+                        {(() => {
+                          if (showAllUnscheduled) {
+                            return zh ? '收起部分' : 'Show less';
+                          }
+                          return zh
+                            ? `展开全部 (${unscheduledTasks.length})`
+                            : `Show all (${unscheduledTasks.length})`;
+                        })()}
+                      </button>
+                    )}
+                  </>
                 )}
               </div>
             )}
@@ -851,10 +1027,15 @@ export function ScheduleView() {
                             e.dataTransfer.dropEffect = 'move';
                             if (dragHoverDate !== ymd) setDragHoverDate(ymd);
                           }}
-                          onDragLeave={() => {
-                            if (dragHoverDate === ymd) setDragHoverDate(null);
+                          onDragLeave={(e) => {
+                            if (
+                              !e.currentTarget.contains(e.relatedTarget as Node | null) &&
+                              dragHoverDate === ymd
+                            ) {
+                              setDragHoverDate(null);
+                            }
                           }}
-                          onDrop={(e) => handleDropOnDate(e, ymd)}
+                          onDrop={(e) => handleDropOnDate(e, ymd, undefined, { clearTime: true })}
                           onDoubleClick={() => openQuickCreate(ymd)}
                           className="group relative flex flex-col p-1.5 overflow-hidden ap-ease"
                           style={{
@@ -1010,7 +1191,7 @@ export function ScheduleView() {
                               textDecoration: seg.task.done ? 'line-through' : 'none',
                               opacity: seg.task.done ? 0.72 : 1,
                             }}
-                            title={seg.task.title}
+                            title={getTaskDisplayTitle(seg.task, lang)}
                           >
                             {seg.task.startTime && !seg.continuesLeft && (
                               <span
@@ -1020,7 +1201,7 @@ export function ScheduleView() {
                                 {seg.task.startTime}
                               </span>
                             )}
-                            <span className="truncate">{seg.task.title}</span>
+                            <span className="truncate">{getTaskDisplayTitle(seg.task, lang)}</span>
                           </div>
                         );
                       })}
@@ -1112,9 +1293,17 @@ export function ScheduleView() {
                     key={ymd}
                     onDragOver={(e) => {
                       e.preventDefault();
-                      setDragHoverDate(ymd);
+                      if (dragHoverDate !== ymd) setDragHoverDate(ymd);
                     }}
-                    onDrop={(e) => handleDropOnDate(e, ymd)}
+                    onDragLeave={(e) => {
+                      if (
+                        !e.currentTarget.contains(e.relatedTarget as Node | null) &&
+                        dragHoverDate === ymd
+                      ) {
+                        setDragHoverDate(null);
+                      }
+                    }}
+                    onDrop={(e) => handleDropOnDate(e, ymd, undefined, { clearTime: true })}
                     className="p-1.5 space-y-1 min-h-[42px]"
                     style={{
                       borderLeft: '1px solid var(--hairline-soft)',
@@ -1129,7 +1318,14 @@ export function ScheduleView() {
                           data-sched-event="true"
                           draggable
                           onDragStart={(e) => handleTaskDragStart(e, task.id)}
-                          onClick={() => openInspector({ kind: 'task', id: task.id })}
+                          onDragEnd={() => {
+                            setDragTaskId(null);
+                            setDragHoverDate(null);
+                          }}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            openInspector({ kind: 'task', id: task.id });
+                          }}
                           className="px-1.5 py-0.5 rounded-[6px] text-[11.5px] font-medium truncate cursor-pointer"
                           style={{
                             background: colors.bg,
@@ -1138,14 +1334,17 @@ export function ScheduleView() {
                             textDecoration: task.done ? 'line-through' : 'none',
                           }}
                         >
-                          {task.title}
+                          {getTaskDisplayTitle(task, lang)}
                         </div>
                       );
                     })}
                     {dayNotes.map((n) => (
                       <div
                         key={n.id}
-                        onClick={() => setView('notes')}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          focusNote(n.id);
+                        }}
                         className="px-1.5 py-0.5 rounded-[5px] text-[11px] truncate cursor-pointer flex items-center gap-1"
                         style={{
                           background: 'var(--status-sky-soft)',
@@ -1202,15 +1401,15 @@ export function ScheduleView() {
                       {HOURS.map((h) => (
                         <div
                           key={h}
-                          onDragOver={(e) => e.preventDefault()}
+                          onDragOver={(e) => {
+                            e.preventDefault();
+                            if (dragHoverDate) setDragHoverDate(null);
+                          }}
                           onDrop={(e) => handleDropOnDate(e, ymd, h)}
-                          onClick={() =>
-                            openQuickCreate(
-                              ymd,
-                              `${String(h).padStart(2, '0')}:00`,
-                              `${String(Math.min(23, h + 1)).padStart(2, '0')}:00`,
-                            )
-                          }
+                          onClick={() => {
+                            const slot = buildHourSlotRange(h);
+                            openQuickCreate(ymd, slot.startTime, slot.endTime);
+                          }}
                           className="cursor-pointer hover:bg-[var(--bg-subtle)] ap-ease"
                           style={{
                             height: HOUR_HEIGHT,
@@ -1249,6 +1448,10 @@ export function ScheduleView() {
                             data-sched-event="true"
                             draggable
                             onDragStart={(e) => handleTaskDragStart(e, ev.task.id)}
+                            onDragEnd={() => {
+                              setDragTaskId(null);
+                              setDragHoverDate(null);
+                            }}
                             onClick={(e) => {
                               e.stopPropagation();
                               openInspector({ kind: 'task', id: ev.task.id });
@@ -1280,7 +1483,7 @@ export function ScheduleView() {
                                 textDecoration: ev.task.done ? 'line-through' : 'none',
                               }}
                             >
-                              {ev.task.title}
+                              {getTaskDisplayTitle(ev.task, lang)}
                             </div>
                           </div>
                         );
@@ -1308,11 +1511,22 @@ export function ScheduleView() {
             <div className="flex-1 min-h-0 flex overflow-hidden" style={{ background: 'var(--bg-card)' }}>
               {/* Left: All-Day + Hourly Timeline */}
               <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
-                {/* All-Day Strip */}
+                {/* All-Day Strip (支持拖拽放置将定时任务转为全天任务) */}
                 <div
-                  className="px-5 py-3 shrink-0 space-y-2"
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    e.dataTransfer.dropEffect = 'move';
+                    if (!dayAllDayHover) setDayAllDayHover(true);
+                  }}
+                  onDragLeave={(e) => {
+                    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                      setDayAllDayHover(false);
+                    }
+                  }}
+                  onDrop={(e) => handleDropOnDate(e, cursorDate, undefined, { clearTime: true })}
+                  className="px-5 py-3 shrink-0 space-y-2 ap-ease"
                   style={{
-                    background: 'var(--bg-canvas)',
+                    background: dayAllDayHover ? 'var(--accent-soft)' : 'var(--bg-canvas)',
                     borderBottom: '1px solid var(--hairline)',
                   }}
                 >
@@ -1337,8 +1551,19 @@ export function ScheduleView() {
                         return (
                           <div
                             key={task.id}
-                            onClick={() => openInspector({ kind: 'task', id: task.id })}
-                            className="px-2.5 py-1.5 rounded-[8px] flex items-center gap-2 text-[12.5px] font-medium cursor-pointer ap-ease hover:brightness-95"
+                            data-sched-event="true"
+                            draggable
+                            onDragStart={(e) => handleTaskDragStart(e, task.id)}
+                            onDragEnd={() => {
+                              setDragTaskId(null);
+                              setDragHoverDate(null);
+                              setDayAllDayHover(false);
+                            }}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              openInspector({ kind: 'task', id: task.id });
+                            }}
+                            className="px-2.5 py-1.5 rounded-[8px] flex items-center gap-2 text-[12.5px] font-medium cursor-grab active:cursor-grabbing ap-ease hover:brightness-95"
                             style={{
                               background: colors.bg,
                               borderLeft: `3px solid ${colors.accent}`,
@@ -1358,7 +1583,7 @@ export function ScheduleView() {
                                 color: colors.color,
                               }}
                             >
-                              {task.title}
+                              {getTaskDisplayTitle(task, lang)}
                             </span>
                           </div>
                         );
@@ -1394,15 +1619,15 @@ export function ScheduleView() {
                       {HOURS.map((h) => (
                         <div
                           key={h}
-                          onDragOver={(e) => e.preventDefault()}
+                          onDragOver={(e) => {
+                            e.preventDefault();
+                            if (dragHoverDate) setDragHoverDate(null);
+                          }}
                           onDrop={(e) => handleDropOnDate(e, cursorDate, h)}
-                          onClick={() =>
-                            openQuickCreate(
-                              cursorDate,
-                              `${String(h).padStart(2, '0')}:00`,
-                              `${String(Math.min(23, h + 1)).padStart(2, '0')}:00`,
-                            )
-                          }
+                          onClick={() => {
+                            const slot = buildHourSlotRange(h);
+                            openQuickCreate(cursorDate, slot.startTime, slot.endTime);
+                          }}
                           className="cursor-pointer hover:bg-[var(--bg-subtle)] ap-ease"
                           style={{
                             height: HOUR_HEIGHT,
@@ -1436,11 +1661,19 @@ export function ScheduleView() {
                         return (
                           <div
                             key={ev.task.id}
+                            data-sched-event="true"
+                            draggable
+                            onDragStart={(e) => handleTaskDragStart(e, ev.task.id)}
+                            onDragEnd={() => {
+                              setDragTaskId(null);
+                              setDragHoverDate(null);
+                              setDayAllDayHover(false);
+                            }}
                             onClick={(e) => {
                               e.stopPropagation();
                               openInspector({ kind: 'task', id: ev.task.id });
                             }}
-                            className="absolute z-10 rounded-[9px] px-3 py-1.5 overflow-hidden cursor-pointer ap-ease hover:brightness-95"
+                            className="absolute z-10 rounded-[9px] px-3 py-1.5 overflow-hidden cursor-grab active:cursor-grabbing ap-ease hover:brightness-95"
                             style={{
                               top,
                               height,
@@ -1465,7 +1698,7 @@ export function ScheduleView() {
                                   textDecoration: ev.task.done ? 'line-through' : 'none',
                                 }}
                               >
-                                {ev.task.title}
+                                {getTaskDisplayTitle(ev.task, lang)}
                               </span>
                             </div>
                           </div>
@@ -1504,11 +1737,15 @@ export function ScheduleView() {
                       {completedToday.map((k) => (
                         <div
                           key={k.id}
-                          onClick={() => openInspector({ kind: 'task', id: k.id })}
+                          data-sched-event="true"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            openInspector({ kind: 'task', id: k.id });
+                          }}
                           className="ap-card px-3 py-2 text-[12.5px] cursor-pointer hover:border-[var(--accent)] ap-ease"
                         >
                           <div className="font-medium line-through" style={{ color: 'var(--text-2)' }}>
-                            {k.title}
+                            {getTaskDisplayTitle(k, lang)}
                           </div>
                           {k.doneAt && (
                             <div className="text-[11px] mt-0.5" style={{ color: 'var(--text-3)' }}>
@@ -1539,7 +1776,7 @@ export function ScheduleView() {
                       {notesOnDay.map((n) => (
                         <div
                           key={n.id}
-                          onClick={() => setView('notes')}
+                          onClick={() => focusNote(n.id)}
                           className="ap-card px-3 py-2 text-[12.5px] cursor-pointer hover:border-[var(--accent)] ap-ease"
                         >
                           <div className="line-clamp-3 leading-relaxed">
@@ -1583,6 +1820,8 @@ export function ScheduleView() {
             onClick={() => setOverflowDay(null)}
           >
             <div
+              role="dialog"
+              aria-modal="true"
               className="w-full max-w-[420px] rounded-[16px] p-5 space-y-3.5 ap-glass-modal"
               onClick={(e) => e.stopPropagation()}
             >
@@ -1650,7 +1889,7 @@ export function ScheduleView() {
                             color: task.done ? 'var(--text-3)' : 'var(--text-1)',
                           }}
                         >
-                          {task.title}
+                          {getTaskDisplayTitle(task, lang)}
                         </div>
                         {task.startTime && (
                           <div className="text-[11px]" style={{ color: 'var(--text-3)' }}>
@@ -1682,7 +1921,7 @@ export function ScheduleView() {
                     style={{ background: 'var(--status-green-soft)', color: 'var(--status-green)' }}
                   >
                     <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                    <span className="truncate line-through">{task.title}</span>
+                    <span className="truncate line-through">{getTaskDisplayTitle(task, lang)}</span>
                   </div>
                 ))}
 
@@ -1691,7 +1930,7 @@ export function ScheduleView() {
                     key={n.id}
                     onClick={() => {
                       setOverflowDay(null);
-                      setView('notes');
+                      focusNote(n.id);
                     }}
                     className="px-3 py-2 rounded-[10px] flex items-start gap-2 text-[12.5px] cursor-pointer"
                     style={{ background: 'var(--status-sky-soft)', color: 'var(--text-1)' }}
@@ -1714,6 +1953,8 @@ export function ScheduleView() {
           onClick={() => setCreateDraft(null)}
         >
           <div
+            role="dialog"
+            aria-modal="true"
             className="w-full max-w-[440px] rounded-[16px] p-5 space-y-4 ap-glass-modal"
             onClick={(e) => e.stopPropagation()}
           >
@@ -1721,6 +1962,7 @@ export function ScheduleView() {
               <h3 className="text-[15.5px] font-semibold">{t.scheduleQuickCreateTitle}</h3>
               <button
                 type="button"
+                aria-label={t.close}
                 onClick={() => setCreateDraft(null)}
                 className="w-7 h-7 rounded-[7px] inline-flex items-center justify-center hover:bg-[var(--bg-subtle-hover)]"
                 style={{ color: 'var(--text-3)' }}
@@ -1736,11 +1978,13 @@ export function ScheduleView() {
                 value={createDraft.title}
                 onChange={(e) => setCreateDraft({ ...createDraft, title: e.target.value })}
                 onKeyDown={(e) => {
-                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                  if (isImeComposing(e)) return;
                   if (e.key === 'Enter') {
                     e.preventDefault();
                     submitQuickCreate();
                   } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    e.stopPropagation();
                     setCreateDraft(null);
                   }
                 }}

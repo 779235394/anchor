@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   BookOpen,
@@ -25,12 +25,14 @@ import {
   stripMdExtension,
   type DocEntry,
 } from '@/domain/docs';
-import { shiftDate, todayStr } from '@/domain/date';
+import { shiftDate } from '@/domain/date';
 import { markdownToPlainText } from '@/domain/markdown';
-import { mobileApi } from './api';
+import { getTaskDisplayTitle } from '@/domain/taskContent';
+import { formatMobileApiError, mobileApi } from './api';
 
 interface MobileReviewTabProps {
   lang: Lang;
+  today: string;
   workspace: WorkspaceData;
   docsTree: DocEntry[];
   onRefreshDocsTree: () => Promise<void>;
@@ -48,6 +50,7 @@ const GRANULARITIES: Array<{ key: ReviewGranularity; zh: string; en: string }> =
 
 export function MobileReviewTab({
   lang,
+  today,
   workspace,
   docsTree,
   onRefreshDocsTree,
@@ -55,7 +58,6 @@ export function MobileReviewTab({
   onToast,
 }: MobileReviewTabProps) {
   const zh = lang !== 'en';
-  const today = todayStr();
 
   const [granularity, setGranularity] = useState<ReviewGranularity>('week');
   const [offset, setOffset] = useState(0);
@@ -63,6 +65,16 @@ export function MobileReviewTab({
   const [customEnd, setCustomEnd] = useState(today);
   const [copied, setCopied] = useState(false);
   const [savingDoc, setSavingDoc] = useState(false);
+  const prevTodayRef = useRef(today);
+
+  // 跨午夜时若自定义区间结束日紧跟旧今天，自动前移至新的今天
+  useEffect(() => {
+    if (prevTodayRef.current !== today) {
+      const oldToday = prevTodayRef.current;
+      prevTodayRef.current = today;
+      setCustomEnd((cur) => (cur === oldToday ? today : cur));
+    }
+  }, [today]);
 
   const period = useMemo(
     () =>
@@ -109,7 +121,7 @@ export function MobileReviewTab({
       onToast(zh ? `已保存至知识库：${relPath}` : `Saved to Docs: ${relPath}`, 'ok');
       onOpenDocInKnowledge(relPath);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), 'err');
+      onToast(formatMobileApiError(err, lang), 'err');
     } finally {
       setSavingDoc(false);
     }
@@ -176,6 +188,7 @@ export function MobileReviewTab({
               onClick={() => setOffset((o) => o - 1)}
               className="p-1.5 rounded-[8px]"
               style={{ background: 'var(--bg-subtle)', color: 'var(--text-2)' }}
+              aria-label={zh ? '上一周期' : 'Previous period'}
             >
               <ChevronLeft className="w-4 h-4" />
             </button>
@@ -192,6 +205,7 @@ export function MobileReviewTab({
               onClick={() => setOffset((o) => o + 1)}
               className="p-1.5 rounded-[8px]"
               style={{ background: 'var(--bg-subtle)', color: 'var(--text-2)' }}
+              aria-label={zh ? '下一周期' : 'Next period'}
             >
               <ChevronRight className="w-4 h-4" />
             </button>
@@ -326,7 +340,7 @@ export function MobileReviewTab({
                   <span className="font-semibold shrink-0" style={{ color: 'var(--text-3)' }}>
                     P{t.prio}
                   </span>
-                  <span className="flex-1 break-words">{t.title}</span>
+                  <span className="flex-1 break-words">{getTaskDisplayTitle(t, lang)}</span>
                 </div>
               ))}
             </div>
@@ -393,16 +407,17 @@ export function MobileReviewTab({
                 : `Follow-ups & Overdue (${review.blockers.totalCount})`}
             </div>
             <div className="space-y-1">
-              {review.blockers.confirmTasks.map((t) => (
-                <div key={t.id} className="text-[12.5px]" style={{ color: 'var(--text-1)' }}>
-                  [{zh ? '待确认' : 'Confirm'}] {t.title}
-                </div>
-              ))}
-              {review.blockers.overdueTasks.map((t) => (
-                <div key={t.id} className="text-[12.5px]" style={{ color: 'var(--text-1)' }}>
-                  [{zh ? '逾期' : 'Overdue'} {t.due}] {t.title}
-                </div>
-              ))}
+              {review.blockers.items.map((item) => {
+                const t = item.task;
+                const tags: string[] = [];
+                if (item.isConfirm) tags.push(zh ? '待确认' : 'Confirm');
+                if (item.overdueDays > 0) tags.push(zh ? `逾期 ${t.due}` : `Overdue ${t.due}`);
+                return (
+                  <div key={t.id} className="text-[12.5px]" style={{ color: 'var(--text-1)' }}>
+                    [{tags.join(' · ')}] {getTaskDisplayTitle(t, lang)}
+                  </div>
+                );
+              })}
             </div>
           </div>
         )}

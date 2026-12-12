@@ -1240,6 +1240,7 @@ pub fn infer_mime_type(ext: &str) -> String {
         "svg" => "image/svg+xml",
         "bmp" => "image/bmp",
         "heic" => "image/heic",
+        "heif" => "image/heif",
         "pdf" => "application/pdf",
         "md" => "text/markdown",
         "txt" => "text/plain",
@@ -1547,16 +1548,28 @@ fn collect_doc_attachment_refs(dir: &Path, referenced: &mut std::collections::Ha
             if let Ok(content) = fs::read_to_string(&path) {
                 let mut rest = content.as_str();
                 while let Some(idx) = rest.find("attachments/") {
+                    // 检查 attachments/ 之前是否被 CommonMark 尖括号 (<...>) 包裹（支持含空格文件名）
+                    let before = &rest[..idx];
+                    let in_angle = before
+                        .rfind('<')
+                        .map(|lt| !before[lt + 1..].contains(['>', '\n', '\r']))
+                        .unwrap_or(false);
                     let after = &rest[idx + "attachments/".len()..];
-                    let end = after
-                        .find(|c: char| {
-                            matches!(
-                                c,
-                                ')' | '"' | '\'' | '>' | ' ' | '\t' | '\r' | '\n' | '?' | '#'
-                            )
-                        })
-                        .unwrap_or(after.len());
-                    let fname = &after[..end];
+                    let end = if in_angle {
+                        after
+                            .find(|c: char| matches!(c, '>' | '\r' | '\n' | '?' | '#'))
+                            .unwrap_or(after.len())
+                    } else {
+                        after
+                            .find(|c: char| {
+                                matches!(
+                                    c,
+                                    ')' | '"' | '\'' | '>' | ' ' | '\t' | '\r' | '\n' | '?' | '#'
+                                )
+                            })
+                            .unwrap_or(after.len())
+                    };
+                    let fname = after[..end].trim();
                     if !fname.is_empty() && !fname.contains('/') && !fname.contains('\\') {
                         referenced.insert(format!("attachments/{fname}"));
                     }

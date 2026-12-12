@@ -1,4 +1,12 @@
-import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import {
   AlertTriangle,
@@ -56,11 +64,12 @@ import {
   type DocOrderMap,
   type DocSortBy,
   type DocTemplateKind,
+  type DocTocItem,
   type DocTreeNode,
   type ExternalDocAssetRef,
 } from '@/domain/docs';
 import { buildPrintableDocHtml } from '@/domain/docExport';
-import { toggleMarkdownTaskItem } from '@/domain/markdown';
+import { parseMarkdownImageTarget, toggleMarkdownTaskItem } from '@/domain/markdown';
 import { getDict } from '@/i18n';
 import {
   isTauriRuntime,
@@ -72,10 +81,90 @@ import {
   clearWorkspaceImageFailedKeys,
   workspaceImageCache,
 } from '@/services/boundedImageCache';
-import { registerBeforeFlushHook, useWorkbenchStore } from '@/store/workbenchStore';
+import {
+  registerBeforeFlushHook,
+  useWorkbenchStore,
+  type KnowledgeViewModeKey,
+} from '@/store/workbenchStore';
+import { isImeComposing, useDialogA11y } from '@/hooks/useDialogA11y';
 
-type DocDisplayMode = 'view' | 'edit' | 'source' | 'split';
+type DocDisplayMode = KnowledgeViewModeKey;
 type SaveIndicator = 'saved' | 'dirty' | 'saving';
+
+/** 处理源码与分屏编辑器中的 Tab / Shift+Tab 缩进与反缩进（支持多行选区并优先通过 execCommand 保留原生撤销栈） */
+function applyTextareaTabIndent(
+  el: HTMLTextAreaElement,
+  shiftKey: boolean,
+  onSyncContent: (next: string) => void,
+): void {
+  const val = el.value;
+  const start = el.selectionStart;
+  const end = el.selectionEnd;
+
+  const replaceWithUndo = (
+    from: number,
+    to: number,
+    replacement: string,
+    nextStart: number,
+    nextEnd: number,
+  ) => {
+    el.focus();
+    el.setSelectionRange(from, to);
+    let applied = false;
+    try {
+      applied = document.execCommand('insertText', false, replacement);
+    } catch {
+      applied = false;
+    }
+    if (!applied) {
+      el.setRangeText(replacement, from, to, 'preserve');
+      onSyncContent(el.value);
+    }
+    requestAnimationFrame(() => {
+      el.setSelectionRange(nextStart, nextEnd);
+    });
+  };
+
+  // 单光标且非 Shift+Tab：直接插入两个空格
+  if (!shiftKey && start === end) {
+    replaceWithUndo(start, end, '  ', start + 2, start + 2);
+    return;
+  }
+
+  // 多行选区或 Shift+Tab：按整行块执行缩进或反缩进
+  const blockStart = val.lastIndexOf('\n', Math.max(0, start - 1)) + 1;
+  const effectiveEnd = end > start && val[end - 1] === '\n' ? end - 1 : end;
+  const nextNl = val.indexOf('\n', effectiveEnd);
+  const blockEnd = nextNl === -1 ? val.length : nextNl;
+  const block = val.slice(blockStart, blockEnd);
+  const lines = block.split('\n');
+
+  if (!shiftKey) {
+    const indented = lines.map((line) => `  ${line}`).join('\n');
+    const nextSelStart = start + 2;
+    const nextSelEnd = end + lines.length * 2;
+    replaceWithUndo(blockStart, blockEnd, indented, nextSelStart, nextSelEnd);
+    return;
+  }
+
+  let removedFirst = 0;
+  let removedTotal = 0;
+  const outdented = lines
+    .map((line, idx) => {
+      let cut = 0;
+      if (line.startsWith('  ')) cut = 2;
+      else if (line.startsWith('\t') || line.startsWith(' ')) cut = 1;
+      if (idx === 0) removedFirst = cut;
+      removedTotal += cut;
+      return line.slice(cut);
+    })
+    .join('\n');
+
+  if (removedTotal === 0) return;
+  const nextSelStart = Math.max(blockStart, start - removedFirst);
+  const nextSelEnd = Math.max(nextSelStart, end - removedTotal);
+  replaceWithUndo(blockStart, blockEnd, outdented, nextSelStart, nextSelEnd);
+}
 
 interface ModalPromptState {
   mode: 'new-doc' | 'new-folder' | 'rename';
@@ -130,6 +219,8 @@ export function KnowledgeView() {
     storageMode,
     docOrderRaw,
     activeDocPath,
+    knowledgeViewState,
+    patchViewState,
     setActiveDocPath,
     togglePinDoc,
     setDocOrder,
@@ -145,6 +236,8 @@ export function KnowledgeView() {
       storageMode: s.config.storageMode,
       docOrderRaw: s.data.meta.docOrder,
       activeDocPath: s.activeDocPath,
+      knowledgeViewState: s.viewState.knowledge,
+      patchViewState: s.patchViewState,
       setActiveDocPath: s.setActiveDocPath,
       togglePinDoc: s.togglePinDoc,
       setDocOrder: s.setDocOrder,
@@ -162,7 +255,11 @@ export function KnowledgeView() {
   const [entries, setEntries] = useState<DocEntry[]>([]);
   const [loadingTree, setLoadingTree] = useState(true);
   const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({});
-  const [searchQuery, setSearchQuery] = useState('');
+  const searchQuery = knowledgeViewState.treeQuery;
+  const setSearchQuery = useCallback(
+    (next: string) => patchViewState('knowledge', { treeQuery: next }),
+    [patchViewState],
+  );
 
   const [sidebarWidth, setSidebarWidth] = useState<number>(() =>
     clampDocsSidebarWidth(
@@ -182,9 +279,33 @@ export function KnowledgeView() {
   const [saveState, setSaveState] = useState<SaveIndicator>('saved');
   const [externalConflict, setExternalConflict] = useState(false);
 
-  const [displayMode, setDisplayMode] = useState<DocDisplayMode>('edit');
-  const [focusMode, setFocusMode] = useState(false);
-  const [showToc, setShowToc] = useState(false);
+  const displayMode = knowledgeViewState.viewMode;
+  const focusMode = knowledgeViewState.sidebarCollapsed;
+  const showToc = knowledgeViewState.tocOpen;
+  const setDisplayMode = useCallback(
+    (next: DocDisplayMode) => patchViewState('knowledge', { viewMode: next }),
+    [patchViewState],
+  );
+  const setFocusMode = useCallback(
+    (next: boolean | ((prev: boolean) => boolean)) => {
+      const resolved =
+        typeof next === 'function'
+          ? next(useWorkbenchStore.getState().viewState.knowledge.sidebarCollapsed)
+          : next;
+      patchViewState('knowledge', { sidebarCollapsed: resolved });
+    },
+    [patchViewState],
+  );
+  const setShowToc = useCallback(
+    (next: boolean | ((prev: boolean) => boolean)) => {
+      const resolved =
+        typeof next === 'function'
+          ? next(useWorkbenchStore.getState().viewState.knowledge.tocOpen)
+          : next;
+      patchViewState('knowledge', { tocOpen: resolved });
+    },
+    [patchViewState],
+  );
 
   const [titleDraft, setTitleDraft] = useState('');
   const [newMenuOpen, setNewMenuOpen] = useState(false);
@@ -218,7 +339,42 @@ export function KnowledgeView() {
   const treeAsideRef = useRef<HTMLElement | null>(null);
   const treeScrollRef = useRef<HTMLDivElement | null>(null);
   const viewerScrollRef = useRef<HTMLDivElement | null>(null);
+  const sourceTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const splitTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const splitPreviewRef = useRef<HTMLDivElement | null>(null);
+  const splitScrollLockRef = useRef<'editor' | 'preview' | null>(null);
+  const splitScrollRafRef = useRef<number | null>(null);
+  const contextMenuRef = useRef<HTMLDivElement | null>(null);
+  const [contextMenuPos, setContextMenuPos] = useState<{ top: number; left: number } | null>(null);
   const editorControlRef = useRef<DocMarkdownEditorHandle | null>(null);
+
+  useDialogA11y(!!promptModal, () => setPromptModal(null));
+  useDialogA11y(!!assetNotice, () => setAssetNotice(null));
+
+  // 实测右键菜单真实宽高，靠近视口底部自动向上翻转并钳位至安全视口范围
+  useLayoutEffect(() => {
+    if (!contextMenu) {
+      setContextMenuPos(null);
+      return;
+    }
+    const margin = 8;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const rect = contextMenuRef.current?.getBoundingClientRect();
+    const menuW = rect?.width || 184;
+    const menuH = rect?.height || 240;
+
+    let left = contextMenu.x;
+    if (left + menuW > vw - margin) {
+      left = Math.max(margin, vw - menuW - margin);
+    }
+    let top = contextMenu.y;
+    if (top + menuH > vh - margin) {
+      const flippedTop = contextMenu.y - menuH;
+      top = flippedTop >= margin ? flippedTop : Math.max(margin, vh - menuH - margin);
+    }
+    setContextMenuPos({ top, left });
+  }, [contextMenu]);
 
   contentRef.current = content;
   diskContentRef.current = diskContent;
@@ -477,12 +633,12 @@ export function KnowledgeView() {
       // Ensure all workspace attachment images referenced in this doc are resolved to Data URLs
       const resolvedImages: Record<string, string> = { ...imageDataMap };
       if (isTauriRuntime() && latestMd.includes('![')) {
-        const regex = /!\[[^\]]*\]\(([^)\s]+)\)/g;
+        const regex = /!\[[^\]]*\]\(([^)\n]+)\)/g;
         let match: RegExpExecArray | null;
         const missing: Array<{ mdSrc: string; attRel: string }> = [];
         while ((match = regex.exec(latestMd)) !== null) {
-          const mdSrc = match[1];
-          if (resolvedImages[mdSrc]) continue;
+          const mdSrc = parseMarkdownImageTarget(match[1]);
+          if (!mdSrc || resolvedImages[mdSrc]) continue;
           const attRel = extractWorkspaceAttachmentRelPath(mdSrc);
           if (attRel) missing.push({ mdSrc, attRel });
         }
@@ -601,14 +757,14 @@ export function KnowledgeView() {
       return;
     }
     let cancelled = false;
-    const regex = /!\[[^\]]*\]\(([^)\s]+)\)/g;
+    const regex = /!\[[^\]]*\]\(([^)\n]+)\)/g;
     const needed: Array<{ mdSrc: string; attRel: string }> = [];
     const currentCachedMap: Record<string, string> = {};
     const seenSrc = new Set<string>();
     let match: RegExpExecArray | null;
     while ((match = regex.exec(content)) !== null) {
-      const mdSrc = match[1];
-      if (seenSrc.has(mdSrc)) continue;
+      const mdSrc = parseMarkdownImageTarget(match[1]);
+      if (!mdSrc || seenSrc.has(mdSrc)) continue;
       seenSrc.add(mdSrc);
       const attRel = extractWorkspaceAttachmentRelPath(mdSrc);
       if (!attRel) continue;
@@ -1490,12 +1646,74 @@ export function KnowledgeView() {
     return entries.filter((e) => e.relPath.startsWith(prefix)).length;
   }, [deleteTarget, entries]);
 
-  const scrollToHeading = (id: string) => {
-    const el = document.getElementById(id);
+  /** 将源码或分屏左侧 textarea 平滑滚动至指定行号附近 */
+  const scrollTextareaToLine = useCallback((el: HTMLTextAreaElement | null, lineIndex: number) => {
+    if (!el) return;
+    const totalLines = Math.max(1, el.value.split('\n').length);
+    const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+    const ratio = Math.min(1, Math.max(0, lineIndex / totalLines));
+    el.scrollTo({ top: Math.round(maxScroll * ratio), behavior: 'smooth' });
+  }, []);
+
+  /** 分屏模式双向按比例同步滚动（带源锁与 rAF 防抖避免左右振荡） */
+  const handleSplitScrollSync = useCallback((source: 'editor' | 'preview') => {
+    if (splitScrollLockRef.current && splitScrollLockRef.current !== source) return;
+    const editorEl = splitTextareaRef.current;
+    const previewEl = splitPreviewRef.current;
+    if (!editorEl || !previewEl) return;
+
+    const fromEl = source === 'editor' ? editorEl : previewEl;
+    const toEl = source === 'editor' ? previewEl : editorEl;
+    const fromMax = fromEl.scrollHeight - fromEl.clientHeight;
+    const toMax = toEl.scrollHeight - toEl.clientHeight;
+    if (fromMax <= 0 || toMax <= 0) return;
+
+    splitScrollLockRef.current = source;
+    const ratio = fromEl.scrollTop / fromMax;
+    toEl.scrollTop = ratio * toMax;
+
+    if (splitScrollRafRef.current !== null) {
+      cancelAnimationFrame(splitScrollRafRef.current);
+    }
+    splitScrollRafRef.current = requestAnimationFrame(() => {
+      splitScrollRafRef.current = requestAnimationFrame(() => {
+        splitScrollLockRef.current = null;
+        splitScrollRafRef.current = null;
+      });
+    });
+  }, []);
+
+  /** 全模式目录跳转：覆盖阅读、所见即所得编辑、源码及分屏双栏 */
+  const scrollToHeading = (item: DocTocItem, idx: number) => {
+    if (displayMode === 'edit') {
+      editorControlRef.current?.scrollToHeadingIndex(idx);
+      return;
+    }
+    if (displayMode === 'source') {
+      scrollTextareaToLine(sourceTextareaRef.current, item.lineIndex);
+      return;
+    }
+    if (displayMode === 'split') {
+      scrollTextareaToLine(splitTextareaRef.current, item.lineIndex);
+      const previewEl = splitPreviewRef.current?.querySelector<HTMLElement>(`#${CSS.escape(item.id)}`);
+      previewEl?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      return;
+    }
+    const el = document.getElementById(item.id);
     if (el) {
       el.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }
   };
+
+  // 响应 Cmd/Ctrl+N 语义新建事件，打开空白知识库文档创建弹窗
+  useEffect(() => {
+    const onNewItem = () => {
+      const parent = activePathRef.current ? getParentRelPath(activePathRef.current) : '';
+      openNewDocPrompt(parent, 'blank');
+    };
+    window.addEventListener('anchor:new-item', onNewItem);
+    return () => window.removeEventListener('anchor:new-item', onNewItem);
+  }, []);
 
   const renderTreeNodes = (nodes: DocTreeNode[], depth: number) =>
     nodes.map((node) => {
@@ -1834,7 +2052,6 @@ export function KnowledgeView() {
                 style={{ color: 'var(--text-4)' }}
               />
               <input
-                id="quick-capture-input"
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
@@ -2281,6 +2498,7 @@ export function KnowledgeView() {
                 {displayMode === 'source' && (
                   <div className="flex-1 min-w-0 h-full flex flex-col">
                     <textarea
+                      ref={sourceTextareaRef}
                       key={activeDocPath}
                       value={content}
                       onChange={(e) => handleContentChange(e.target.value)}
@@ -2291,19 +2509,13 @@ export function KnowledgeView() {
                         }
                       }}
                       onKeyDown={(e) => {
+                        if (isImeComposing(e)) return;
                         if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
                           e.preventDefault();
                           void flushSave();
                         } else if (e.key === 'Tab') {
                           e.preventDefault();
-                          const el = e.currentTarget;
-                          const start = el.selectionStart;
-                          const end = el.selectionEnd;
-                          const next = `${content.slice(0, start)}  ${content.slice(end)}`;
-                          handleContentChange(next);
-                          requestAnimationFrame(() => {
-                            el.selectionStart = el.selectionEnd = start + 2;
-                          });
+                          applyTextareaTabIndent(e.currentTarget, e.shiftKey, handleContentChange);
                         }
                       }}
                       spellCheck={false}
@@ -2316,9 +2528,11 @@ export function KnowledgeView() {
                 {displayMode === 'split' && (
                   <div className="flex-1 min-w-0 h-full grid grid-cols-2 divide-x divide-[var(--hairline-soft)]">
                     <textarea
+                      ref={splitTextareaRef}
                       key={activeDocPath}
                       value={content}
                       onChange={(e) => handleContentChange(e.target.value)}
+                      onScroll={() => handleSplitScrollSync('editor')}
                       onPaste={(e) => {
                         const plain = e.clipboardData?.getData('text/plain');
                         if (plain && plain.includes('](')) {
@@ -2326,26 +2540,24 @@ export function KnowledgeView() {
                         }
                       }}
                       onKeyDown={(e) => {
+                        if (isImeComposing(e)) return;
                         if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
                           e.preventDefault();
                           void flushSave();
                         } else if (e.key === 'Tab') {
                           e.preventDefault();
-                          const el = e.currentTarget;
-                          const start = el.selectionStart;
-                          const end = el.selectionEnd;
-                          const next = `${content.slice(0, start)}  ${content.slice(end)}`;
-                          handleContentChange(next);
-                          requestAnimationFrame(() => {
-                            el.selectionStart = el.selectionEnd = start + 2;
-                          });
+                          applyTextareaTabIndent(e.currentTarget, e.shiftKey, handleContentChange);
                         }
                       }}
                       spellCheck={false}
                       className="w-full h-full resize-none border-0 outline-none bg-transparent px-6 py-5 font-mono text-[13px] leading-relaxed overflow-y-auto"
                       style={{ color: 'var(--text-1)' }}
                     />
-                    <div className="h-full overflow-y-auto px-6 py-5">
+                    <div
+                      ref={splitPreviewRef}
+                      onScroll={() => handleSplitScrollSync('preview')}
+                      className="h-full overflow-y-auto px-6 py-5"
+                    >
                       <DocMarkdownViewer
                         markdown={deferredContent}
                         imageDataMap={imageDataMap}
@@ -2376,14 +2588,14 @@ export function KnowledgeView() {
                     </p>
                   ) : (
                     <div className="space-y-1">
-                      {tocItems.map((item) => (
+                      {tocItems.map((item, idx) => (
                         <button
                           key={item.id}
                           type="button"
-                          onClick={() => scrollToHeading(item.id)}
+                          onClick={() => scrollToHeading(item, idx)}
                           className="w-full text-left text-[12px] py-1 rounded-[6px] hover:bg-[var(--bg-subtle)] truncate ap-ease"
                           style={{
-                            paddingLeft: `${(item.level - 1) * 10 + 6}px`,
+                            paddingLeft: `${Math.min(item.level - 1, 4) * 10 + 6}px`,
                             paddingRight: '6px',
                             color: item.level === 1 ? 'var(--text-1)' : 'var(--text-2)',
                             fontWeight: item.level === 1 ? 600 : 400,
@@ -2404,14 +2616,16 @@ export function KnowledgeView() {
       {/* Tree Context Menu */}
       {contextMenu && (
         <div
+          ref={contextMenuRef}
           onClick={(e) => e.stopPropagation()}
           style={{
             position: 'fixed',
-            top: Math.min(contextMenu.y, window.innerHeight - 220),
-            left: Math.min(contextMenu.x, window.innerWidth - 190),
+            top: contextMenuPos ? contextMenuPos.top : contextMenu.y,
+            left: contextMenuPos ? contextMenuPos.left : contextMenu.x,
+            visibility: contextMenuPos ? 'visible' : 'hidden',
             zIndex: 50,
           }}
-          className="w-44 py-1 rounded-[10px] ap-glass-float"
+          className="w-44 py-1 rounded-[10px] ap-glass-float max-h-[calc(100vh-16px)] overflow-y-auto"
         >
           {contextMenu.entry.isDir && (
             <>
@@ -2511,70 +2725,74 @@ export function KnowledgeView() {
       )}
 
       {/* Create / Rename Modal */}
-      {promptModal && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4"
-          style={{ background: 'var(--backdrop-mask)' }}
-          onClick={() => setPromptModal(null)}
-        >
+      {promptModal && (() => {
+        let promptTitle: string = t.kbRename;
+        let promptPh: string = t.kbRenamePh;
+        if (promptModal.mode === 'new-folder') {
+          promptTitle = t.kbNewFolder;
+          promptPh = t.kbFolderNamePh;
+        } else if (promptModal.mode === 'new-doc') {
+          promptTitle = t.kbNewDoc;
+          promptPh = t.kbDocNamePh;
+        }
+        return (
           <div
-            className="w-full max-w-[380px] rounded-[16px] p-5 space-y-3 ap-glass-modal"
-            onClick={(e) => e.stopPropagation()}
+            className="fixed inset-0 z-50 flex items-center justify-center p-4"
+            style={{ background: 'var(--backdrop-mask)' }}
+            onClick={() => setPromptModal(null)}
           >
-            <div className="text-[14px] font-semibold">
-              {promptModal.mode === 'new-folder'
-                ? t.kbNewFolder
-                : promptModal.mode === 'new-doc'
-                  ? t.kbNewDoc
-                  : t.kbRename}
-            </div>
-            {promptModal.parentDir && (
-              <div className="text-[11.5px]" style={{ color: 'var(--text-3)' }}>
-                {promptModal.parentDir}/
+            <div
+              role="dialog"
+              aria-modal="true"
+              className="w-full max-w-[380px] rounded-[16px] p-5 space-y-3 ap-glass-modal"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="text-[14px] font-semibold">{promptTitle}</div>
+              {promptModal.parentDir && (
+                <div className="text-[11.5px]" style={{ color: 'var(--text-3)' }}>
+                  {promptModal.parentDir}/
+                </div>
+              )}
+              <input
+                type="text"
+                value={promptInput}
+                onChange={(e) => setPromptInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (isImeComposing(e)) return;
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    void submitPromptModal();
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setPromptModal(null);
+                  }
+                }}
+                placeholder={promptPh}
+                autoFocus
+                className="ap-input w-full py-2 px-3 text-[13.5px]"
+              />
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setPromptModal(null)}
+                  className="ap-btn ap-btn-sm"
+                >
+                  {t.cancel}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void submitPromptModal()}
+                  className="ap-btn ap-btn-primary ap-btn-sm"
+                >
+                  <Check className="w-3.5 h-3.5" />
+                  {t.confirm}
+                </button>
               </div>
-            )}
-            <input
-              type="text"
-              value={promptInput}
-              onChange={(e) => setPromptInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  e.preventDefault();
-                  void submitPromptModal();
-                } else if (e.key === 'Escape') {
-                  setPromptModal(null);
-                }
-              }}
-              placeholder={
-                promptModal.mode === 'new-folder'
-                  ? t.kbFolderNamePh
-                  : promptModal.mode === 'new-doc'
-                    ? t.kbDocNamePh
-                    : t.kbRenamePh
-              }
-              autoFocus
-              className="ap-input w-full py-2 px-3 text-[13.5px]"
-            />
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setPromptModal(null)}
-                className="ap-btn ap-btn-sm"
-              >
-                {t.cancel}
-              </button>
-              <button
-                type="button"
-                onClick={() => void submitPromptModal()}
-                className="ap-btn ap-btn-primary ap-btn-sm"
-              >
-                <Check className="w-3.5 h-3.5" />
-                {t.confirm}
-              </button>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* External Local Asset Notice Modal */}
       {assetNotice && (
@@ -2584,6 +2802,8 @@ export function KnowledgeView() {
           onClick={() => setAssetNotice(null)}
         >
           <div
+            role="dialog"
+            aria-modal="true"
             className="w-full max-w-[460px] rounded-[16px] p-5 space-y-3.5 ap-glass-modal"
             onClick={(e) => e.stopPropagation()}
           >
@@ -2655,13 +2875,11 @@ export function KnowledgeView() {
       <ConfirmDialog
         open={!!deleteTarget}
         title={t.kbDeleteTitle}
-        body={
-          deleteTarget
-            ? deleteTarget.isDir
-              ? t.kbDeleteDirBody(deleteTarget.name, deleteChildCount)
-              : t.kbDeleteFileBody(deleteTarget.name)
-            : ''
-        }
+        body={(() => {
+          if (!deleteTarget) return '';
+          if (deleteTarget.isDir) return t.kbDeleteDirBody(deleteTarget.name, deleteChildCount);
+          return t.kbDeleteFileBody(deleteTarget.name);
+        })()}
         confirmLabel={t.delete}
         cancelLabel={t.cancel}
         danger

@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import {
   CheckSquare,
@@ -24,9 +24,11 @@ import {
   pickNextProjectColor,
   PROJECT_COLOR_PALETTE,
 } from '@/domain/projectColor';
-import { humanDate, todayStr } from '@/domain/date';
+import { humanDate } from '@/domain/date';
+import { getTaskDisplayTitle } from '@/domain/taskContent';
 import { getDict, taskStatusLabel } from '@/i18n';
-import { useWorkbenchStore } from '@/store/workbenchStore';
+import { useWorkbenchStore, type ProjectViewModeKey } from '@/store/workbenchStore';
+import { isImeComposing } from '@/hooks/useDialogA11y';
 import { CircularCheck, PRIO_COLORS } from '@/components/CircularCheck';
 import { InspectorDrawer } from '@/components/InspectorDrawer';
 import { STATUS_COLORS, TaskInspector } from '@/components/TaskInspector';
@@ -35,26 +37,19 @@ import { EmptyState } from '@/components/EmptyState';
 import { ChoiceDialog, ConfirmDialog } from '@/components/Dialogs';
 import { AttachmentBadges } from '@/components/AttachmentPanel';
 
-type ProjectViewMode = 'board' | 'grid';
+type ProjectViewMode = ProjectViewModeKey;
 
 const VIEW_MODE_KEY = 'anchor_projects_view_mode_v1';
 
-function readInitialViewMode(): ProjectViewMode {
-  try {
-    const raw = localStorage.getItem(VIEW_MODE_KEY);
-    if (raw === 'board' || raw === 'grid') return raw;
-  } catch {
-    // ignore
-  }
-  return 'board';
-}
-
 export function ProjectsView() {
   const {
+    today,
     lang,
     tasks,
     projects,
     inspector,
+    projectsViewState,
+    patchViewState,
     openInspector,
     setView,
     setTaskProjectFilter,
@@ -66,10 +61,13 @@ export function ProjectsView() {
     toggleTask,
   } = useWorkbenchStore(
     useShallow((s) => ({
+      today: s.today,
       lang: s.config.lang,
       tasks: s.data.tasks,
       projects: s.data.projects,
       inspector: s.inspector,
+      projectsViewState: s.viewState.projects,
+      patchViewState: s.patchViewState,
       openInspector: s.openInspector,
       setView: s.setView,
       setTaskProjectFilter: s.setTaskProjectFilter,
@@ -83,11 +81,18 @@ export function ProjectsView() {
   );
 
   const t = getDict(lang);
-  const today = todayStr();
 
-  const [viewMode, setViewModeState] = useState<ProjectViewMode>(readInitialViewMode);
-  const [searchQuery, setSearchQuery] = useState('');
-  const [showDone, setShowDone] = useState(false);
+  const viewMode = projectsViewState.viewMode;
+  const searchQuery = projectsViewState.searchQuery;
+  const showDone = projectsViewState.showDone;
+  const setSearchQuery = (next: string) => patchViewState('projects', { searchQuery: next });
+  const setShowDone = (next: boolean | ((prev: boolean) => boolean)) => {
+    const resolved =
+      typeof next === 'function'
+        ? next(useWorkbenchStore.getState().viewState.projects.showDone)
+        : next;
+    patchViewState('projects', { showDone: resolved });
+  };
 
   // Lightweight inline project creator
   const [creatingProject, setCreatingProject] = useState(false);
@@ -107,13 +112,25 @@ export function ProjectsView() {
   );
 
   const setViewMode = (next: ProjectViewMode) => {
-    setViewModeState(next);
+    patchViewState('projects', { viewMode: next });
     try {
       localStorage.setItem(VIEW_MODE_KEY, next);
     } catch {
       // ignore
     }
   };
+
+  // 响应 Cmd/Ctrl+N 语义新建事件，打开内联项目创建条
+  useEffect(() => {
+    const onNewItem = () => {
+      const count = useWorkbenchStore.getState().data.projects.filter(isActive).length;
+      setNewColor(pickNextProjectColor(count));
+      setNewName('');
+      setCreatingProject(true);
+    };
+    window.addEventListener('anchor:new-item', onNewItem);
+    return () => window.removeEventListener('anchor:new-item', onNewItem);
+  }, []);
 
   const activeProjects = useMemo(() => projects.filter(isActive), [projects]);
   const activeTasks = useMemo(() => tasks.filter(isActive), [tasks]);
@@ -159,18 +176,30 @@ export function ProjectsView() {
     return activeProjects.filter((p) => {
       if (p.name.toLowerCase().includes(q)) return true;
       const list = tasksByProject.get(p.id) || [];
-      return list.some((k) => k.title.toLowerCase().includes(q));
+      return list.some(
+        (k) =>
+          k.title.toLowerCase().includes(q) ||
+          getTaskDisplayTitle(k, lang).toLowerCase().includes(q) ||
+          k.note.toLowerCase().includes(q),
+      );
     });
-  }, [activeProjects, tasksByProject, q]);
+  }, [activeProjects, tasksByProject, q, lang]);
 
   const uncategorizedTasks = useMemo(() => {
     const raw = tasksByProject.get('__none') || [];
     return raw.filter((k) => {
       if (!showDone && k.done) return false;
-      if (q && !k.title.toLowerCase().includes(q)) return false;
+      if (
+        q &&
+        !k.title.toLowerCase().includes(q) &&
+        !getTaskDisplayTitle(k, lang).toLowerCase().includes(q) &&
+        !k.note.toLowerCase().includes(q)
+      ) {
+        return false;
+      }
       return true;
     });
-  }, [tasksByProject, showDone, q]);
+  }, [tasksByProject, showDone, q, lang]);
 
   const openCreator = () => {
     setNewColor(pickNextProjectColor(activeProjects.length));
@@ -220,6 +249,12 @@ export function ProjectsView() {
     const overdue = !task.done && !!task.due && task.due < today;
     const selected = selectedTask?.id === task.id;
     const isDragging = draggingTaskId === task.id;
+    let cardTitleColor = 'var(--text-1)';
+    if (task.done) {
+      cardTitleColor = 'var(--text-3)';
+    } else if (overdue) {
+      cardTitleColor = 'var(--status-red)';
+    }
 
     return (
       <div
@@ -256,15 +291,11 @@ export function ProjectsView() {
           <span
             className="flex-1 text-[13px] font-medium leading-snug break-words"
             style={{
-              color: task.done
-                ? 'var(--text-3)'
-                : overdue
-                  ? 'var(--status-red)'
-                  : 'var(--text-1)',
+              color: cardTitleColor,
               textDecoration: task.done ? 'line-through' : 'none',
             }}
           >
-            {task.title}
+            {getTaskDisplayTitle(task, lang)}
           </span>
         </div>
 
@@ -412,12 +443,16 @@ export function ProjectsView() {
               style={{ borderColor: 'var(--accent)' }}
             >
               <input
-                id="quick-capture-input"
                 type="text"
                 value={newName}
                 onChange={(e) => setNewName(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === 'Escape') setCreatingProject(false);
+                  if (isImeComposing(e)) return;
+                  if (e.key === 'Escape') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setCreatingProject(false);
+                  }
                 }}
                 placeholder={t.projNamePh}
                 maxLength={80}
@@ -498,7 +533,13 @@ export function ProjectsView() {
 
                 const visibleTasks = allProjTasks.filter((k) => {
                   if (!showDone && k.done) return false;
-                  if (q && !project.name.toLowerCase().includes(q) && !k.title.toLowerCase().includes(q)) {
+                  if (
+                    q &&
+                    !project.name.toLowerCase().includes(q) &&
+                    !k.title.toLowerCase().includes(q) &&
+                    !getTaskDisplayTitle(k, lang).toLowerCase().includes(q) &&
+                    !k.note.toLowerCase().includes(q)
+                  ) {
                     return false;
                   }
                   return true;
@@ -611,7 +652,10 @@ export function ProjectsView() {
                             value={inlineTaskTitle}
                             onChange={(e) => setInlineTaskTitle(e.target.value)}
                             onKeyDown={(e) => {
+                              if (isImeComposing(e)) return;
                               if (e.key === 'Escape') {
+                                e.preventDefault();
+                                e.stopPropagation();
                                 setInlineTaskFor(null);
                                 setInlineTaskTitle('');
                               }
@@ -711,6 +755,25 @@ export function ProjectsView() {
         ) : (
           /* MODE B: COMPACT MULTI-PROJECT OVERVIEW GRID */
           <div className="flex-1 min-h-0 overflow-y-auto px-7 py-4">
+            {visibleProjects.length === 0 ? (
+              <div className="max-w-[760px] mx-auto ap-card">
+                <EmptyState
+                  icon={<Search className="w-8 h-8" strokeWidth={1.5} />}
+                  title={lang === 'zh' ? '没有匹配的项目或待办' : 'No matching projects or tasks'}
+                  action={
+                    searchQuery ? (
+                      <button
+                        type="button"
+                        onClick={() => setSearchQuery('')}
+                        className="ap-btn ap-btn-sm"
+                      >
+                        {lang === 'zh' ? '清空搜索' : 'Clear search'}
+                      </button>
+                    ) : undefined
+                  }
+                />
+              </div>
+            ) : (
             <div className="max-w-[1160px] mx-auto grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 pb-6">
               {visibleProjects.map((project) => {
                 const c = getProjectColorMeta(project);
@@ -722,7 +785,20 @@ export function ProjectsView() {
                 const doneCnt = allProjTasks.filter((k) => k.done).length;
                 const overdueCnt = allProjTasks.filter((k) => !k.done && !!k.due && k.due < today).length;
                 const pct = totalCnt ? Math.round((doneCnt / totalCnt) * 100) : 0;
-                const openPreview = allProjTasks.filter((k) => !k.done).slice(0, 3);
+                const previewCandidates = allProjTasks.filter((k) => {
+                  if (!showDone && k.done) return false;
+                  if (
+                    q &&
+                    !project.name.toLowerCase().includes(q) &&
+                    !k.title.toLowerCase().includes(q) &&
+                    !getTaskDisplayTitle(k, lang).toLowerCase().includes(q) &&
+                    !k.note.toLowerCase().includes(q)
+                  ) {
+                    return false;
+                  }
+                  return true;
+                });
+                const openPreview = previewCandidates.slice(0, 3);
 
                 return (
                   <div
@@ -817,7 +893,7 @@ export function ProjectsView() {
                                 className="w-1.5 h-1.5 rounded-full shrink-0"
                                 style={{ background: PRIO_COLORS[k.prio].color }}
                               />
-                              <span className="flex-1 truncate">{k.title}</span>
+                              <span className="flex-1 truncate">{getTaskDisplayTitle(k, lang)}</span>
                               {k.due && (
                                 <span
                                   className="text-[11px] shrink-0"
@@ -887,6 +963,15 @@ export function ProjectsView() {
                             type="text"
                             value={inlineTaskTitle}
                             onChange={(e) => setInlineTaskTitle(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (isImeComposing(e)) return;
+                              if (e.key === 'Escape') {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                setInlineTaskFor(null);
+                                setInlineTaskTitle('');
+                              }
+                            }}
                             placeholder={t.quickTaskPh}
                             className="ap-input flex-1 py-1 text-[12.5px]"
                             autoFocus
@@ -901,6 +986,7 @@ export function ProjectsView() {
                 );
               })}
             </div>
+            )}
           </div>
         )}
       </div>

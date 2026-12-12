@@ -10,6 +10,7 @@ import {
   Languages,
   Loader2,
   Pin,
+  Redo2,
   ScanText,
   Settings,
   Square,
@@ -43,7 +44,7 @@ import {
   readRgbaPixel,
   resizeRectByHandle,
   rgbToHex,
-  undoAnnotation,
+  translateAnnotations,
   type AnnotationOp,
   type DetectedWindowRect,
   type LogicalRect,
@@ -384,7 +385,14 @@ export const ScreenshotOverlayWindow: React.FC = () => {
   const [tool, setTool] = useState<ScreenshotTool>('select');
   const [color, setColor] = useState<string>(ANNOTATION_COLORS[0]);
   const [strokeSize, setStrokeSize] = useState<StrokeSize>('md');
-  const [annotations, setAnnotations] = useState<AnnotationOp[]>([]);
+  const [annotationHistory, setAnnotationHistory] = useState<{
+    past: AnnotationOp[][];
+    present: AnnotationOp[];
+    future: AnnotationOp[][];
+  }>({ past: [], present: [], future: [] });
+  const annotations = annotationHistory.present;
+  const undoStack = annotationHistory.past;
+  const redoStack = annotationHistory.future;
   const [draftOp, setDraftOp] = useState<AnnotationOp | null>(null);
   const [textDraft, setTextDraft] = useState<TextDraft | null>(null);
   const [hoveredTextIndex, setHoveredTextIndex] = useState<number>(-1);
@@ -394,6 +402,11 @@ export const ScreenshotOverlayWindow: React.FC = () => {
   const [errorToast, setErrorToast] = useState<string | null>(null);
   const [infoToast, setInfoToast] = useState<string | null>(null);
   const [preferredTargetLang, setPreferredTargetLang] = useState<TranslationTargetPref>('auto');
+  const [ocrPreferredLang, setOcrPreferredLang] = useState<string>('auto');
+  const [toolbarSize, setToolbarSize] = useState<{ width: number; height: number }>({
+    width: 584,
+    height: 46,
+  });
   const [engineInfo, setEngineInfo] = useState<TranslationEngineInfo | null>(null);
 
   // In-place OCR & offline translation states
@@ -413,6 +426,7 @@ export const ScreenshotOverlayWindow: React.FC = () => {
   const bgCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const magnifierRef = useRef<HTMLCanvasElement | null>(null);
+  const toolbarContainerRef = useRef<HTMLDivElement | null>(null);
   const sourceRgbaRef = useRef<RgbaFrameBuffer | null>(null);
   const measureCtxRef = useRef<CanvasRenderingContext2D | null>(null);
   const textInputRef = useRef<HTMLTextAreaElement | null>(null);
@@ -432,7 +446,14 @@ export const ScreenshotOverlayWindow: React.FC = () => {
     | { kind: 'none' }
     | { kind: 'pendingCreate'; start: Point2D; hoveredWindow: DetectedWindowRect | null }
     | { kind: 'create'; start: Point2D }
-    | { kind: 'move'; start: Point2D; originRect: LogicalRect }
+    | {
+        kind: 'move';
+        start: Point2D;
+        originRect: LogicalRect;
+        originAnnotations: AnnotationOp[];
+        lastAppliedDx: number;
+        lastAppliedDy: number;
+      }
     | { kind: 'resize'; handle: ResizeHandle; start: Point2D; originRect: LogicalRect }
     | { kind: 'draw'; start: Point2D }
     | { kind: 'dragText'; start: Point2D; originX: number; originY: number }
@@ -440,6 +461,45 @@ export const ScreenshotOverlayWindow: React.FC = () => {
 
   const isEn = lang === 'en';
   const isMac = isMacPlatform();
+  const undoKeyHint = isMac ? '⌘Z' : 'Ctrl+Z';
+  const redoKeyHint = isMac ? '⇧⌘Z' : 'Ctrl+Y';
+  const copyKeyHint = isMac ? '⌘C' : 'Ctrl+C';
+  const commitKeyHint = isMac ? '⌘↵' : 'Ctrl+↵';
+
+  /** 提交一次新的标注状态快照到撤销栈并清空重做栈（单一纯函数状态更新，严格模式安全） */
+  const applyAnnotationsWithHistory = useCallback((nextOps: AnnotationOp[]) => {
+    setAnnotationHistory((prev) => ({
+      past: [...prev.past, prev.present],
+      present: nextOps,
+      future: [],
+    }));
+  }, []);
+
+  /** 撤销最近一次标注变更并将当前状态推入重做栈 */
+  const handleUndoAnnotations = useCallback(() => {
+    setAnnotationHistory((prev) => {
+      if (prev.past.length === 0) return prev;
+      const previous = prev.past[prev.past.length - 1];
+      return {
+        past: prev.past.slice(0, -1),
+        present: previous,
+        future: [...prev.future, prev.present],
+      };
+    });
+  }, []);
+
+  /** 重做最近一次被撤销的标注变更 */
+  const handleRedoAnnotations = useCallback(() => {
+    setAnnotationHistory((prev) => {
+      if (prev.future.length === 0) return prev;
+      const restored = prev.future[prev.future.length - 1];
+      return {
+        past: [...prev.past, prev.present],
+        present: restored,
+        future: prev.future.slice(0, -1),
+      };
+    });
+  }, []);
 
   const showTransientInfo = useCallback((msg: string) => {
     setInfoToast(msg);
@@ -503,7 +563,8 @@ export const ScreenshotOverlayWindow: React.FC = () => {
     setSelection(null);
     setIsCreatingSelection(false);
     setTool('select');
-    setAnnotations([]);
+    setAnnotationHistory({ past: [], present: [], future: [] });
+    setOcrPreferredLang('auto');
     setDraftOp(null);
     setTextDraft(null);
     setHoveredTextIndex(-1);
@@ -756,10 +817,12 @@ export const ScreenshotOverlayWindow: React.FC = () => {
       color,
       fontSize: TEXT_FONT_SIZE_MAP[strokeSize],
     });
-    setAnnotations(next);
+    if (next !== annotations) {
+      applyAnnotationsWithHistory(next);
+    }
     setTextDraft(null);
     return next;
-  }, [textDraft, annotations, color, strokeSize]);
+  }, [textDraft, annotations, color, strokeSize, applyAnnotationsWithHistory]);
 
   // Render transparent overlay layer (dim veil cutout + selection + handles + annotations).
   // The static frozen frame stays untouched on `bgCanvasRef` underneath (zero full-screen drawImage!).
@@ -1116,15 +1179,24 @@ export const ScreenshotOverlayWindow: React.FC = () => {
   );
 
   const ensureOcrForSelection = useCallback(
-    async (preferredOcrLang?: string): Promise<{ ocr: OcrResult; blocks: ParagraphBlock[] } | null> => {
+    async (
+      preferredOcrLang?: string,
+      forceRefresh = false,
+    ): Promise<{ ocr: OcrResult; blocks: ParagraphBlock[] } | null> => {
       if (!session || !selection || selection.width < 4 || selection.height < 4) return null;
-      if (!preferredOcrLang && ocrResult && paragraphBlocks.length > 0) {
+      if (!forceRefresh && !preferredOcrLang && ocrResult && paragraphBlocks.length > 0) {
         return { ocr: ocrResult, blocks: paragraphBlocks };
       }
       const seq = ++ocrReqSeqRef.current;
       setOcrLoading(true);
       try {
-        const res = await screenshotOcrApi.ocrRegion(session.sessionId, selection, preferredOcrLang);
+        let effectiveLang: string | undefined;
+        if (preferredOcrLang !== undefined) {
+          effectiveLang = preferredOcrLang === 'auto' ? undefined : preferredOcrLang;
+        } else if (ocrPreferredLang !== 'auto') {
+          effectiveLang = ocrPreferredLang;
+        }
+        const res = await screenshotOcrApi.ocrRegion(session.sessionId, selection, effectiveLang);
         if (ocrReqSeqRef.current !== seq) return null;
         const blocks = groupOcrLinesIntoParagraphs(res.lines);
         setOcrResult(res);
@@ -1139,7 +1211,17 @@ export const ScreenshotOverlayWindow: React.FC = () => {
         return null;
       }
     },
-    [session, selection, ocrResult, paragraphBlocks, showTransientError],
+    [session, selection, ocrResult, paragraphBlocks, ocrPreferredLang, showTransientError],
+  );
+
+  /** Windows 端切换 OCR 识别语种时即时重新识别当前选区并清理旧翻译缓存（显式透传 `auto` 防止读到旧闭包） */
+  const handleChangeWindowsOcrLang = useCallback(
+    async (nextPref: string) => {
+      setOcrPreferredLang(nextPref);
+      translationPairCacheRef.current.clear();
+      await ensureOcrForSelection(nextPref, true);
+    },
+    [ensureOcrForSelection],
   );
 
   const handleActivateOcr = useCallback(async () => {
@@ -1276,7 +1358,8 @@ export const ScreenshotOverlayWindow: React.FC = () => {
 
   const handleCopyActiveText = useCallback(
     async (preferSelection = true) => {
-      const selected = preferSelection ? window.getSelection()?.toString().trim() ?? '' : '';
+      const rawSelected = preferSelection ? (window.getSelection()?.toString() ?? '') : '';
+      const selected = rawSelected.trim().length > 0 ? rawSelected : '';
       let textToCopy = selected;
       let label = isEn ? 'Copied selected text' : '已复制选中文字';
 
@@ -1412,9 +1495,18 @@ export const ScreenshotOverlayWindow: React.FC = () => {
         return;
       }
 
-      if (mod && (e.key === 'z' || e.key === 'Z')) {
+      if (mod && !e.shiftKey && (e.key === 'z' || e.key === 'Z')) {
         e.preventDefault();
-        setAnnotations((prev) => undoAnnotation(prev));
+        handleUndoAnnotations();
+        return;
+      }
+
+      if (
+        (mod && e.shiftKey && (e.key === 'z' || e.key === 'Z')) ||
+        (!isMac && mod && !e.shiftKey && (e.key === 'y' || e.key === 'Y'))
+      ) {
+        e.preventDefault();
+        handleRedoAnnotations();
         return;
       }
 
@@ -1437,6 +1529,8 @@ export const ScreenshotOverlayWindow: React.FC = () => {
     handleCopyActiveText,
     handleActivateOcr,
     handleActivateTranslate,
+    handleUndoAnnotations,
+    handleRedoAnnotations,
   ]);
 
   const hitTestHandle = (pt: Point2D, rect: LogicalRect): ResizeHandle | null => {
@@ -1469,7 +1563,7 @@ export const ScreenshotOverlayWindow: React.FC = () => {
         setTool('select');
       } else {
         setSelection(null);
-        setAnnotations([]);
+        setAnnotationHistory({ past: [], present: [], future: [] });
         clearOcrAndTranslateState();
       }
       return;
@@ -1525,7 +1619,14 @@ export const ScreenshotOverlayWindow: React.FC = () => {
       }
       if (isInsideRect(pt, selection)) {
         clearOcrAndTranslateState();
-        dragRef.current = { kind: 'move', start: pt, originRect: selection };
+        dragRef.current = {
+          kind: 'move',
+          start: pt,
+          originRect: selection,
+          originAnnotations: annotations,
+          lastAppliedDx: 0,
+          lastAppliedDy: 0,
+        };
         return;
       }
       return;
@@ -1613,7 +1714,16 @@ export const ScreenshotOverlayWindow: React.FC = () => {
     } else if (drag.kind === 'move') {
       const dx = pt.x - drag.start.x;
       const dy = pt.y - drag.start.y;
-      setSelection(moveRectWithinBounds(drag.originRect, dx, dy, viewportBounds));
+      const nextRect = moveRectWithinBounds(drag.originRect, dx, dy, viewportBounds);
+      const actualDx = nextRect.x - drag.originRect.x;
+      const actualDy = nextRect.y - drag.originRect.y;
+      drag.lastAppliedDx = actualDx;
+      drag.lastAppliedDy = actualDy;
+      setSelection(nextRect);
+      if (drag.originAnnotations.length > 0) {
+        const translated = translateAnnotations(drag.originAnnotations, actualDx, actualDy);
+        setAnnotationHistory((prev) => ({ ...prev, present: translated }));
+      }
     } else if (drag.kind === 'resize') {
       const dx = pt.x - drag.start.x;
       const dy = pt.y - drag.start.y;
@@ -1712,6 +1822,16 @@ export const ScreenshotOverlayWindow: React.FC = () => {
           if (!cur || cur.width < 6 || cur.height < 6) return null;
           return cur;
         });
+      } else if (drag.kind === 'move') {
+        if (drag.lastAppliedDx !== 0 || drag.lastAppliedDy !== 0) {
+          const shiftX = drag.lastAppliedDx;
+          const shiftY = drag.lastAppliedDy;
+          setAnnotationHistory((prev) => ({
+            ...prev,
+            past: prev.past.map((snap) => translateAnnotations(snap, shiftX, shiftY)),
+            future: prev.future.map((snap) => translateAnnotations(snap, shiftX, shiftY)),
+          }));
+        }
       } else if (drag.kind === 'draw' && draftOpRef.current) {
         const finalOp = draftOpRef.current;
         const meaningful =
@@ -1723,7 +1843,11 @@ export const ScreenshotOverlayWindow: React.FC = () => {
                 ? Math.hypot(finalOp.to.x - finalOp.from.x, finalOp.to.y - finalOp.from.y) >= 6
                 : false;
         if (meaningful) {
-          setAnnotations((prev) => pushAnnotation(prev, finalOp));
+          setAnnotationHistory((prev) => ({
+            past: [...prev.past, prev.present],
+            present: pushAnnotation(prev.present, finalOp),
+            future: [],
+          }));
         }
         draftOpRef.current = null;
         setDraftOp(null);
@@ -1755,19 +1879,47 @@ export const ScreenshotOverlayWindow: React.FC = () => {
   }, [selection, isCreatingSelection, tool, cursorPos, hoveredTextIndex]);
 
   // Bug #2 fix: depends on reactive `isCreatingSelection` so toolbar snaps in immediately on release!
+  const showToolbar = Boolean(
+    selection && selection.width >= 8 && selection.height >= 8 && !isCreatingSelection,
+  );
+
+  // 通过 ResizeObserver 实时追踪悬浮工具栏及子栏/提示卡总尺寸，防止展开后超出屏幕底边或顶边
+  useEffect(() => {
+    if (!showToolbar) return;
+    const node = toolbarContainerRef.current;
+    if (!node) return;
+    const updateSize = () => {
+      const rect = node.getBoundingClientRect();
+      const nextW = Math.max(240, Math.ceil(rect.width));
+      const nextH = Math.max(40, Math.ceil(rect.height));
+      setToolbarSize((prev) => {
+        if (Math.abs(prev.width - nextW) < 1 && Math.abs(prev.height - nextH) < 1) {
+          return prev;
+        }
+        return { width: nextW, height: nextH };
+      });
+    };
+    updateSize();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(updateSize);
+    ro.observe(node);
+    return () => ro.disconnect();
+  }, [showToolbar, tool, textDraft, missingLangs.length, ocrLoading, translateLoading, downloadingLang]);
+
   const toolbarPlacement = useMemo(() => {
-    if (!selection || selection.width < 8 || selection.height < 8 || isCreatingSelection) {
+    if (!showToolbar || !selection) {
       return null;
     }
     const anchorRect =
       translationActive && !showOriginalCompare && renderedTranslations.length > 0
         ? computeTranslatedOverlayBounds(selection, renderedTranslations, viewportBounds)
         : selection;
-    return computeFloatingToolbarPos(anchorRect, viewportBounds, { width: 552, height: 46 });
+    return computeFloatingToolbarPos(anchorRect, viewportBounds, toolbarSize);
   }, [
+    showToolbar,
     selection,
     viewportBounds,
-    isCreatingSelection,
+    toolbarSize,
     translationActive,
     showOriginalCompare,
     renderedTranslations,
@@ -1934,13 +2086,16 @@ export const ScreenshotOverlayWindow: React.FC = () => {
                 }
               >
                 <span>
-                  {textDraft.editingIndex !== null
-                    ? isEn
-                      ? 'Edit Text · Drag · ⌘↵'
-                      : '编辑文字 · 拖动 · ⌘↵ 完成'
-                    : isEn
-                      ? 'Drag · ⌘↵'
-                      : '拖动定位 · ⌘↵ 完成'}
+                  {(() => {
+                    if (textDraft.editingIndex !== null) {
+                      return isEn
+                        ? `Edit Text · Drag · ${commitKeyHint}`
+                        : `编辑文字 · 拖动 · ${commitKeyHint} 完成`;
+                    }
+                    return isEn
+                      ? `Drag · ${commitKeyHint}`
+                      : `拖动定位 · ${commitKeyHint} 完成`;
+                  })()}
                 </span>
               </div>
               <textarea
@@ -2087,6 +2242,7 @@ export const ScreenshotOverlayWindow: React.FC = () => {
       {/* Floating Annotation & Action Toolbar */}
       {toolbarPlacement && (
         <div
+          ref={toolbarContainerRef}
           data-screenshot-ui
           className={`fixed z-40 flex items-end gap-1.5 ${
             toolbarPlacement.side === 'top' ? 'flex-col-reverse' : 'flex-col'
@@ -2186,15 +2342,28 @@ export const ScreenshotOverlayWindow: React.FC = () => {
 
             <button
               type="button"
-              title={isEn ? 'Undo (⌘Z)' : '撤销 (⌘Z)'}
-              disabled={annotations.length === 0}
+              title={isEn ? `Undo (${undoKeyHint})` : `撤销 (${undoKeyHint})`}
+              disabled={undoStack.length === 0}
               onClick={() => {
                 commitTextDraft();
-                setAnnotations((prev) => undoAnnotation(prev));
+                handleUndoAnnotations();
               }}
               className="p-1.5 rounded-lg hover:bg-white/12 disabled:opacity-35 transition-colors cursor-pointer"
             >
               <Undo2 className="w-4 h-4" />
+            </button>
+
+            <button
+              type="button"
+              title={isEn ? `Redo (${redoKeyHint})` : `重做 (${redoKeyHint})`}
+              disabled={redoStack.length === 0}
+              onClick={() => {
+                commitTextDraft();
+                handleRedoAnnotations();
+              }}
+              className="p-1.5 rounded-lg hover:bg-white/12 disabled:opacity-35 transition-colors cursor-pointer"
+            >
+              <Redo2 className="w-4 h-4" />
             </button>
 
             <div className="w-px h-5 bg-white/15 mx-0.5" />
@@ -2311,6 +2480,24 @@ export const ScreenshotOverlayWindow: React.FC = () => {
                       ? `${ocrResult?.lines.length ?? 0} lines · Drag on image to select`
                       : `已识别 ${ocrResult?.lines.length ?? 0} 行 · 可在图上直接划选`}
                   </span>
+                  {!isMac && (
+                    <>
+                      <div className="w-px h-4 bg-white/15" />
+                      <select
+                        aria-label={isEn ? 'OCR language' : '识别语种'}
+                        value={ocrPreferredLang}
+                        onChange={(e) => void handleChangeWindowsOcrLang(e.target.value)}
+                        className="bg-slate-800/95 text-slate-100 border border-white/15 rounded-md px-1.5 py-0.5 text-xs outline-none cursor-pointer"
+                      >
+                        <option value="auto">{isEn ? 'Auto' : '自动'}</option>
+                        {TRANSLATION_LANGUAGES.map((item) => (
+                          <option key={item.code} value={item.code}>
+                            {isEn ? item.labelEn : item.labelZh}
+                          </option>
+                        ))}
+                      </select>
+                    </>
+                  )}
                   <div className="w-px h-4 bg-white/15" />
                   <button
                     type="button"
@@ -2318,7 +2505,7 @@ export const ScreenshotOverlayWindow: React.FC = () => {
                     className="px-2 py-0.5 rounded-md bg-blue-600 hover:bg-blue-500 text-white font-medium flex items-center gap-1 cursor-pointer"
                   >
                     <Copy className="w-3 h-3" />
-                    <span>{isEn ? 'Copy (⌘C)' : '复制 (⌘C)'}</span>
+                    <span>{isEn ? `Copy (${copyKeyHint})` : `复制 (${copyKeyHint})`}</span>
                   </button>
                   <button
                     type="button"

@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import {
   Check,
@@ -28,6 +28,7 @@ import {
 import { getDict } from '@/i18n';
 import { isTauriRuntime } from '@/services/storage';
 import { useWorkbenchStore } from '@/store/workbenchStore';
+import { useDialogA11y } from '@/hooks/useDialogA11y';
 import { EmptyState } from '@/components/EmptyState';
 import { ConfirmDialog } from '@/components/Dialogs';
 import { RichTextEditor } from '@/components/RichTextEditor';
@@ -49,6 +50,8 @@ export function StickiesView() {
     stickyShortcut,
     stickies,
     openStickyIds,
+    stickiesViewState,
+    patchViewState,
     openNewDraftSticky,
     addSticky,
     updateSticky,
@@ -65,6 +68,8 @@ export function StickiesView() {
       stickyShortcut: s.config.stickyShortcut,
       stickies: s.data.stickies,
       openStickyIds: s.openStickyIds,
+      stickiesViewState: s.viewState.stickies,
+      patchViewState: s.patchViewState,
       openNewDraftSticky: s.openNewDraftSticky,
       addSticky: s.addSticky,
       updateSticky: s.updateSticky,
@@ -80,9 +85,14 @@ export function StickiesView() {
   const t = getDict(lang);
   const desktop = isTauriRuntime();
 
-  const [query, setQuery] = useState('');
-  const [statusFilter, setStatusFilter] = useState<StickyStatusFilter>('all');
-  const [colorFilter, setColorFilter] = useState<StickyColor | ''>('');
+  const query = stickiesViewState.query;
+  const statusFilter = stickiesViewState.statusFilter;
+  const colorFilter = stickiesViewState.colorFilter;
+  const setQuery = (next: string) => patchViewState('stickies', { query: next });
+  const setStatusFilter = (next: StickyStatusFilter) =>
+    patchViewState('stickies', { statusFilter: next });
+  const setColorFilter = (next: StickyColor | '') =>
+    patchViewState('stickies', { colorFilter: next });
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const [editingStickyId, setEditingStickyId] = useState<string | null>(null);
   const [draftSticky, setDraftSticky] = useState<StickyNote | null>(null);
@@ -121,6 +131,18 @@ export function StickiesView() {
     }
     setDraftSticky(createStickyNote({ color, pinned: true, autoOpen: false }));
   };
+
+  const handleCreateStickyRef = useRef(handleCreateSticky);
+  handleCreateStickyRef.current = handleCreateSticky;
+
+  // 响应 Cmd/Ctrl+N 语义新建事件，立即弹出新便签
+  useEffect(() => {
+    const onNewItem = () => {
+      void handleCreateStickyRef.current();
+    };
+    window.addEventListener('anchor:new-item', onNewItem);
+    return () => window.removeEventListener('anchor:new-item', onNewItem);
+  }, []);
 
   return (
     <div className="relative h-full flex flex-col overflow-hidden">
@@ -303,38 +325,91 @@ export function StickiesView() {
       {/* Inline Editor Modal (works in both browser preview and desktop quick edit) */}
       {editingSticky && (
         <StickyInlineEditModal
+          key={editingSticky.id}
           sticky={editingSticky}
+          isNewDraft={!!draftSticky}
           desktop={desktop}
           lang={lang}
-          onUpdate={(patch) => {
-            if (draftSticky) {
-              setDraftSticky({ ...draftSticky, ...patch });
-            } else {
-              void updateSticky(editingSticky.id, patch);
-            }
+          onCancel={() => {
+            setDraftSticky(null);
+            setEditingStickyId(null);
           }}
-          onCommit={(content) => {
-            const merged = { ...editingSticky, title: '', content };
+          onRequestDeleteEmpty={(id) => {
+            setDeleteId(id);
+          }}
+          onCommit={(draft) => {
+            const merged = {
+              ...editingSticky,
+              title: '',
+              content: draft.content,
+              color: draft.color,
+              pinned: draft.pinned,
+              autoOpen: draft.autoOpen,
+            };
             if (isStickyEmpty(merged)) {
-              if (!draftSticky) {
-                void deleteSticky(editingSticky.id);
+              if (draftSticky) {
+                setDraftSticky(null);
+                setEditingStickyId(null);
+                return;
               }
-            } else if (draftSticky) {
+              setDeleteId(editingSticky.id);
+              return;
+            }
+            if (draftSticky) {
               void addSticky({
                 title: '',
-                content,
-                color: merged.color,
-                pinned: merged.pinned,
-                autoOpen: merged.autoOpen,
+                content: draft.content,
+                color: draft.color,
+                pinned: draft.pinned,
+                autoOpen: draft.autoOpen,
                 openWindow: false,
               });
-            } else if (editingSticky.title !== '' || content !== editingSticky.content) {
-              void updateSticky(editingSticky.id, { title: '', content });
+            } else {
+              const changed =
+                editingSticky.title !== '' ||
+                draft.content !== editingSticky.content ||
+                draft.color !== editingSticky.color ||
+                draft.pinned !== editingSticky.pinned ||
+                draft.autoOpen !== editingSticky.autoOpen;
+              if (changed) {
+                void updateSticky(editingSticky.id, {
+                  title: '',
+                  content: draft.content,
+                  color: draft.color,
+                  pinned: draft.pinned,
+                  autoOpen: draft.autoOpen,
+                });
+              }
             }
             setDraftSticky(null);
             setEditingStickyId(null);
           }}
-          onOpenDesktop={() => {
+          onOpenDesktop={async (draft) => {
+            const merged = {
+              ...editingSticky,
+              title: '',
+              content: draft.content,
+              color: draft.color,
+              pinned: draft.pinned,
+              autoOpen: draft.autoOpen,
+            };
+            if (!isStickyEmpty(merged)) {
+              const changed =
+                editingSticky.title !== '' ||
+                draft.content !== editingSticky.content ||
+                draft.color !== editingSticky.color ||
+                draft.pinned !== editingSticky.pinned ||
+                draft.autoOpen !== editingSticky.autoOpen;
+              if (changed && !draftSticky) {
+                await updateSticky(editingSticky.id, {
+                  title: '',
+                  content: draft.content,
+                  color: draft.color,
+                  pinned: draft.pinned,
+                  autoOpen: draft.autoOpen,
+                });
+              }
+            }
             void openStickyWindow(editingSticky.id);
             setDraftSticky(null);
             setEditingStickyId(null);
@@ -635,43 +710,85 @@ function StickyHistoryCard({
   );
 }
 
-interface StickyInlineEditModalProps {
-  sticky: StickyNote;
-  desktop: boolean;
-  lang: 'zh' | 'en';
-  onUpdate: (patch: Partial<Pick<StickyNote, 'title' | 'content' | 'color' | 'pinned' | 'autoOpen'>>) => void;
-  onCommit: (content: string) => void;
-  onOpenDesktop: () => void;
+interface StickyInlineDraft {
+  content: string;
+  color: StickyColor;
+  pinned: boolean;
+  autoOpen: boolean;
 }
 
+interface StickyInlineEditModalProps {
+  sticky: StickyNote;
+  isNewDraft: boolean;
+  desktop: boolean;
+  lang: 'zh' | 'en';
+  onCancel: () => void;
+  onRequestDeleteEmpty: (id: string) => void;
+  onCommit: (draft: StickyInlineDraft) => void;
+  onOpenDesktop: (draft: StickyInlineDraft) => void;
+}
+
+/** 便签内联编辑弹窗：所有属性与正文在本地草稿中修改，点击保存统一落盘，取消或关闭有修改时需确认 */
 function StickyInlineEditModal({
   sticky,
+  isNewDraft,
   desktop,
   lang,
-  onUpdate,
+  onCancel,
+  onRequestDeleteEmpty,
   onCommit,
   onOpenDesktop,
 }: StickyInlineEditModalProps) {
   const t = getDict(lang);
+  const zh = lang === 'zh';
   const initialContent = [sticky.title.trim(), sticky.content].filter(Boolean).join('\n');
   const [content, setContent] = useState(initialContent);
+  const [color, setColor] = useState<StickyColor>(sticky.color);
+  const [pinned, setPinned] = useState<boolean>(sticky.pinned);
+  const [autoOpen, setAutoOpen] = useState<boolean>(sticky.autoOpen);
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
 
-  const bg = `var(--sticky-${sticky.color}-bg)`;
-  const bar = `var(--sticky-${sticky.color}-bar)`;
-  const border = `var(--sticky-${sticky.color}-border)`;
-  const accent = `var(--sticky-${sticky.color}-accent)`;
+  const isDirty =
+    content !== initialContent ||
+    color !== sticky.color ||
+    pinned !== sticky.pinned ||
+    autoOpen !== sticky.autoOpen;
 
-  const handleSaveAndClose = () => {
-    onCommit(content);
+  const bg = `var(--sticky-${color}-bg)`;
+  const bar = `var(--sticky-${color}-bar)`;
+  const border = `var(--sticky-${color}-border)`;
+  const accent = `var(--sticky-${color}-accent)`;
+
+  /** 请求取消关闭：若存在未保存修改则弹出放弃确认框 */
+  const requestClose = () => {
+    if (isDirty) {
+      setConfirmDiscard(true);
+      return;
+    }
+    onCancel();
+  };
+
+  useDialogA11y(true, requestClose, { disableEscape: confirmDiscard });
+
+  /** 点击保存：对已有便签内容被清空的情况改为触发删除二次确认 */
+  const handleSave = () => {
+    const draft: StickyInlineDraft = { content, color, pinned, autoOpen };
+    if (!isNewDraft && isStickyEmpty({ title: '', content })) {
+      onRequestDeleteEmpty(sticky.id);
+      return;
+    }
+    onCommit(draft);
   };
 
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-4"
       style={{ background: 'var(--backdrop-mask)' }}
-      onClick={handleSaveAndClose}
+      onClick={requestClose}
     >
       <div
+        role="dialog"
+        aria-modal="true"
         className="w-full max-w-[460px] rounded-[16px] overflow-hidden flex flex-col"
         style={{
           background: bg,
@@ -679,6 +796,14 @@ function StickyInlineEditModal({
           boxShadow: 'var(--shadow-modal), inset 0 1px 0 var(--sticky-specular)',
         }}
         onClick={(e) => e.stopPropagation()}
+        onKeyDown={(e) => {
+          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+          if (e.key === 'Escape' && !confirmDiscard) {
+            e.preventDefault();
+            e.stopPropagation();
+            requestClose();
+          }
+        }}
       >
         <div
           className="px-4 py-2.5 flex items-center justify-between gap-2"
@@ -692,12 +817,12 @@ function StickyInlineEditModal({
               <button
                 key={c}
                 type="button"
-                onClick={() => onUpdate({ color: c })}
+                onClick={() => setColor(c)}
                 className="w-4 h-4 rounded-full inline-flex items-center justify-center ap-ease hover:scale-110"
                 style={{
                   background: `var(--sticky-${c}-dot)`,
                   boxShadow:
-                    sticky.color === c ? '0 0 0 2px var(--bg-elevated), 0 0 0 3.5px var(--text-1)' : 'none',
+                    color === c ? '0 0 0 2px var(--bg-elevated), 0 0 0 3.5px var(--text-1)' : 'none',
                 }}
               />
             ))}
@@ -706,33 +831,34 @@ function StickyInlineEditModal({
           <div className="flex items-center gap-1">
             <button
               type="button"
-              onClick={() => onUpdate({ pinned: !sticky.pinned })}
-              title={sticky.pinned ? t.stickyPinOnTip : t.stickyPinOffTip}
+              onClick={() => setPinned((v) => !v)}
+              title={pinned ? t.stickyPinOnTip : t.stickyPinOffTip}
               className="px-2 py-1 rounded-[7px] text-[11.5px] font-medium inline-flex items-center gap-1 ap-ease"
               style={{
-                background: sticky.pinned ? 'color-mix(in srgb, currentColor 12%, transparent)' : 'transparent',
-                color: sticky.pinned ? accent : 'var(--text-3)',
+                background: pinned ? 'color-mix(in srgb, currentColor 12%, transparent)' : 'transparent',
+                color: pinned ? accent : 'var(--text-3)',
               }}
             >
-              <Pin className="w-3 h-3" fill={sticky.pinned ? 'currentColor' : 'none'} />
+              <Pin className="w-3 h-3" fill={pinned ? 'currentColor' : 'none'} />
               {t.stickyBadgePinned}
             </button>
             <button
               type="button"
-              onClick={() => onUpdate({ autoOpen: !sticky.autoOpen })}
+              onClick={() => setAutoOpen((v) => !v)}
               title={t.stickyAutoOpenTip}
               className="px-2 py-1 rounded-[7px] text-[11.5px] font-medium inline-flex items-center gap-1 ap-ease"
               style={{
-                background: sticky.autoOpen ? 'var(--status-orange-soft)' : 'transparent',
-                color: sticky.autoOpen ? 'var(--status-orange)' : 'var(--text-3)',
+                background: autoOpen ? 'var(--status-orange-soft)' : 'transparent',
+                color: autoOpen ? 'var(--status-orange)' : 'var(--text-3)',
               }}
             >
-              <Zap className="w-3 h-3" fill={sticky.autoOpen ? 'currentColor' : 'none'} />
+              <Zap className="w-3 h-3" fill={autoOpen ? 'currentColor' : 'none'} />
               {t.stickyBadgeAutoOpen}
             </button>
             <button
               type="button"
-              onClick={handleSaveAndClose}
+              onClick={requestClose}
+              aria-label={t.close}
               className="w-7 h-7 rounded-[8px] inline-flex items-center justify-center hover:bg-[var(--bg-subtle-hover)]"
               style={{ color: 'var(--text-2)' }}
             >
@@ -759,15 +885,10 @@ function StickyInlineEditModal({
           className="px-4 py-2.5 flex items-center justify-between gap-2"
           style={{ borderTop: `1px solid ${border}` }}
         >
-          {desktop ? (
+          {desktop && !isNewDraft ? (
             <button
               type="button"
-              onClick={() => {
-                if (sticky.title !== '' || content !== sticky.content) {
-                  onUpdate({ title: '', content });
-                }
-                onOpenDesktop();
-              }}
+              onClick={() => onOpenDesktop({ content, color, pinned, autoOpen })}
               className="ap-btn text-[12px]"
             >
               <ExternalLink className="w-3.5 h-3.5" />
@@ -776,15 +897,42 @@ function StickyInlineEditModal({
           ) : (
             <span />
           )}
-          <button
-            type="button"
-            onClick={handleSaveAndClose}
-            className="ap-btn ap-btn-primary text-[12.5px]"
-          >
-            {t.save}
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={requestClose}
+              className="ap-btn text-[12.5px]"
+            >
+              {t.cancel}
+            </button>
+            <button
+              type="button"
+              onClick={handleSave}
+              className="ap-btn ap-btn-primary text-[12.5px]"
+            >
+              {t.save}
+            </button>
+          </div>
         </div>
       </div>
+
+      <ConfirmDialog
+        open={confirmDiscard}
+        title={zh ? '放弃未保存的修改？' : 'Discard unsaved changes?'}
+        body={
+          zh
+            ? '当前便签仍有未保存的编辑内容，关闭后将不会保留这些更改。'
+            : 'You have unsaved changes on this sticky note. Closing will discard them.'
+        }
+        confirmLabel={zh ? '放弃修改' : 'Discard'}
+        cancelLabel={t.cancel}
+        danger
+        onConfirm={() => {
+          setConfirmDiscard(false);
+          onCancel();
+        }}
+        onCancel={() => setConfirmDiscard(false)}
+      />
     </div>
   );
 }

@@ -13,9 +13,10 @@ import {
 } from 'lucide-react';
 import { isActive, type Attachment, type Lang, type Note } from '@/domain/types';
 import { toggleMarkdownTaskItem } from '@/domain/markdown';
-import { formatClock, todayStr } from '@/domain/date';
+import { formatClock } from '@/domain/date';
 import { getDict } from '@/i18n';
 import { useWorkbenchStore } from '@/store/workbenchStore';
+import { hasOpenDialog, isImeComposing } from '@/hooks/useDialogA11y';
 import { useProgressiveList } from '@/hooks/useProgressiveList';
 import { EmptyState } from '@/components/EmptyState';
 import { ConfirmDialog } from '@/components/Dialogs';
@@ -41,6 +42,17 @@ const NoteCaptureCard = memo(function NoteCaptureCard({
   const [text, setText] = useState('');
   const [tags, setTags] = useState('');
   const [draftAttachments, setDraftAttachments] = useState<Attachment[]>([]);
+  const formRef = useRef<HTMLFormElement | null>(null);
+
+  // 响应 Cmd/Ctrl+N 语义新建事件，直接聚焦顶部灵感编辑器
+  useEffect(() => {
+    const onNewItem = () => {
+      const editable = formRef.current?.querySelector<HTMLElement>('.ProseMirror');
+      editable?.focus();
+    };
+    window.addEventListener('anchor:new-item', onNewItem);
+    return () => window.removeEventListener('anchor:new-item', onNewItem);
+  }, []);
 
   /** 提交新建灵感 */
   const submitNew = useCallback(
@@ -56,9 +68,8 @@ const NoteCaptureCard = memo(function NoteCaptureCard({
   );
 
   return (
-    <form onSubmit={submitNew} className="ap-card p-4 space-y-3">
+    <form ref={formRef} onSubmit={submitNew} className="ap-card p-4 space-y-3">
       <RichTextEditor
-        id="quick-capture-input"
         value={text}
         onChange={setText}
         placeholder={t.notePh}
@@ -105,6 +116,7 @@ interface NoteCardItemProps {
   batchMode: boolean;
   isEditing: boolean;
   isSelected: boolean;
+  isHighlighted: boolean;
   editText: string;
   editTags: string;
   onEditTextChange: (val: string) => void;
@@ -130,6 +142,7 @@ const NoteCardItem = memo(function NoteCardItem({
   batchMode,
   isEditing,
   isSelected,
+  isHighlighted,
   editText,
   editTags,
   onEditTextChange,
@@ -148,8 +161,22 @@ const NoteCardItem = memo(function NoteCardItem({
 }: NoteCardItemProps) {
   const t = getDict(lang);
 
+  let cardStyle: React.CSSProperties | undefined;
+  if (isSelected) {
+    cardStyle = {
+      borderColor: 'var(--accent)',
+      boxShadow: '0 0 0 2px var(--accent-soft), var(--shadow-card)',
+    };
+  } else if (isHighlighted) {
+    cardStyle = {
+      borderColor: 'var(--accent)',
+      boxShadow: '0 0 0 3px color-mix(in srgb, var(--accent) 32%, transparent), var(--shadow-card)',
+    };
+  }
+
   return (
     <div
+      data-note-id={note.id}
       onClick={(e) => {
         if (!batchMode) return;
         const target = e.target as HTMLElement | null;
@@ -159,14 +186,7 @@ const NoteCardItem = memo(function NoteCardItem({
       className={`ap-list-item-cv group ap-card ap-card-interactive p-4 flex flex-col justify-between gap-3 ${
         batchMode ? 'cursor-pointer select-none' : ''
       }`}
-      style={
-        isSelected
-          ? {
-              borderColor: 'var(--accent)',
-              boxShadow: '0 0 0 2px var(--accent-soft), var(--shadow-card)',
-            }
-          : undefined
-      }
+      style={cardStyle}
     >
       {isEditing ? (
         <div className="space-y-2.5">
@@ -313,8 +333,14 @@ const NoteCardItem = memo(function NoteCardItem({
 /** 灵感笔记主视图：支持顶部快录、标签检索、批量沉淀与渐进分批渲染 */
 export function NotesView() {
   const {
+    today,
     lang,
     notes,
+    focusedNoteId,
+    focusedNoteSeq,
+    notesViewState,
+    patchViewState,
+    clearFocusedNote,
     addNote,
     updateNote,
     deleteNote,
@@ -325,8 +351,14 @@ export function NotesView() {
     pushToast,
   } = useWorkbenchStore(
     useShallow((s) => ({
+      today: s.today,
       lang: s.config.lang,
       notes: s.data.notes,
+      focusedNoteId: s.focusedNoteId,
+      focusedNoteSeq: s.focusedNoteSeq,
+      notesViewState: s.viewState.notes,
+      patchViewState: s.patchViewState,
+      clearFocusedNote: s.clearFocusedNote,
       addNote: s.addNote,
       updateNote: s.updateNote,
       deleteNote: s.deleteNote,
@@ -338,10 +370,21 @@ export function NotesView() {
     })),
   );
   const t = getDict(lang);
-  const today = todayStr();
 
-  const [query, setQuery] = useState('');
-  const [tagFilter, setTagFilter] = useState('');
+  const query = notesViewState.query;
+  const tagFilter = notesViewState.activeTag;
+  const setQuery = useCallback(
+    (next: string) => patchViewState('notes', { query: next }),
+    [patchViewState],
+  );
+  const setTagFilter = useCallback(
+    (next: string | ((prev: string) => string)) => {
+      const resolved = typeof next === 'function' ? next(useWorkbenchStore.getState().viewState.notes.activeTag) : next;
+      patchViewState('notes', { activeTag: resolved });
+    },
+    [patchViewState],
+  );
+  const [highlightedNoteId, setHighlightedNoteId] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editText, setEditText] = useState('');
   const [editTags, setEditTags] = useState('');
@@ -494,9 +537,57 @@ export function NotesView() {
     });
   };
 
+  // 响应从搜索面板或日程跳转定位指定灵感卡片：自动解除遮挡筛选、展开渐进列表并平滑滚动高亮
+  useEffect(() => {
+    if (!focusedNoteId) return;
+    const targetExists = activeNotes.some((n) => n.id === focusedNoteId);
+    if (!targetExists) {
+      clearFocusedNote();
+      return;
+    }
+    const inFiltered = filtered.some((n) => n.id === focusedNoteId);
+    if (!inFiltered) {
+      if (query || tagFilter) {
+        patchViewState('notes', { query: '', activeTag: '' });
+      }
+      return;
+    }
+    const inVisible = visibleNotes.some((n) => n.id === focusedNoteId);
+    if (!inVisible) {
+      showAllNotes();
+      return;
+    }
+    let highlightTimer: ReturnType<typeof setTimeout> | null = null;
+    const rafId = requestAnimationFrame(() => {
+      const el = document.querySelector<HTMLElement>(`[data-note-id="${CSS.escape(focusedNoteId)}"]`);
+      el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      setHighlightedNoteId(focusedNoteId);
+      clearFocusedNote();
+      highlightTimer = setTimeout(() => {
+        setHighlightedNoteId((cur) => (cur === focusedNoteId ? null : cur));
+      }, 2500);
+    });
+    return () => {
+      cancelAnimationFrame(rafId);
+      if (highlightTimer) clearTimeout(highlightTimer);
+    };
+  }, [
+    focusedNoteId,
+    focusedNoteSeq,
+    activeNotes,
+    filtered,
+    visibleNotes,
+    query,
+    tagFilter,
+    patchViewState,
+    showAllNotes,
+    clearFocusedNote,
+  ]);
+
   useEffect(() => {
     if (!batchMode || consolidateTargets) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isImeComposing(e) || hasOpenDialog()) return;
       if (e.key === 'Escape') {
         setBatchMode(false);
         setSelectedIds([]);
@@ -612,6 +703,7 @@ export function NotesView() {
                       batchMode={batchMode}
                       isEditing={isEditing}
                       isSelected={isSelected}
+                      isHighlighted={highlightedNoteId === note.id}
                       editText={isEditing ? editText : ''}
                       editTags={isEditing ? editTags : ''}
                       onEditTextChange={setEditText}

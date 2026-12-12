@@ -52,7 +52,9 @@ const MAX_IMAGE_UPLOAD_BYTES: usize = 15 * 1024 * 1024;
 const ALLOWED_PROJECT_COLORS: &[&str] = &[
     "blue", "indigo", "purple", "pink", "orange", "green", "teal", "slate",
 ];
-const ALLOWED_IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif", "heic"];
+const ALLOWED_IMAGE_EXTS: &[&str] = &[
+    "png", "jpg", "jpeg", "webp", "gif", "heic", "heif", "avif", "bmp",
+];
 /// 仅允许安全光栅图以 `inline` 内联展示，阻断 `.svg`/`.html` 等可执行格式在同源触发脚本注入
 const INLINE_SAFE_ATTACHMENT_MIMES: &[&str] = &[
     "image/png",
@@ -767,11 +769,17 @@ impl MobileServerState {
                 guard.tunnel = Some(handle);
             }
             Err(err) => {
+                let code = if err.contains("cloudflared") && err.contains("未找到") {
+                    "tunnel_binary_missing"
+                } else {
+                    "tunnel_spawn_failed"
+                };
                 let mut guard = self.ctx.inner.lock().unwrap();
                 guard.tunnel_status = TunnelStatus {
                     state: "error".to_string(),
                     public_url: None,
                     error: Some(err),
+                    error_code: Some(code.to_string()),
                     binary_path: None,
                 };
             }
@@ -945,6 +953,11 @@ pub fn build_router(ctx: Arc<MobileHttpContext>) -> Router {
 
 fn json_error(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(json!({ "error": msg.into() }))).into_response()
+}
+
+/// 返回带稳定机器码 `code` 的错误 JSON 响应，便于移动端按界面语言精确双语映射
+fn json_error_code(status: StatusCode, code: &str, msg: impl Into<String>) -> Response {
+    (status, Json(json!({ "code": code, "error": msg.into() }))).into_response()
 }
 
 /// 判断客户端请求头是否接受 gzip 编码压缩
@@ -1137,16 +1150,32 @@ async fn api_pair(
     let (secret_sid, public_id, https) = {
         let mut guard = ctx.inner.lock().unwrap();
         let Some(ticket) = guard.pairing.as_mut() else {
-            return json_error(StatusCode::UNAUTHORIZED, "配对码无效，请重新扫描桌面端二维码");
+            return json_error_code(
+                StatusCode::UNAUTHORIZED,
+                "pair_invalid",
+                "配对码无效，请重新扫描桌面端二维码",
+            );
         };
         if ticket.consumed {
-            return json_error(StatusCode::UNAUTHORIZED, "配对码已被使用，请在电脑端点击「刷新二维码」后重扫");
+            return json_error_code(
+                StatusCode::UNAUTHORIZED,
+                "pair_consumed",
+                "配对码已被使用，请在电脑端点击「刷新二维码」后重扫",
+            );
         }
         if now >= ticket.expires_at {
-            return json_error(StatusCode::UNAUTHORIZED, "配对码已过期，请在电脑端刷新二维码后重扫");
+            return json_error_code(
+                StatusCode::UNAUTHORIZED,
+                "pair_expired",
+                "配对码已过期，请在电脑端刷新二维码后重扫",
+            );
         }
         if !constant_time_eq(ticket.token.trim(), req.token.trim()) {
-            return json_error(StatusCode::UNAUTHORIZED, "配对码不匹配，请重新扫描桌面端二维码");
+            return json_error_code(
+                StatusCode::UNAUTHORIZED,
+                "pair_mismatch",
+                "配对码不匹配，请重新扫描桌面端二维码",
+            );
         }
 
         ticket.consumed = true;
@@ -1207,15 +1236,16 @@ async fn api_pair(
 }
 
 async fn api_session(State(ctx): State<Arc<MobileHttpContext>>, headers: HeaderMap) -> Response {
+    let prefs = (ctx.ui_prefs)();
     let Some(sid) = parse_cookie_value(&headers, SESSION_COOKIE_NAME) else {
-        return Json(json!({ "authenticated": false })).into_response();
+        return Json(json!({ "authenticated": false, "prefs": prefs })).into_response();
     };
     let now = now_ms();
     let mut guard = ctx.inner.lock().unwrap();
     if let Some(sess) = guard.sessions.get_mut(&sid) {
         if is_session_expired(sess, now) {
             guard.sessions.remove(&sid);
-            return Json(json!({ "authenticated": false })).into_response();
+            return Json(json!({ "authenticated": false, "prefs": prefs })).into_response();
         }
         sess.last_seen_at = now;
         let name = sess.device_name.clone();
@@ -1224,17 +1254,18 @@ async fn api_session(State(ctx): State<Arc<MobileHttpContext>>, headers: HeaderM
         Json(json!({
             "authenticated": true,
             "sessionId": pid,
-            "deviceName": name
+            "deviceName": name,
+            "prefs": prefs,
         }))
         .into_response()
     } else {
-        Json(json!({ "authenticated": false })).into_response()
+        Json(json!({ "authenticated": false, "prefs": prefs })).into_response()
     }
 }
 
 async fn api_logout(State(ctx): State<Arc<MobileHttpContext>>, headers: HeaderMap) -> Response {
     if let Err(code) = MobileHttpContext::verify_csrf(&headers) {
-        return json_error(code, "Missing client header");
+        return json_error_code(code, "csrf_missing", "Missing client header");
     }
     if let Some(sid) = parse_cookie_value(&headers, SESSION_COOKIE_NAME) {
         let mut guard = ctx.inner.lock().unwrap();
@@ -1253,7 +1284,7 @@ async fn api_logout(State(ctx): State<Arc<MobileHttpContext>>, headers: HeaderMa
 
 async fn api_bootstrap(State(ctx): State<Arc<MobileHttpContext>>, headers: HeaderMap) -> Response {
     if let Err(code) = ctx.verify_session(&headers) {
-        return json_error(code, "会话未授权或已失效");
+        return json_error_code(code, "unauthorized", "会话未授权或已失效");
     }
     let dir = (ctx.data_dir)();
     let prefs = (ctx.ui_prefs)();
@@ -1283,14 +1314,23 @@ async fn api_bootstrap(State(ctx): State<Arc<MobileHttpContext>>, headers: Heade
     .into_response()
 }
 
-/// 移动端单分片增量同步接口（`tasks` / `projects` / `notes` / `meta` / `docsTree`），避免全量 bootstrap 重拉
+/// 移动端单分片增量同步接口（`tasks` / `projects` / `notes` / `meta` / `docsTree` / `prefs`），避免全量 bootstrap 重拉
 async fn api_get_shard(
     State(ctx): State<Arc<MobileHttpContext>>,
     headers: HeaderMap,
     AxumPath(shard): AxumPath<String>,
 ) -> Response {
     if let Err(code) = ctx.verify_session(&headers) {
-        return json_error(code, "会话未授权或已失效");
+        return json_error_code(code, "unauthorized", "会话未授权或已失效");
+    }
+    if shard == "prefs" {
+        let prefs = (ctx.ui_prefs)();
+        return Json(json!({
+            "shard": "prefs",
+            "data": prefs,
+            "serverTime": now_ms(),
+        }))
+        .into_response();
     }
     if !matches!(
         shard.as_str(),
@@ -1506,7 +1546,8 @@ fn clean_opt_str(v: Option<String>) -> Option<String> {
     v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
-fn derive_task_title_from_body(note: &str, attachments: &[Value]) -> String {
+/// 从任务正文首行提取纯文本标题；不再将附件名反向写回 title，纯附件任务由展示层兜底渲染
+fn derive_task_title_from_body(note: &str) -> String {
     for raw_line in note.lines() {
         let mut s = raw_line.trim();
         // Strip common Markdown prefixes for clean single-line summary
@@ -1521,14 +1562,6 @@ fn derive_task_title_from_body(note: &str, attachments: &[Value]) -> String {
         let collapsed: String = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
         if !collapsed.is_empty() {
             return collapsed.chars().take(140).collect();
-        }
-    }
-    for att in attachments {
-        if let Some(name) = att.get("name").and_then(|v| v.as_str()) {
-            let trimmed = name.trim();
-            if !trimmed.is_empty() {
-                return trimmed.chars().take(140).collect();
-            }
         }
     }
     String::new()
@@ -1569,7 +1602,7 @@ async fn api_create_task(
     let title = if !explicit_title.is_empty() {
         explicit_title
     } else {
-        derive_task_title_from_body(&raw_note, &attachments)
+        derive_task_title_from_body(&raw_note)
     };
     let final_note = if raw_note.trim().is_empty() {
         title.clone()
@@ -1736,17 +1769,18 @@ async fn api_update_task(
             if !t.is_empty() {
                 map.insert("title".into(), json!(t));
             } else {
-                let derived = derive_task_title_from_body(&cur_note, &cur_atts);
+                let derived = derive_task_title_from_body(&cur_note);
                 if derived.is_empty() && cur_atts.is_empty() {
                     return Err((StatusCode::BAD_REQUEST, "待办内容不能为空".to_string()));
                 }
                 map.insert("title".into(), json!(derived));
             }
         } else if note_updated {
-            let derived = derive_task_title_from_body(&cur_note, &cur_atts);
-            if !derived.is_empty() {
-                map.insert("title".into(), json!(derived));
+            let derived = derive_task_title_from_body(&cur_note);
+            if derived.is_empty() && cur_atts.is_empty() {
+                return Err((StatusCode::BAD_REQUEST, "待办内容不能为空".to_string()));
             }
+            map.insert("title".into(), json!(derived));
         }
         if let Some(prio) = req.prio {
             map.insert("prio".into(), json!(valid_prio(prio)));
@@ -2943,10 +2977,10 @@ async fn api_upload_attachment(
     mut multipart: Multipart,
 ) -> Response {
     if let Err(code) = MobileHttpContext::verify_csrf(&headers) {
-        return json_error(code, "Missing client header");
+        return json_error_code(code, "csrf_missing", "Missing client header");
     }
     if let Err(code) = ctx.verify_session(&headers) {
-        return json_error(code, "会话未授权或已失效");
+        return json_error_code(code, "unauthorized", "会话未授权或已失效");
     }
 
     let mut file_name = String::new();
@@ -2957,12 +2991,16 @@ async fn api_upload_attachment(
         if field.name() != Some("file") {
             continue;
         }
-        file_name = field.file_name().unwrap_or("photo.jpg").to_string();
+        file_name = field.file_name().unwrap_or("photo").to_string();
         mime_type = field.content_type().unwrap_or("").to_string();
         match field.bytes().await {
             Ok(data) => {
                 if data.len() > MAX_IMAGE_UPLOAD_BYTES {
-                    return json_error(StatusCode::PAYLOAD_TOO_LARGE, "单张图片大小不能超过 15 MB");
+                    return json_error_code(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "upload_too_large",
+                        "单张图片大小不能超过 15 MB",
+                    );
                 }
                 bytes = data.to_vec();
             }
@@ -2974,7 +3012,11 @@ async fn api_upload_attachment(
     }
 
     if bytes.is_empty() {
-        return json_error(StatusCode::BAD_REQUEST, "未收到有效的图片文件");
+        return json_error_code(
+            StatusCode::BAD_REQUEST,
+            "upload_empty",
+            "未收到有效的图片文件",
+        );
     }
 
     let ext = Path::new(&file_name)
@@ -2982,22 +3024,49 @@ async fn api_upload_attachment(
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_lowercase();
-    let mime_is_image = mime_type.to_lowercase().starts_with("image/");
-    if !ALLOWED_IMAGE_EXTS.contains(&ext.as_str()) && !mime_is_image {
-        return json_error(
+    let mime_lower = mime_type.to_lowercase();
+
+    // 显式阻断 SVG 脚本向量，禁止其伪装或降级为 `.jpg` 落盘
+    if ext == "svg" || mime_lower.contains("svg") {
+        return json_error_code(
             StatusCode::BAD_REQUEST,
-            "移动端仅支持上传图片（PNG / JPG / WEBP / GIF / HEIC）",
+            "upload_svg_blocked",
+            "出于安全限制，移动端不支持上传 SVG 矢量图",
+        );
+    }
+
+    let mime_ext = if mime_lower == "image/png" {
+        Some("png")
+    } else if mime_lower == "image/jpeg" || mime_lower == "image/jpg" {
+        Some("jpg")
+    } else if mime_lower == "image/webp" {
+        Some("webp")
+    } else if mime_lower == "image/gif" {
+        Some("gif")
+    } else if mime_lower == "image/heic" {
+        Some("heic")
+    } else if mime_lower == "image/heif" {
+        Some("heif")
+    } else if mime_lower == "image/avif" {
+        Some("avif")
+    } else if mime_lower == "image/bmp" || mime_lower == "image/x-ms-bmp" {
+        Some("bmp")
+    } else {
+        None
+    };
+
+    if !ALLOWED_IMAGE_EXTS.contains(&ext.as_str()) && mime_ext.is_none() {
+        return json_error_code(
+            StatusCode::BAD_REQUEST,
+            "upload_unsupported_type",
+            "移动端仅支持上传常见位图（PNG / JPG / WEBP / GIF / HEIC / HEIF / AVIF / BMP）",
         );
     }
 
     let final_name = if ALLOWED_IMAGE_EXTS.contains(&ext.as_str()) {
         file_name
-    } else if mime_type.contains("png") {
-        "photo.png".to_string()
-    } else if mime_type.contains("webp") {
-        "photo.webp".to_string()
-    } else if mime_type.contains("gif") {
-        "photo.gif".to_string()
+    } else if let Some(inferred_ext) = mime_ext {
+        format!("photo.{inferred_ext}")
     } else {
         "photo.jpg".to_string()
     };
@@ -3549,7 +3618,7 @@ mod tests {
         assert_eq!(patched["title"], "新首行标题");
         assert_eq!(patched["note"], "## 新首行标题\n第二行补充");
 
-        // 3. Attachment-only task without text -> derives filename as title
+        // 3. Attachment-only task without text -> keeps title empty so UI derives display fallback
         let att_resp = app
             .clone()
             .oneshot(
@@ -3574,7 +3643,7 @@ mod tests {
         let att_task: Value =
             serde_json::from_slice(&to_bytes(att_resp.into_body(), usize::MAX).await.unwrap())
                 .unwrap();
-        assert_eq!(att_task["title"], "方案.pdf");
+        assert_eq!(att_task["title"], "");
 
         // 4. Empty task without attachments -> 400 Bad Request
         let empty_resp = app

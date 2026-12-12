@@ -49,8 +49,9 @@ import {
   type RichTextNode,
 } from '@/domain/markdown';
 import { getDict } from '@/i18n';
-import { registerNativeDropZone, storageApi } from '@/services/storage';
+import { isMacPlatform, registerNativeDropZone, storageApi } from '@/services/storage';
 import { registerBeforeFlushHook, useWorkbenchStore } from '@/store/workbenchStore';
+import { isImeComposing } from '@/hooks/useDialogA11y';
 import {
   ingestBrowserFilesToAttachments,
   ingestLocalPathsToAttachments,
@@ -158,7 +159,7 @@ function PermanentRichToolbar({
       <ToolbarBtn
         compact
         active={editor.isActive('bold')}
-        title={`${t.richBold} (⌘B)`}
+        title={`${t.richBold} (${isMacPlatform() ? '⌘' : 'Ctrl+'}B)`}
         onClick={() => editor.chain().focus().toggleBold().run()}
       >
         <Bold className="w-3.5 h-3.5" />
@@ -166,7 +167,7 @@ function PermanentRichToolbar({
       <ToolbarBtn
         compact
         active={editor.isActive('italic')}
-        title={`${t.richItalic} (⌘I)`}
+        title={`${t.richItalic} (${isMacPlatform() ? '⌘' : 'Ctrl+'}I)`}
         onClick={() => editor.chain().focus().toggleItalic().run()}
       >
         <Italic className="w-3.5 h-3.5" />
@@ -300,10 +301,18 @@ function PermanentRichToolbar({
                 return;
               }
               if (editor.state.selection.empty) {
+                // 使用结构化 JSON 节点插入链接，防止含 &copy; 等查询参数的 URL 被 HTML 解析误转义
                 editor
                   .chain()
                   .focus()
-                  .insertContent(`<a href="${safe}">${safe}</a> `)
+                  .insertContent([
+                    {
+                      type: 'text',
+                      text: safe,
+                      marks: [{ type: 'link', attrs: { href: safe } }],
+                    },
+                    { type: 'text', text: ' ' },
+                  ])
                   .run();
               } else {
                 editor.chain().focus().extendMarkRange('link').setLink({ href: safe }).run();
@@ -321,6 +330,7 @@ function PermanentRichToolbar({
             value={linkDraft}
             onChange={(e) => setLinkDraft(e.target.value)}
             onKeyDown={(e) => {
+              if (isImeComposing(e)) return;
               if (e.key === 'Escape') {
                 e.preventDefault();
                 e.stopPropagation();
@@ -419,6 +429,7 @@ function SelectionBubbleContent({
         <form
           onSubmit={applyLink}
           onKeyDown={(e) => {
+            if (isImeComposing(e)) return;
             // 在表单级拦截 Escape（覆盖聚焦输入框或 Tab 切至提交按钮），防止冒泡关闭外层抽屉或浮窗
             if (e.key === 'Escape') {
               e.preventDefault();
@@ -780,7 +791,7 @@ export function RichTextEditor({
     () => [
       composerKeymap,
       StarterKit.configure({
-        heading: { levels: [1, 2, 3] },
+        heading: { levels: [1, 2, 3, 4, 5, 6] },
         hardBreak: submitOnEnter ? false : {},
         trailingNode: false,
         link: {
@@ -989,7 +1000,11 @@ export function RichTextEditor({
           setDragOver(true);
         }
       }}
-      onDragLeave={() => setDragOver(false)}
+      onDragLeave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+          setDragOver(false);
+        }
+      }}
       onDrop={(e) => {
         if (!onAddAttachment) return;
         const files = e.dataTransfer?.files;
