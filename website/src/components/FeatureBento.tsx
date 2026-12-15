@@ -37,8 +37,8 @@ const ACCENT_SWATCHES: Array<{ key: AccentKey; color: string }> = [
 
 const SEARCH_CORPUS = [
   { id: 's1', kindZh: '日程排期', kindEn: 'Schedule', zh: '十二月迭代排期与农历甘特', en: 'December sprint calendar & lunar view' },
-  { id: 's2', kindZh: '知识库', kindEn: 'Docs', zh: 'v1.1 悬链剪贴板与智能截图架构.md', en: 'v1.1 Clothesline & screenshot spec.md' },
-  { id: 's3', kindZh: '附件', kindEn: 'PDF', zh: '架构评审报告导出 A4 矢量 PDF', en: 'Architecture review A4 vector PDF export' },
+  { id: 's2', kindZh: '知识库', kindEn: 'Docs', zh: 'v1.4 专业级 Markdown 编辑器与双链架构.md', en: 'v1.4 Pro Markdown editor & wikilink spec.md' },
+  { id: 's3', kindZh: 'PDF', kindEn: 'PDF', zh: '产品架构评审与接口规范手册.pdf', en: 'Architecture review & API specification.pdf' },
   { id: 's4', kindZh: '待办', kindEn: 'Task', zh: '校准 Git 同步记录级 LWW 合并用例', en: 'Verify Git record-level LWW merge suite' },
 ];
 

@@ -7,7 +7,7 @@ export const REPO_SLUG = '779235394/anchor';
 export const REPO_URL = `https://github.com/${REPO_SLUG}`;
 export const RELEASES_URL = `${REPO_URL}/releases`;
 export const CHANGELOG_URL = `${REPO_URL}/blob/main/CHANGELOG.md`;
-export const FALLBACK_VERSION = '1.1.0';
+export const FALLBACK_VERSION = '1.4.0';
 
 export interface SiteCopy {
   nav: {
@@ -144,12 +144,12 @@ export const SITE_COPY: Record<Lang, SiteCopy> = {
     hero: {
       titleLine1: '锚定每天最重要的一件事',
       titleLine2: '本地优先的个人桌面工作台',
-      subtext: '用白瓷与曜石玻璃重塑个人推进节奏。待办、看板、农历排期、悬链剪贴板、智能截图贴图、知识库与手机扫码直连，数据 100% 留在本机。',
+      subtext: '用白瓷与曜石玻璃重塑个人推进节奏。待办、看板、农历排期、专业级 Markdown & PDF 知识库、悬链剪贴板、智能截图与离线 OCR 翻译及手机扫码直连，数据 100% 留在本机。',
       stageTodoTitle: '今天推进',
       stageTodoItems: [
         { id: 'h1', text: '评审 Q4 核心接口方案并确认边界', prio: 'P1', done: false },
         { id: 'h2', text: '整理客户反馈沉淀至知识库文档', prio: 'P2', done: true },
-        { id: 'h3', text: '发布 Anchor v1.1.0 悬链剪贴板与智能截图', prio: 'P1', done: false },
+        { id: 'h3', text: '发布 Anchor v1.4.0 专业级 Markdown 知识库与 PDF 预览', prio: 'P1', done: false },
       ],
       stageQuickLabel: '全局悬浮速记',
       stageQuickHint: '跨全屏瞬时唤起',
@@ -179,15 +179,15 @@ export const SITE_COPY: Record<Lang, SiteCopy> = {
         },
         {
           id: 'capture',
-          label: '悬浮小窗、便签与截图',
+          label: '悬浮小窗、便签与截图翻译',
           shortLabel: '悬浮与截图',
-          summary: '全局四组快捷键跨全屏瞬时呼出：速记浮岛、六色置顶便签、悬链剪贴板与智能窗口截图贴图。',
+          summary: '全局四组快捷键跨全屏瞬时呼出：速记浮岛、六色置顶便签、悬链剪贴板，以及智能截图贴图与离线 OCR 翻译。',
         },
         {
           id: 'knowledge',
-          label: '知识库与灵感沉淀',
+          label: '专业级 Markdown & PDF 知识库',
           shortLabel: '知识库',
-          summary: '真实多级目录与原生 Markdown，多条碎片灵感一键合并成篇并直出 A4 矢量 PDF。',
+          summary: '原生目录与 .md/.pdf 预览、CodeMirror 6 源码分屏、KaTeX/Mermaid、斜杠指令、Typora 快捷键与本地历史 Diff。',
         },
         {
           id: 'mobile',
@@ -210,7 +210,7 @@ export const SITE_COPY: Record<Lang, SiteCopy> = {
         {
           id: 'local',
           title: '100% 本地明文文件夹',
-          body: '所有任务、项目、灵感、便签与知识库文档以标准 UTF-8 JSON 和真实 .md 文件躺在你的磁盘里。随时用 VS Code、Git 或本地 AI 直接读写。',
+          body: '所有任务、项目、灵感、便签与知识库文档以标准 UTF-8 JSON、真实 .md 与 .pdf 文件躺在你的磁盘里。随时用 VS Code、Typora、Git 或本地 AI 直接读写。',
           points: ['无专有数据库黑盒', 'Rust 原子写盘防损坏', '附件便携相对路径归档'],
         },
         {
@@ -265,8 +265,8 @@ export const SITE_COPY: Record<Lang, SiteCopy> = {
       clotheslineTitle: '顶部「自然悬链衣夹」剪贴板历史',
       clotheslineDesc: '全透明弧形悬链挂卡，跳过文件与密码隐私且独立缓存不入 Git；支持给图片与文本原地重命名，输入关键词秒搜直贴。',
       clotheslinePlaceholder: '试试搜索「发票」「色值」「API」…',
-      screenshotTitle: '瞬时智能窗口截图 & 屏幕贴图',
-      screenshotDesc: '零编码毫秒冻结当前屏，悬停自动预选 App 窗口、单击锁定、拖动自由框选；内置 5 项标注与原生锁等比跨全屏贴图。',
+      screenshotTitle: '瞬时智能窗口截图、离线 OCR 翻译 & 贴图',
+      screenshotDesc: '零编码毫秒冻结当前屏，窗口智能预选与 5 项高分标注；内置双端离线 OCR 原位划选提字、单语言包原位覆盖翻译及锁等比跨全屏贴图。',
       sovereigntyTitle: '纯净独立，保留所有权利',
       sovereigntyDesc: '无强制登录、无广告推荐、无示例数据污染。开箱即是一张干净的个人深度工作台。',
     },
@@ -323,12 +323,12 @@ export const SITE_COPY: Record<Lang, SiteCopy> = {
       titleLine1: 'Anchor what matters most',
       titleLine2: 'Your local-first desktop workbench',
       subtext:
-        'Tasks, Kanban flow, lunar calendar, top clothesline clipboard history, instant smart window screenshot & pins, Markdown knowledge base, floating stickies, and QR mobile sync.',
+        'Tasks, Kanban flow, lunar calendar, full-featured Markdown & PDF knowledge base, top clothesline clipboard, instant smart screenshot with offline OCR & translation, floating stickies, and QR mobile sync.',
       stageTodoTitle: 'Today Focus',
       stageTodoItems: [
         { id: 'h1', text: 'Finalize Q4 API schema boundaries', prio: 'P1', done: false },
         { id: 'h2', text: 'Consolidate field notes into knowledge doc', prio: 'P2', done: true },
-        { id: 'h3', text: 'Ship Anchor v1.1.0 clipboard & screenshot release', prio: 'P1', done: false },
+        { id: 'h3', text: 'Ship Anchor v1.4.0 full Markdown editor & PDF preview', prio: 'P1', done: false },
       ],
       stageQuickLabel: 'Global Quick Capture',
       stageQuickHint: 'Floats over fullscreen',
@@ -359,15 +359,15 @@ export const SITE_COPY: Record<Lang, SiteCopy> = {
         },
         {
           id: 'capture',
-          label: 'Floating Tools & Screenshot',
+          label: 'Floating Tools & OCR Screenshot',
           shortLabel: 'Capture',
-          summary: 'Four fullscreen global hotkeys for quick capture, frosted stickies, top clothesline clipboard, and instant window screenshot pins.',
+          summary: 'Four fullscreen global hotkeys for quick capture, frosted stickies, top clothesline clipboard, and instant screenshot pins with offline OCR & translation.',
         },
         {
           id: 'knowledge',
-          label: 'Knowledge Base & PDF',
+          label: 'Pro Markdown & PDF Knowledge Base',
           shortLabel: 'Docs',
-          summary: 'Real folders and native .md files, batch-consolidate loose notes, and export crisp A4 vector PDFs.',
+          summary: 'Real folders with .md & inline .pdf preview, CodeMirror 6 split source, KaTeX & Mermaid, slash commands, Typora shortcuts, and local diff history.',
         },
         {
           id: 'mobile',
@@ -390,7 +390,7 @@ export const SITE_COPY: Record<Lang, SiteCopy> = {
         {
           id: 'local',
           title: '100% Plain-Text Local Ownership',
-          body: 'Tasks, projects, notes, stickies, and Markdown docs live as clean UTF-8 files inside your chosen folder. Open them anytime with VS Code, Git, or local AI tools.',
+          body: 'Tasks, projects, notes, stickies, and Markdown/PDF docs live as clean standard files inside your chosen folder. Open them anytime with VS Code, Typora, Git, or local AI tools.',
           points: ['Zero opaque binary database', 'Rust atomic write (tmp -> fsync -> rename)', 'Portable relative attachment paths'],
         },
         {
@@ -445,8 +445,8 @@ export const SITE_COPY: Record<Lang, SiteCopy> = {
       clotheslineTitle: 'Top Clothesline Clipboard History',
       clotheslineDesc: 'Transparent catenary rope overlay isolated in local cache (never in Git). Skips file copies & passwords, supports inline card naming for instant image search.',
       clotheslinePlaceholder: 'Try "Invoice", "#0A84FF", "API"…',
-      screenshotTitle: 'Instant Smart Screenshot & Screen Pins',
-      screenshotDesc: 'Zero-encode millisecond capture with automatic App window hover pre-selection, 8× color magnifier, 5 annotations, and aspect-locked fullscreen pins.',
+      screenshotTitle: 'Instant Screenshot, Offline OCR Translation & Pins',
+      screenshotDesc: 'Zero-encode millisecond capture with App window pre-selection, 5 annotations, native offline OCR selection, in-place overlay translation, and fullscreen pins.',
       sovereigntyTitle: 'Zero Accounts, Zero Ads',
       sovereigntyDesc: 'No mandatory sign-in, no telemetry clutter, no sample-data pollution. Just a clean personal workbench.',
     },

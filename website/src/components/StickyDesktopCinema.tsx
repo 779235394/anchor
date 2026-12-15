@@ -89,14 +89,14 @@ const ACTS: CinemaAct[] = [
     view: 'knowledge',
     overlay: 'none',
     icon: BookOpen,
-    zhTitle: '真实多级目录 Markdown 知识库',
-    enTitle: 'Native multi-folder Markdown knowledge base',
+    zhTitle: '专业级本地 Markdown & PDF 知识库',
+    enTitle: 'Full-featured local Markdown & PDF knowledge base',
     zhDesc:
-      '所有文档以真实操作系统目录与标准 .md 文件落盘。支持阅读态直接勾选清单回写、多条灵感一键合并沉淀与导出 A4 矢量 PDF。',
+      '真实目录与标准 .md/.pdf 落盘。集所见即所得、CodeMirror 6 源码分屏、KaTeX 公式、Mermaid 图表、/ 斜杠指令、Typora 原生快捷键、双文档对照、模糊双链引用 .pdf 预览、全格式导出与本地历史 Diff 于一体。',
     enDesc:
-      'Real folders and standard .md files on disk. Check off tasks in read view, merge loose notes into docs, and export crisp A4 vector PDFs.',
-    zhHint: '兼容 VS Code / Typora 热重载零锁定',
-    enHint: 'Open anytime in VS Code or Typora',
+      'Real folders with standard .md & inline .pdf preview. Combines WYSIWYG, CodeMirror 6 split source, KaTeX math, Mermaid diagrams, slash commands, Typora shortcuts, side-by-side compare, fuzzy doc/PDF links, multi-format export, and local diff history.',
+    zhHint: '零私有格式锁定，兼容 VS Code / Typora 热重载',
+    enHint: 'Zero lock-in, live hot-reload with VS Code & Typora',
     mobileImage: 'images/app-knowledge-dark.jpg',
   },
   {
@@ -104,12 +104,12 @@ const ACTS: CinemaAct[] = [
     view: 'stickies',
     overlay: 'quick-capture',
     icon: Lightning,
-    zhTitle: '跨全屏悬浮速记、置顶便签、剪贴板与智能截图',
-    enTitle: 'Fullscreen Quick Capture, Stickies, Clipboard & Screenshot',
+    zhTitle: '跨全屏悬浮速记、便签、剪贴板与离线 OCR 截图',
+    enTitle: 'Fullscreen Quick Capture, Stickies, Clipboard & OCR Screenshot',
     zhDesc:
-      '四组全局热键覆盖高频桌面动作：⌥ Space 速记浮岛、⌥⇧N 六色置顶便签、⌥V 顶部自然悬链剪贴板（支持给图片命名秒搜），以及 ⌥⇧A 瞬时窗口智能截图与等比屏幕贴图。',
+      '四组全局热键覆盖高频桌面动作：⌥ Space 速记浮岛、⌥⇧N 六色置顶便签、⌥V 顶部自然悬链剪贴板（支持给图片命名秒搜），以及 ⌥⇧A 智能窗口截图、离线 OCR 划选提字、原位覆盖翻译与等比屏幕贴图。',
     enDesc:
-      'Four fullscreen overlays at your fingertips: ⌥ Space quick capture, ⌥⇧N frosted stickies, ⌥V top clothesline clipboard with searchable image naming, and ⌥⇧A smart window screenshot pins.',
+      'Four fullscreen overlays at your fingertips: ⌥ Space quick capture, ⌥⇧N frosted stickies, ⌥V top clothesline clipboard with searchable image naming, and ⌥⇧A smart window screenshot with offline OCR, in-place translation & pins.',
     zhHint: 'macOS 原生 NSPanel 跨全屏稳定置顶，零延迟响应',
     enHint: 'Native macOS NSPanel floats over fullscreen apps instantly',
     mobileImage: 'images/app-tasks-dark.jpg',
