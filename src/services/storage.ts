@@ -409,6 +409,18 @@ export const storageApi = {
     return () => {};
   },
 
+  /** 监听知识库重命名/移动后由后端自动重写相对链接的文档路径列表，供前端热刷新打开中的文档 */
+  async onDocsLinksRewritten(cb: (rewrittenPaths: string[]) => void): Promise<UnlistenFn> {
+    if (isTauriRuntime()) {
+      return listen<string[]>('docs:links-rewritten', (event) => {
+        if (Array.isArray(event.payload)) {
+          cb(event.payload);
+        }
+      });
+    }
+    return () => {};
+  },
+
   // ================= KNOWLEDGE BASE / MARKDOWN DOCS =================
   async listDocsTree(): Promise<DocEntry[]> {
     if (isTauriRuntime()) {
@@ -432,9 +444,27 @@ export const storageApi = {
     return browserDocsRead(relPath);
   },
 
-  async writeDocFile(relPath: string, content: string): Promise<DocFileContent> {
+  /** 按需读取知识库内 PDF 文件二进制字节流（仅桌面端可用） */
+  async readDocPdfBytes(relPath: string): Promise<Uint8Array> {
+    if (!isTauriRuntime()) {
+      throw new Error('PDF 预览仅支持桌面端本地知识库');
+    }
+    const buf = await invoke<ArrayBuffer>('read_doc_pdf_bytes_cmd', { relPath });
+    return new Uint8Array(buf);
+  },
+
+  /** 写入单篇知识库文档（可选 `forceSnapshot` 强制保留受保护历史快照，跳过 30 秒微小改动合并） */
+  async writeDocFile(
+    relPath: string,
+    content: string,
+    options?: { forceSnapshot?: boolean },
+  ): Promise<DocFileContent> {
     if (isTauriRuntime()) {
-      return invoke<DocFileContent>('write_doc_file_cmd', { relPath, content });
+      return invoke<DocFileContent>('write_doc_file_cmd', {
+        relPath,
+        content,
+        forceSnapshot: options?.forceSnapshot,
+      });
     }
     if (isWebsiteDemoMode()) {
       const demo = await loadDemoBridge();
@@ -559,6 +589,95 @@ export const storageApi = {
       return invoke<string | null>('export_doc_pdf_cmd', { defaultName, html });
     }
     return null;
+  },
+
+  /** 导出独立自包含 HTML 单文件（支持桌面原生保存框与浏览器下载） */
+  async exportDocHtml(defaultName: string, html: string): Promise<string | null> {
+    if (isTauriRuntime()) {
+      return invoke<string | null>('export_doc_html_cmd', { defaultName, html });
+    }
+    const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = defaultName.toLowerCase().endsWith('.html') ? defaultName : `${defaultName}.html`;
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => {
+      URL.revokeObjectURL(url);
+      a.remove();
+    }, 500);
+    return a.download;
+  },
+
+  /** 通过原生二进制 IPC 通道导出文档高清长图 PNG */
+  async exportDocPng(defaultName: string, bytes: Uint8Array): Promise<string | null> {
+    if (isTauriRuntime()) {
+      return invoke<string | null>('export_doc_png_cmd', bytes, {
+        headers: {
+          'x-file-name': encodeURIComponent(defaultName),
+        },
+      });
+    }
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    const blob = new Blob([copy.buffer], { type: 'image/png' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = defaultName.toLowerCase().endsWith('.png') ? defaultName : `${defaultName}.png`;
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => {
+      URL.revokeObjectURL(url);
+      a.remove();
+    }, 500);
+    return a.download;
+  },
+
+  /** 列出单篇知识库文档的本机轻量历史快照列表 */
+  async listDocHistory(
+    relPath: string,
+  ): Promise<Array<{ id: string; savedAt: number; byteLen: number; preview: string }>> {
+    if (isTauriRuntime()) {
+      return invoke<Array<{ id: string; savedAt: number; byteLen: number; preview: string }>>(
+        'list_doc_history_cmd',
+        { relPath },
+      );
+    }
+    return [];
+  },
+
+  /** 读取单篇知识库文档指定历史快照正文 */
+  async readDocHistory(relPath: string, snapshotId: string): Promise<string> {
+    if (isTauriRuntime()) {
+      return invoke<string>('read_doc_history_cmd', { relPath, snapshotId });
+    }
+    return '';
+  },
+
+  /** 将文档中的外部 HTTP(S) 图片下载并转存至本地工作区 attachments/ 目录 */
+  async localizeExternalImage(url: string): Promise<StoredAttachmentMeta> {
+    if (!isTauriRuntime()) {
+      throw new Error('仅桌面客户端支持将外链图片转存至本地工作区');
+    }
+    return invoke<StoredAttachmentMeta>('localize_external_image_cmd', { url });
+  },
+
+  /** 调用系统原生离线 OCR 引擎提取任意图片二进制中的文字 */
+  async ocrImageBytes(bytes: Uint8Array): Promise<string> {
+    if (!isTauriRuntime()) {
+      throw new Error('仅桌面客户端支持离线图片文字提取');
+    }
+    return invoke<string>('ocr_image_bytes_cmd', bytes);
+  },
+
+  /** 在 Rust 后端经安全 SSRF 防护下载外链图片并直接离线提字（彻底避免前端 CORS 拦截） */
+  async ocrExternalImageUrl(url: string): Promise<string> {
+    if (!isTauriRuntime()) {
+      throw new Error('仅桌面客户端支持网络图片离线文字提取');
+    }
+    return invoke<string>('ocr_external_image_url_cmd', { url });
   },
 
   async revealDocEntry(relPath: string): Promise<void> {
@@ -1239,6 +1358,10 @@ export interface NativeDropPoint {
 export interface NativeDropZone {
   getElement: () => HTMLElement | null;
   priority?: number;
+  /** 是否允许作为非命中区兜底目标（默认 true；仅编辑器图片区设为 false，避免拦截拖向其他区域的 .md 文件） */
+  allowFallback?: boolean;
+  /** 可选路径类型过滤器（返回 false 时在悬停与释放阶段均跳过该区域） */
+  acceptPaths?: (paths: string[]) => boolean;
   onHoverChange?: (hovering: boolean, clientPos?: NativeDropPoint) => void;
   onDropPaths: (paths: string[], clientPos?: NativeDropPoint) => void;
 }
@@ -1251,10 +1374,13 @@ interface NativeHitResult {
   clientPos: NativeDropPoint;
 }
 
-function hitTestZone(x: number, y: number): NativeHitResult | null {
+function hitTestZone(x: number, y: number, paths?: string[]): NativeHitResult | null {
   const dpr = window.devicePixelRatio || 1;
   const candidates: Array<{ zone: NativeDropZone; prio: number; area: number; clientPos: NativeDropPoint }> = [];
   for (const zone of nativeDropZones) {
+    if (zone.acceptPaths && paths && paths.length > 0 && !zone.acceptPaths(paths)) {
+      continue;
+    }
     const el = zone.getElement();
     if (!el) continue;
     const rect = el.getBoundingClientRect();
@@ -1282,6 +1408,7 @@ function ensureNativeDropListener() {
   nativeDropListening = true;
   let overRafId: number | null = null;
   let pendingOverPos: { x: number; y: number } | null = null;
+  let activeDragPaths: string[] = [];
 
   /** 取消挂起的拖拽悬停 rAF 命中检测 */
   const cancelPendingOver = () => {
@@ -1296,6 +1423,9 @@ function ensureNativeDropListener() {
     .onDragDropEvent((event) => {
       const payload = event.payload;
       if (payload.type === 'enter' || payload.type === 'over') {
+        if (payload.type === 'enter' && Array.isArray(payload.paths)) {
+          activeDragPaths = payload.paths;
+        }
         pendingOverPos = { x: payload.position.x, y: payload.position.y };
         if (overRafId === null) {
           overRafId = requestAnimationFrame(() => {
@@ -1303,7 +1433,7 @@ function ensureNativeDropListener() {
             const pos = pendingOverPos;
             pendingOverPos = null;
             if (!pos) return;
-            const hit = hitTestZone(pos.x, pos.y);
+            const hit = hitTestZone(pos.x, pos.y, activeDragPaths);
             for (const z of nativeDropZones) {
               if (hit && z === hit.zone) {
                 z.onHoverChange?.(true, hit.clientPos);
@@ -1315,30 +1445,36 @@ function ensureNativeDropListener() {
         }
       } else if (payload.type === 'leave') {
         cancelPendingOver();
+        activeDragPaths = [];
         for (const z of nativeDropZones) {
           z.onHoverChange?.(false);
         }
       } else if (payload.type === 'drop') {
         cancelPendingOver();
+        activeDragPaths = [];
         for (const z of nativeDropZones) {
           z.onHoverChange?.(false);
         }
         if (!payload.paths || payload.paths.length === 0) return;
-        const hit = hitTestZone(payload.position.x, payload.position.y);
+        const hit = hitTestZone(payload.position.x, payload.position.y, payload.paths);
         if (hit) {
           hit.zone.onDropPaths(payload.paths, hit.clientPos);
           return;
         }
-        if (nativeDropZones.size > 0) {
-          const all = [...nativeDropZones].sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0));
-          const fallback = all[0] ?? null;
-          if (fallback) {
-            const dpr = window.devicePixelRatio || 1;
-            fallback.onDropPaths(payload.paths, {
-              x: payload.position.x / dpr,
-              y: payload.position.y / dpr,
-            });
-          }
+        const eligibleFallbacks = [...nativeDropZones]
+          .filter(
+            (z) =>
+              z.allowFallback !== false &&
+              (!z.acceptPaths || z.acceptPaths(payload.paths)),
+          )
+          .sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0));
+        const fallback = eligibleFallbacks[0] ?? null;
+        if (fallback) {
+          const dpr = window.devicePixelRatio || 1;
+          fallback.onDropPaths(payload.paths, {
+            x: payload.position.x / dpr,
+            y: payload.position.y / dpr,
+          });
         }
       }
     })

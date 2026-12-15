@@ -30,7 +30,7 @@ use clipboard_monitor::{
     CLIPBOARD_WINDOW_LABEL,
 };
 use clipboard_store::{ClipboardItem, ClipboardStats, MAX_CLIPBOARD_IMAGE_BYTES};
-use ocr::{ocr_screenshot_region_blocking, OcrResult};
+use ocr::{ocr_screenshot_region_blocking, prepare_image_for_ocr, run_ocr_on_prepared, OcrResult};
 use permissions::MacosPermissionsStatus;
 use screenshot::{
     close_all_pin_windows, close_pin_window, complete_screenshot_copy, copy_pin_image,
@@ -48,9 +48,11 @@ use translate::{
 
 use docs::{
     create_doc_folder, delete_doc_entry, import_doc_paths_into_dir, import_md_file_into_dir,
-    import_md_folder_into_dir, list_docs_tree, read_doc_file, rename_doc_entry, resolve_doc_path,
-    search_docs, write_doc_file, DocEntry, DocFileContent, DocSearchHit, FolderImportResult,
-    PathsImportResult,
+    import_md_folder_into_dir, list_doc_history, list_docs_tree, migrate_doc_history_on_rename,
+    read_doc_file, read_doc_history_snapshot, read_doc_pdf_bytes,
+    record_doc_history_snapshot_with_options,
+    rename_doc_entry_with_rewrites, resolve_doc_path, search_docs, write_doc_file, DocEntry,
+    DocFileContent, DocHistoryEntry, DocSearchHit, FolderImportResult, PathsImportResult,
 };
 
 use git_sync::{
@@ -1592,11 +1594,25 @@ fn read_doc_file_cmd(
     read_doc_file(&dir, &rel_path)
 }
 
+/// 异步读取知识库内 PDF 文件二进制流（零 Base64 膨胀）
+#[tauri::command]
+async fn read_doc_pdf_bytes_cmd(
+    rel_path: String,
+    state: State<'_, AppRuntime>,
+) -> Result<tauri::ipc::Response, String> {
+    let dir = current_data_dir(&state);
+    let bytes = tauri::async_runtime::spawn_blocking(move || read_doc_pdf_bytes(&dir, &rel_path))
+        .await
+        .map_err(|e| format!("Failed to read PDF file: {e}"))??;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
 #[tauri::command]
 fn write_doc_file_cmd(
     app: AppHandle,
     rel_path: String,
     content: String,
+    force_snapshot: Option<bool>,
     state: State<'_, AppRuntime>,
 ) -> Result<DocFileContent, String> {
     let dir = current_data_dir(&state);
@@ -1604,6 +1620,15 @@ fn write_doc_file_cmd(
         let _guard = state.shard_lock.lock().unwrap();
         write_doc_file(&dir, &rel_path, &content, &state.tracker)?
     };
+    if let Ok(cache_dir) = app.path().app_cache_dir() {
+        record_doc_history_snapshot_with_options(
+            &cache_dir,
+            &dir,
+            &saved.rel_path,
+            &saved.content,
+            force_snapshot.unwrap_or(false),
+        );
+    }
     if let Some(mobile) = app.try_state::<MobileServerState>() {
         mobile.broadcast_external_change("docs");
     }
@@ -1627,18 +1652,37 @@ fn create_doc_folder_cmd(
     Ok(entry)
 }
 
+/// 异步重命名/移动知识库文档或文件夹（后台同步修正全库相对链接、广播受改链文档并迁移单篇本地历史桶）
 #[tauri::command]
-fn rename_doc_entry_cmd(
+async fn rename_doc_entry_cmd(
     app: AppHandle,
     old_rel_path: String,
     new_rel_path: String,
-    state: State<'_, AppRuntime>,
 ) -> Result<String, String> {
-    let dir = current_data_dir(&state);
-    let renamed = {
-        let _guard = state.shard_lock.lock().unwrap();
-        rename_doc_entry(&dir, &old_rel_path, &new_rel_path, &state.tracker)?
-    };
+    let app_for_task = app.clone();
+    let (renamed, rewritten_paths) = tauri::async_runtime::spawn_blocking(move || {
+        let state = app_for_task.state::<AppRuntime>();
+        let dir = current_data_dir(&state);
+        let (renamed, rewritten_paths) = {
+            let _guard = state.shard_lock.lock().unwrap();
+            rename_doc_entry_with_rewrites(&dir, &old_rel_path, &new_rel_path, &state.tracker)?
+        };
+        if let Ok(cache_dir) = app_for_task.path().app_cache_dir() {
+            let moved_docs: Vec<String> = list_docs_tree(&dir)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|e| !e.is_dir && e.rel_path.to_lowercase().ends_with(".md"))
+                .map(|e| e.rel_path)
+                .collect();
+            migrate_doc_history_on_rename(&cache_dir, &dir, &old_rel_path, &renamed, &moved_docs);
+        }
+        Ok::<(String, Vec<String>), String>((renamed, rewritten_paths))
+    })
+    .await
+    .map_err(|e| format!("Failed to rename doc entry: {e}"))??;
+    if !rewritten_paths.is_empty() {
+        let _ = app.emit("docs:links-rewritten", &rewritten_paths);
+    }
     if let Some(mobile) = app.try_state::<MobileServerState>() {
         mobile.broadcast_external_change("docs");
     }
@@ -1671,7 +1715,7 @@ async fn import_md_files_cmd(
         let picked = app
             .dialog()
             .file()
-            .add_filter("Markdown", &["md", "markdown"])
+            .add_filter("Markdown & PDF", &["md", "markdown", "pdf"])
             .blocking_pick_files();
         let Some(files) = picked else {
             return Ok(vec![]);
@@ -1863,6 +1907,401 @@ async fn export_doc_pdf_cmd(
     }
     pdf_export::export_html_to_pdf(&app, &html, &dest_path).await?;
     Ok(Some(dest_path.to_string_lossy().to_string()))
+}
+
+/// 异步导出单文件自包含 HTML 文档（原生保存对话框 + 原子落盘）
+#[tauri::command]
+async fn export_doc_html_cmd(
+    app: AppHandle,
+    default_name: String,
+    html: String,
+) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let trimmed = default_name.trim();
+        let file_name = if trimmed.is_empty() {
+            "document.html".to_string()
+        } else if trimmed.to_lowercase().ends_with(".html") {
+            trimmed.to_string()
+        } else {
+            format!("{trimmed}.html")
+        };
+        let picked = app
+            .dialog()
+            .file()
+            .set_file_name(&file_name)
+            .add_filter("HTML", &["html", "htm"])
+            .blocking_save_file();
+        let Some(dest) = picked else {
+            return Ok(None);
+        };
+        let mut dest_path = PathBuf::from(dest.to_string());
+        if dest_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| !e.eq_ignore_ascii_case("html") && !e.eq_ignore_ascii_case("htm"))
+            .unwrap_or(true)
+        {
+            dest_path.set_extension("html");
+        }
+        storage::atomic_write_text(&dest_path, &html)?;
+        Ok(Some(dest_path.to_string_lossy().to_string()))
+    })
+    .await
+    .map_err(|e| format!("Failed to export HTML file: {e}"))?
+}
+
+/// 通过原生二进制通道异步保存文档导出的高清长图 PNG
+#[tauri::command]
+async fn export_doc_png_cmd(
+    app: AppHandle,
+    request: tauri::ipc::Request<'_>,
+) -> Result<Option<String>, String> {
+    let bytes = extract_raw_ipc_bytes(&request)?;
+    if bytes.is_empty() {
+        return Err("导出的图片内容为空".to_string());
+    }
+    let raw_name = extract_decoded_header(&request, "x-file-name")
+        .unwrap_or_else(|_| "document.png".to_string());
+    tauri::async_runtime::spawn_blocking(move || {
+        let trimmed = raw_name.trim();
+        let file_name = if trimmed.is_empty() {
+            "document.png".to_string()
+        } else if trimmed.to_lowercase().ends_with(".png") {
+            trimmed.to_string()
+        } else {
+            format!("{trimmed}.png")
+        };
+        let picked = app
+            .dialog()
+            .file()
+            .set_file_name(&file_name)
+            .add_filter("PNG Image", &["png"])
+            .blocking_save_file();
+        let Some(dest) = picked else {
+            return Ok(None);
+        };
+        let mut dest_path = PathBuf::from(dest.to_string());
+        if dest_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| !e.eq_ignore_ascii_case("png"))
+            .unwrap_or(true)
+        {
+            dest_path.set_extension("png");
+        }
+        storage::atomic_write_bytes(&dest_path, &bytes)?;
+        Ok(Some(dest_path.to_string_lossy().to_string()))
+    })
+    .await
+    .map_err(|e| format!("Failed to export PNG image: {e}"))?
+}
+
+/// 异步列出单篇知识库文档的本机历史快照列表
+#[tauri::command]
+async fn list_doc_history_cmd(
+    app: AppHandle,
+    rel_path: String,
+) -> Result<Vec<DocHistoryEntry>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppRuntime>();
+        let dir = current_data_dir(&state);
+        let cache_dir = app
+            .path()
+            .app_cache_dir()
+            .map_err(|e| format!("无法获取缓存目录: {e}"))?;
+        list_doc_history(&cache_dir, &dir, &rel_path)
+    })
+    .await
+    .map_err(|e| format!("Failed to list doc history: {e}"))?
+}
+
+/// 异步读取单篇文档指定历史快照正文
+#[tauri::command]
+async fn read_doc_history_cmd(
+    app: AppHandle,
+    rel_path: String,
+    snapshot_id: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppRuntime>();
+        let dir = current_data_dir(&state);
+        let cache_dir = app
+            .path()
+            .app_cache_dir()
+            .map_err(|e| format!("无法获取缓存目录: {e}"))?;
+        read_doc_history_snapshot(&cache_dir, &dir, &rel_path, &snapshot_id)
+    })
+    .await
+    .map_err(|e| format!("Failed to read doc history snapshot: {e}"))?
+}
+
+/// 判断单个 IP 地址是否属于本机环回、内网私有、CGNAT 或链路本地等禁止 SSRF 访问的地址段
+fn is_forbidden_ssrf_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            let is_cgnat = oct[0] == 100 && (oct[1] & 0xc0) == 64;
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || is_cgnat
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+                return is_forbidden_ssrf_ip(std::net::IpAddr::V4(mapped_v4));
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+/// 异步校验外部图片下载 URL 并返回已通过 SSRF 校验的公开 SocketAddr 列表（禁止 DNS 解析报错放行，供 resolve_to_addrs 绑定防 DNS 重绑定 TOCTOU）
+async fn resolve_verified_public_image_addrs(
+    url: &reqwest::Url,
+) -> Result<(String, Vec<std::net::SocketAddr>), String> {
+    if url.scheme() != "http" && url.scheme() != "https" {
+        return Err("仅支持访问 HTTP/HTTPS 协议的网络图片".to_string());
+    }
+    let Some(host_str_raw) = url.host_str() else {
+        return Err("无效的网络图片地址".to_string());
+    };
+    let host_str = host_str_raw.to_lowercase();
+    if host_str.is_empty()
+        || host_str == "localhost"
+        || host_str.ends_with(".localhost")
+        || host_str.ends_with(".local")
+        || host_str.ends_with(".internal")
+    {
+        return Err("禁止访问本机或局域网地址".to_string());
+    }
+    let port = url.port_or_known_default().unwrap_or(443);
+    let clean_host = host_str.trim_matches(['[', ']']);
+    if let Ok(ip) = clean_host.parse::<std::net::IpAddr>() {
+        if is_forbidden_ssrf_ip(ip) {
+            return Err("禁止访问本机或内网 IP 地址".to_string());
+        }
+        return Ok((
+            clean_host.to_string(),
+            vec![std::net::SocketAddr::new(ip, port)],
+        ));
+    }
+    let lookup_iter = tokio::net::lookup_host((clean_host, port))
+        .await
+        .map_err(|_| "网络图片域名解析失败，已安全拦截".to_string())?;
+    let mut safe_addrs: Vec<std::net::SocketAddr> = Vec::new();
+    for sock in lookup_iter {
+        if is_forbidden_ssrf_ip(sock.ip()) {
+            return Err("目标域名解析到本机或内网地址，已安全拦截".to_string());
+        }
+        safe_addrs.push(sock);
+    }
+    if safe_addrs.is_empty() {
+        return Err("网络图片域名未返回有效公开地址，已安全拦截".to_string());
+    }
+    Ok((clean_host.to_string(), safe_addrs))
+}
+
+/// 根据文件头魔数嗅探真实位图 MIME 类型（防范缺省 Content-Type 或伪装 SVG/HTML 载荷落盘）
+fn sniff_bitmap_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 8 && bytes[0..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
+        return Some("image/png");
+    }
+    if bytes.len() >= 3 && bytes[0..3] == [0xFF, 0xD8, 0xFF] {
+        return Some("image/jpeg");
+    }
+    if bytes.len() >= 6 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if bytes.len() >= 2 && &bytes[0..2] == b"BM" {
+        return Some("image/bmp");
+    }
+    None
+}
+
+/// 统一安全流式下载外部公开 HTTP(S) 图片字节与内容类型（手动异步跟踪重定向 + 每跳固定已验 IP 防 DNS 重绑定 + 魔数校验）
+async fn download_public_http_image_bytes(url_str: &str) -> Result<(Vec<u8>, String), String> {
+    use futures_util::StreamExt;
+
+    let trimmed = url_str.trim().to_string();
+    let mut current_url =
+        reqwest::Url::parse(&trimmed).map_err(|_| "无效的网络图片 URL".to_string())?;
+
+    const MAX_REDIRECTS: usize = 5;
+    const MAX_IMAGE_BYTES: usize = 15 * 1024 * 1024;
+    let mut final_resp: Option<reqwest::Response> = None;
+
+    for hop in 0..=MAX_REDIRECTS {
+        let (host, safe_addrs) = resolve_verified_public_image_addrs(&current_url).await?;
+        let mut builder = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(20))
+            .redirect(reqwest::redirect::Policy::none());
+        if host.parse::<std::net::IpAddr>().is_err() {
+            builder = builder.resolve_to_addrs(&host, &safe_addrs);
+        }
+        let client = builder
+            .build()
+            .map_err(|e| format!("初始化下载客户端失败: {e}"))?;
+        let resp = client
+            .get(current_url.clone())
+            .send()
+            .await
+            .map_err(|e| format!("下载网络图片失败: {e}"))?;
+
+        if resp.status().is_redirection() {
+            if hop >= MAX_REDIRECTS {
+                return Err("网络图片重定向次数过多".to_string());
+            }
+            let Some(loc) = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+            else {
+                return Err("网络图片重定向缺少目标地址".to_string());
+            };
+            current_url = current_url
+                .join(loc.trim())
+                .map_err(|_| "无效的网络图片重定向地址".to_string())?;
+            continue;
+        }
+        final_resp = Some(resp);
+        break;
+    }
+
+    let resp = final_resp.ok_or_else(|| "下载网络图片失败".to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("下载网络图片失败（HTTP {}）", resp.status().as_u16()));
+    }
+    if let Some(cl) = resp.content_length() {
+        if cl > MAX_IMAGE_BYTES as u64 {
+            return Err("图片大小超过 15 MB 限制".to_string());
+        }
+    }
+    let header_mime = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| raw.split(';').next())
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+    if let Some(ref ct) = header_mime {
+        let allowed_header = (ct.starts_with("image/") && !ct.contains("svg"))
+            || ct == "application/octet-stream";
+        if !allowed_header {
+            return Err(format!("不支持的图片类型：{ct}"));
+        }
+    }
+
+    // 流式分块读取并强制按 15 MB 截断保护，杜绝超大响应 OOM
+    let mut raw_vec: Vec<u8> = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res.map_err(|e| format!("读取网络图片字节失败: {e}"))?;
+        if raw_vec.len().saturating_add(chunk.len()) > MAX_IMAGE_BYTES {
+            return Err("图片大小超过 15 MB 限制".to_string());
+        }
+        raw_vec.extend_from_slice(&chunk);
+    }
+    if raw_vec.is_empty() {
+        return Err("网络图片内容为空".to_string());
+    }
+
+    // 校验真实字节头魔数：缺 Content-Type 或 octet-stream 时由魔数定型；已声明 image/* 时阻止伪装文本/SVG 载荷
+    let sniffed = sniff_bitmap_image_mime(&raw_vec);
+    let content_type = match header_mime.as_deref() {
+        None | Some("application/octet-stream") => sniffed
+            .ok_or_else(|| "无法识别网络图片格式（已拒绝非位图内容）".to_string())?
+            .to_string(),
+        Some(ct) => {
+            if let Some(real_mime) = sniffed {
+                real_mime.to_string()
+            } else {
+                let prefix = String::from_utf8_lossy(&raw_vec[..raw_vec.len().min(64)])
+                    .trim_start()
+                    .to_lowercase();
+                if prefix.starts_with('<') {
+                    return Err("网络图片响应包含脚本或 XML 内容，已安全拦截".to_string());
+                }
+                ct.to_string()
+            }
+        }
+    };
+    Ok((raw_vec, content_type))
+}
+
+/// 异步将 Markdown 文档中的外部 HTTP(S) 图片流式下载并转存至本地工作区 `attachments/` 目录
+#[tauri::command]
+async fn localize_external_image_cmd(
+    url: String,
+    state: State<'_, AppRuntime>,
+) -> Result<StoredAttachmentMeta, String> {
+    let (raw_vec, content_type) = download_public_http_image_bytes(&url).await?;
+    let ext = match content_type.as_str() {
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "image/bmp" => "bmp",
+        _ => "png",
+    };
+    let file_name = format!("web-image-{}.{ext}", chrono::Utc::now().timestamp_millis());
+    let dir = current_data_dir(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        save_attachment_bytes(&dir, &file_name, &content_type, &raw_vec)
+    })
+    .await
+    .map_err(|e| format!("保存本地化图片失败: {e}"))?
+}
+
+/// 异步下载公开网络图片并直接交由系统原生离线 OCR 提取文字（绕过浏览器前端 CORS 限制）
+#[tauri::command]
+async fn ocr_external_image_url_cmd(url: String) -> Result<String, String> {
+    let (bytes, _) = download_public_http_image_bytes(&url).await?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let dyn_img = image::load_from_memory(&bytes)
+            .map_err(|e| format!("解析网络图片格式失败: {e}"))?;
+        let rgba = dyn_img.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        let prepared = prepare_image_for_ocr(rgba.into_raw(), w, h)?;
+        let res = run_ocr_on_prepared(&prepared, None)?;
+        Ok(res.full_text)
+    })
+    .await
+    .map_err(|e| format!("网络图片离线提字失败: {e}"))?
+}
+
+/// 异步对文档内任意图片二进制字节执行系统原生离线 OCR 文字提取（复用双端原生提字引擎）
+#[tauri::command]
+async fn ocr_image_bytes_cmd(
+    request: tauri::ipc::Request<'_>,
+) -> Result<String, String> {
+    const MAX_OCR_IMAGE_BYTES: usize = 25 * 1024 * 1024;
+    let bytes = extract_raw_ipc_bytes(&request)?;
+    if bytes.is_empty() {
+        return Err("图片数据为空".to_string());
+    }
+    if bytes.len() > MAX_OCR_IMAGE_BYTES {
+        return Err("图片体积过大（超过 25 MB 上限），无法执行离线提字".to_string());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let dyn_img = image::load_from_memory(&bytes)
+            .map_err(|e| format!("解析图片格式失败: {e}"))?;
+        let rgba = dyn_img.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        let prepared = prepare_image_for_ocr(rgba.into_raw(), w, h)?;
+        let res = run_ocr_on_prepared(&prepared, None)?;
+        Ok(res.full_text)
+    })
+    .await
+    .map_err(|e| format!("图片离线提字失败: {e}"))?
 }
 
 #[tauri::command]
@@ -2497,6 +2936,7 @@ pub fn run() {
             let dev_asset_fallback = default_dist_asset_loader();
             let app_for_shard = app.handle().clone();
             let app_for_docs = app.handle().clone();
+            let app_for_docs_links = app.handle().clone();
             let app_for_status = app.handle().clone();
 
             let mobile_state = MobileServerState::new(
@@ -2530,6 +2970,11 @@ pub fn run() {
                 }),
                 Arc::new(move || {
                     let _ = app_for_docs.emit_to("main", "workspace://docs-external-change", ());
+                }),
+                Arc::new(move |rewritten_paths: Vec<String>| {
+                    if !rewritten_paths.is_empty() {
+                        let _ = app_for_docs_links.emit("docs:links-rewritten", &rewritten_paths);
+                    }
                 }),
                 Arc::new(move |st| {
                     update_tray_mobile_status(&app_for_status, st.running);
@@ -2742,6 +3187,7 @@ pub fn run() {
             git_commit_and_push_cmd,
             list_docs_tree_cmd,
             read_doc_file_cmd,
+            read_doc_pdf_bytes_cmd,
             write_doc_file_cmd,
             create_doc_folder_cmd,
             rename_doc_entry_cmd,
@@ -2751,6 +3197,13 @@ pub fn run() {
             import_doc_paths_cmd,
             export_doc_file_cmd,
             export_doc_pdf_cmd,
+            export_doc_html_cmd,
+            export_doc_png_cmd,
+            list_doc_history_cmd,
+            read_doc_history_cmd,
+            localize_external_image_cmd,
+            ocr_external_image_url_cmd,
+            ocr_image_bytes_cmd,
             reveal_doc_entry_cmd,
             search_docs_cmd,
             get_mobile_server_status_cmd,

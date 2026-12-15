@@ -20,6 +20,7 @@ import {
   Link2,
   RefreshCw,
   RotateCcw,
+  Sparkles,
   StickyNote,
   Trash2,
   Upload,
@@ -42,6 +43,12 @@ import { detectMacProtectedDataDir, type MacProtectedFolder } from '@/domain/foc
 import { validateBackupPayload } from '@/domain/merge';
 import { getDict } from '@/i18n';
 import { defaultStickyShortcut, isMacPlatform, isTauriRuntime, storageApi } from '@/services/storage';
+import {
+  isStartupAnimationEnabled,
+  setStartupAnimationEnabled,
+  subscribeStartupAnimationPref,
+  triggerStartupSplashReplay,
+} from '@/services/startupSplash';
 import { APP_VERSION, REPO_URL, WEBSITE_URL, formatBytesMb } from '@/services/updater';
 import { useWorkbenchStore } from '@/store/workbenchStore';
 import { SegmentedControl } from '@/components/SegmentedControl';
@@ -420,6 +427,14 @@ export function SettingsView() {
       : macProtectedFolder
     : '';
 
+  const [startupAnimEnabled, setStartupAnimEnabledState] = useState<boolean>(() =>
+    isStartupAnimationEnabled(),
+  );
+
+  useEffect(() => {
+    return subscribeStartupAnimationPref(setStartupAnimEnabledState);
+  }, []);
+
   return (
     <div className="relative h-full flex flex-col overflow-hidden">
       {/* Scroll-Behind Frosted Header (Skeleton D) */}
@@ -504,6 +519,35 @@ export function SettingsView() {
                 { value: 'en', label: 'English' },
               ]}
             />
+          </div>
+
+          <div
+            className="flex items-center justify-between gap-4 pt-3.5"
+            style={{ borderTop: '1px solid var(--hairline-soft)' }}
+          >
+            <div>
+              <div className="text-[13.5px] font-medium">{t.startupAnimLabel}</div>
+              <div className="text-[12px]" style={{ color: 'var(--text-3)' }}>
+                {t.startupAnimDesc}
+              </div>
+            </div>
+            <div className="flex items-center gap-2.5 shrink-0">
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.currentTarget.blur();
+                  triggerStartupSplashReplay();
+                }}
+                className="ap-btn ap-btn-sm"
+              >
+                <Sparkles className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
+                {t.startupAnimPreviewBtn}
+              </button>
+              <ToggleSwitch
+                checked={startupAnimEnabled}
+                onToggle={() => setStartupAnimationEnabled(!startupAnimEnabled)}
+              />
+            </div>
           </div>
 
           <div

@@ -1,5 +1,6 @@
 use crate::storage::{atomic_write_text, SelfWriteTracker};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -78,6 +79,15 @@ pub struct PathsImportResult {
     pub skipped_count: usize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DocHistoryEntry {
+    pub id: String,
+    pub saved_at: u64,
+    pub byte_len: u64,
+    pub preview: String,
+}
+
 pub fn docs_root(data_dir: &Path) -> PathBuf {
     data_dir.join(DOCS_DIR_NAME)
 }
@@ -148,9 +158,24 @@ pub fn resolve_doc_dir_path(data_dir: &Path, rel_dir: &str) -> Result<(String, P
     resolve_doc_path(data_dir, stripped)
 }
 
+fn is_md_path(rel_path: &str) -> bool {
+    rel_path.to_lowercase().ends_with(".md")
+}
+
+fn is_pdf_path(rel_path: &str) -> bool {
+    rel_path.to_lowercase().ends_with(".pdf")
+}
+
 fn ensure_md_extension(rel_path: &str) -> Result<(), String> {
-    if !rel_path.to_lowercase().ends_with(".md") {
+    if !is_md_path(rel_path) {
         return Err("知识库文档仅支持 .md 格式文件".to_string());
+    }
+    Ok(())
+}
+
+fn ensure_pdf_extension(rel_path: &str) -> Result<(), String> {
+    if !is_pdf_path(rel_path) {
+        return Err("仅支持读取 .pdf 格式文件".to_string());
     }
     Ok(())
 }
@@ -179,7 +204,7 @@ fn walk_docs_dir(root: &Path, current: &Path, out: &mut Vec<DocEntry>) -> Result
             continue;
         };
         let is_dir = meta.is_dir();
-        if !is_dir && !name.to_lowercase().ends_with(".md") {
+        if !is_dir && !is_md_path(name) && !is_pdf_path(name) {
             continue;
         }
 
@@ -234,6 +259,13 @@ pub fn read_doc_file(data_dir: &Path, rel_path: &str) -> Result<DocFileContent, 
         content,
         updated_at,
     })
+}
+
+/// 安全读取知识库目录内的二进制 PDF 文件字节流，供前端按需预览渲染
+pub fn read_doc_pdf_bytes(data_dir: &Path, rel_path: &str) -> Result<Vec<u8>, String> {
+    let (norm, full) = resolve_doc_path(data_dir, rel_path)?;
+    ensure_pdf_extension(&norm)?;
+    fs::read(&full).map_err(|e| format!("读取 PDF 文件 {norm} 失败: {e}"))
 }
 
 pub fn write_doc_file(
@@ -362,12 +394,704 @@ fn fix_moved_docs_attachment_paths(
     }
 }
 
-pub fn rename_doc_entry(
+/// 对链接路径中的 UTF-8 百分号编码（如 `%20`、`%28`、`%29`）执行安全解码
+fn percent_decode_utf8(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex_str, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_string())
+}
+
+/// 对重算后的路径段中空格与括号进行最小安全编码，保持中文可读且兼容 Markdown 链接解析
+fn encode_md_link_segment(seg: &str) -> String {
+    let mut out = String::with_capacity(seg.len());
+    for ch in seg.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            ' ' => out.push_str("%20"),
+            '(' => out.push_str("%28"),
+            ')' => out.push_str("%29"),
+            '#' => out.push_str("%23"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// 拆分 Markdown 链接括号内的目标路径与可选标题（例如 `./a.md "说明"`）
+fn split_md_link_target_and_title(raw_inside: &str) -> (&str, Option<&str>) {
+    let trimmed = raw_inside.trim();
+    if trimmed.starts_with('<') {
+        if let Some(gt_idx) = trimmed.find('>') {
+            let target = &trimmed[1..gt_idx];
+            let tail = trimmed[gt_idx + 1..].trim();
+            if tail.is_empty() {
+                return (target, None);
+            }
+            return (target, Some(tail));
+        }
+    }
+    // 查找带空白分隔的引号标题部分（` "..."` 或 ` '...'`）
+    let bytes = trimmed.as_bytes();
+    for idx in 0..bytes.len() {
+        if (bytes[idx] == b' ' || bytes[idx] == b'\t') && idx + 1 < bytes.len() {
+            let rest = trimmed[idx..].trim_start();
+            if (rest.starts_with('"') && rest.ends_with('"') && rest.len() >= 2)
+                || (rest.starts_with('\'') && rest.ends_with('\'') && rest.len() >= 2)
+            {
+                return (trimmed[..idx].trim_end(), Some(rest));
+            }
+        }
+    }
+    (trimmed, None)
+}
+
+/// 将单篇文档所在目录与相对链接合并解析为 `<dataDir>/docs/` 内的规范相对路径（支持 `%20` 等 URL 编码）
+fn resolve_relative_md_target(from_doc_rel: &str, raw_path: &str) -> Option<String> {
+    let decoded = percent_decode_utf8(raw_path.trim()).replace('\\', "/");
+    let trimmed = decoded.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('#')
+        || trimmed.starts_with("//")
+        || trimmed.contains(':')
+    {
+        return None;
+    }
+    let lower = trimmed.to_lowercase();
+    if !lower.ends_with(".md") && !lower.ends_with(".pdf") {
+        return None;
+    }
+    let parent_dir = match from_doc_rel.rsplit_once('/') {
+        Some((p, _)) => p,
+        None => "",
+    };
+    let mut stack: Vec<&str> = if parent_dir.is_empty() {
+        Vec::new()
+    } else {
+        parent_dir.split('/').filter(|s| !s.is_empty()).collect()
+    };
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            stack.pop()?;
+        } else {
+            stack.push(seg);
+        }
+    }
+    if stack.is_empty() {
+        return None;
+    }
+    Some(stack.join("/"))
+}
+
+/// 根据源文档路径与目标文档路径计算便携相对 `.md` 路径（对空格与括号执行安全编码）
+fn compute_relative_md_path(from_doc_rel: &str, to_doc_rel: &str) -> String {
+    let from_dir: Vec<&str> = match from_doc_rel.rsplit_once('/') {
+        Some((p, _)) => p.split('/').filter(|s| !s.is_empty()).collect(),
+        None => Vec::new(),
+    };
+    let to_parts: Vec<&str> = to_doc_rel.split('/').filter(|s| !s.is_empty()).collect();
+    let mut common = 0usize;
+    while common < from_dir.len()
+        && common + 1 < to_parts.len()
+        && from_dir[common].eq_ignore_ascii_case(to_parts[common])
+    {
+        common += 1;
+    }
+    let up_count = from_dir.len().saturating_sub(common);
+    let mut rel_parts: Vec<String> = Vec::new();
+    if up_count == 0 {
+        rel_parts.push(".".to_string());
+    } else {
+        for _ in 0..up_count {
+            rel_parts.push("..".to_string());
+        }
+    }
+    for seg in &to_parts[common..] {
+        rel_parts.push(encode_md_link_segment(seg));
+    }
+    rel_parts.join("/")
+}
+
+/// 将旧文档或文件夹下的路径映射为新路径（兼容大小写不敏感文件系统；未命中则返回 None）
+fn map_renamed_doc_rel(
+    candidate: &str,
+    old_norm: &str,
+    new_norm: &str,
+    is_dir: bool,
+) -> Option<String> {
+    if !is_dir {
+        if candidate.to_lowercase() == old_norm.to_lowercase() {
+            return Some(new_norm.to_string());
+        }
+        return None;
+    }
+    let prefix = format!("{old_norm}/");
+    if let Some(rest) = candidate.strip_prefix(&prefix) {
+        return Some(format!("{new_norm}/{rest}"));
+    }
+    // 按 `/` 路径段大小写不敏感匹配，彻底避免 Unicode 变长大小写转换引发字节切片 panic
+    let old_segs: Vec<&str> = old_norm.split('/').collect();
+    let cand_segs: Vec<&str> = candidate.split('/').collect();
+    if cand_segs.len() > old_segs.len()
+        && old_segs
+            .iter()
+            .zip(cand_segs.iter())
+            .all(|(a, b)| a.to_lowercase() == b.to_lowercase())
+    {
+        let rest = cand_segs[old_segs.len()..].join("/");
+        return Some(format!("{new_norm}/{rest}"));
+    }
+    None
+}
+
+/// 查找 Markdown 链接 `](...)` 真正匹配的闭合右括号位置（支持 `<含空格路径>`、路径内成对括号如 `文档 (2).md` 及引号标题内括号）
+fn find_md_link_close_paren(slice: &str) -> Option<usize> {
+    let bytes = slice.as_bytes();
+    let mut idx = 0usize;
+    let mut paren_depth = 0usize;
+    let mut in_angle = false;
+    let mut quote_char: Option<u8> = None;
+
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if b == b'\\' && idx + 1 < bytes.len() {
+            idx += 2;
+            continue;
+        }
+        if let Some(q) = quote_char {
+            if b == q {
+                quote_char = None;
+            }
+            idx += 1;
+            continue;
+        }
+        if in_angle {
+            if b == b'>' {
+                in_angle = false;
+            }
+            idx += 1;
+            continue;
+        }
+        if idx == 0 && b == b'<' {
+            in_angle = true;
+            idx += 1;
+            continue;
+        }
+        if (b == b'"' || b == b'\'') && idx > 0 && (bytes[idx - 1] == b' ' || bytes[idx - 1] == b'\t') {
+            quote_char = Some(b);
+            idx += 1;
+            continue;
+        }
+        if b == b'(' {
+            paren_depth += 1;
+        } else if b == b')' {
+            if paren_depth == 0 {
+                return Some(idx);
+            }
+            paren_depth -= 1;
+        }
+        idx += 1;
+    }
+    None
+}
+
+/// 改写单篇文档中的相对 `.md` 链接（严格跳过围栏代码块与图片语法）
+fn rewrite_md_links_in_content(
+    content: &str,
+    old_self_rel: &str,
+    new_self_rel: &str,
+    old_norm: &str,
+    new_norm: &str,
+    is_dir: bool,
+) -> Option<String> {
+    let mut changed = false;
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut in_fence: Option<(char, usize)> = None;
+
+    for line in content.split('\n') {
+        let trimmed = line.trim_start();
+        if let Some((f_char, f_len)) = in_fence {
+            out_lines.push(line.to_string());
+            let marker_len = trimmed.chars().take_while(|c| *c == f_char).count();
+            if marker_len >= f_len && trimmed[marker_len..].trim().is_empty() {
+                in_fence = None;
+            }
+            continue;
+        }
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            let f_char = trimmed.chars().next().unwrap_or('`');
+            let f_len = trimmed.chars().take_while(|c| *c == f_char).count();
+            // 遵循 CommonMark 规范：反引号围栏 info 字符串不能再包含反引号，避免单行 ```code``` 误开未闭合围栏
+            let info_rest = &trimmed[f_len..];
+            if f_len >= 3 && !(f_char == '`' && info_rest.contains('`')) {
+                in_fence = Some((f_char, f_len));
+                out_lines.push(line.to_string());
+                continue;
+            }
+        }
+
+        let bytes = line.as_bytes();
+        let mut cursor = 0usize;
+        let mut rebuilt = String::with_capacity(line.len());
+        while cursor < bytes.len() {
+            // 严格跳过行内代码（支持单反引号与多反引号定界），防止误改代码示例中的 `[a](b.md)`
+            if bytes[cursor] == b'`' {
+                let mut tick_count = 0usize;
+                while cursor + tick_count < bytes.len() && bytes[cursor + tick_count] == b'`' {
+                    tick_count += 1;
+                }
+                let mut search = cursor + tick_count;
+                let mut found_end: Option<usize> = None;
+                while search < bytes.len() {
+                    if bytes[search] == b'`' {
+                        let mut close_ticks = 0usize;
+                        while search + close_ticks < bytes.len()
+                            && bytes[search + close_ticks] == b'`'
+                        {
+                            close_ticks += 1;
+                        }
+                        if close_ticks == tick_count {
+                            found_end = Some(search + close_ticks);
+                            break;
+                        }
+                        search += close_ticks;
+                        continue;
+                    }
+                    search += 1;
+                }
+                let next_pos = found_end.unwrap_or(cursor + tick_count);
+                rebuilt.push_str(&line[cursor..next_pos]);
+                cursor = next_pos;
+                continue;
+            }
+            if bytes[cursor] == b']' && cursor + 1 < bytes.len() && bytes[cursor + 1] == b'(' {
+                // 确认不是图片语法 `![...](...)`
+                let prefix_slice = &line[..cursor];
+                let is_img = prefix_slice
+                    .rfind('[')
+                    .map(|open_idx| open_idx > 0 && bytes[open_idx - 1] == b'!')
+                    .unwrap_or(false);
+                if !is_img {
+                    if let Some(close_rel) = find_md_link_close_paren(&line[cursor + 2..]) {
+                        let raw_inside = &line[cursor + 2..cursor + 2 + close_rel];
+                        let trimmed_inside = raw_inside.trim();
+                        let (inner_unwrapped, opt_title) =
+                            split_md_link_target_and_title(trimmed_inside);
+                        let (path_part, anchor_part) = match inner_unwrapped.find('#') {
+                            Some(idx) => (&inner_unwrapped[..idx], Some(&inner_unwrapped[idx..])),
+                            None => (inner_unwrapped, None),
+                        };
+                        if let Some(old_target) = resolve_relative_md_target(old_self_rel, path_part)
+                        {
+                            let mapped_target = map_renamed_doc_rel(
+                                &old_target,
+                                old_norm,
+                                new_norm,
+                                is_dir,
+                            );
+                            let old_self_parent =
+                                old_self_rel.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+                            let new_self_parent =
+                                new_self_rel.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+                            let self_dir_moved = old_self_parent != new_self_parent;
+
+                            // 仅当目标确实被重命名/移动或当前文档所在目录发生变更时才改写，绝不误改全库无关文档
+                            if mapped_target.is_some() || self_dir_moved {
+                                let new_target = mapped_target.unwrap_or(old_target);
+                                let mut next_href =
+                                    compute_relative_md_path(new_self_rel, &new_target);
+                                if let Some(anchor) = anchor_part {
+                                    next_href.push_str(anchor);
+                                }
+                                let formatted = match opt_title {
+                                    Some(t) => format!("{next_href} {t}"),
+                                    None => next_href,
+                                };
+                                if formatted != trimmed_inside {
+                                    changed = true;
+                                    rebuilt.push_str("](");
+                                    rebuilt.push_str(&formatted);
+                                    rebuilt.push(')');
+                                    cursor += 2 + close_rel + 1;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let ch = line[cursor..].chars().next().unwrap();
+            rebuilt.push(ch);
+            cursor += ch.len_utf8();
+        }
+        out_lines.push(rebuilt);
+    }
+
+    if !changed {
+        return None;
+    }
+    Some(out_lines.join("\n"))
+}
+
+/// 文档或文件夹重命名/移动后，扫描全知识库自动同步更新所有受影响的相对 `.md` 链接并返回被改写的文档路径列表
+fn rewrite_doc_relative_links_on_rename(
+    data_dir: &Path,
+    old_norm: &str,
+    new_norm: &str,
+    is_dir: bool,
+    tracker: &SelfWriteTracker,
+) -> Vec<String> {
+    let mut rewritten_paths: Vec<String> = Vec::new();
+    let Ok(entries) = list_docs_tree(data_dir) else {
+        return rewritten_paths;
+    };
+    let root = docs_root(data_dir);
+    let new_prefix = format!("{new_norm}/");
+
+    for entry in entries {
+        if entry.is_dir || !is_md_path(&entry.rel_path) {
+            continue;
+        }
+        let new_self_rel = entry.rel_path.clone();
+        // 反推该文件移动前的旧相对路径（用于重算自身内部指向外部未移动文档的相对路径）
+        let old_self_rel = if !is_dir && new_self_rel == new_norm {
+            old_norm.to_string()
+        } else if is_dir && new_self_rel.starts_with(&new_prefix) {
+            format!("{old_norm}/{}", &new_self_rel[new_prefix.len()..])
+        } else {
+            new_self_rel.clone()
+        };
+
+        let full = root.join(new_self_rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let Ok(content) = fs::read_to_string(&full) else {
+            continue;
+        };
+        if let Some(rewritten) = rewrite_md_links_in_content(
+            &content,
+            &old_self_rel,
+            &new_self_rel,
+            old_norm,
+            new_norm,
+            is_dir,
+        ) {
+            tracker.record(&full);
+            if atomic_write_text(&full, &rewritten).is_ok() {
+                rewritten_paths.push(new_self_rel);
+            }
+            tracker.record(&full);
+        }
+    }
+    rewritten_paths
+}
+
+/// 生成单篇文档在本机物理隔离缓存目录下的历史快照目录路径
+fn doc_history_bucket_dir(cache_dir: &Path, data_dir: &Path, rel_path: &str) -> PathBuf {
+    let mut hasher = Sha256::new();
+    hasher.update(data_dir.to_string_lossy().as_bytes());
+    hasher.update(b"::");
+    hasher.update(rel_path.as_bytes());
+    let digest = format!("{:x}", hasher.finalize());
+    cache_dir.join("doc-history").join(&digest[..24])
+}
+
+/// 在写入文档后自动记录单篇轻量本地历史快照（30 秒内微小改动合并、同内容哈希去重、单篇最多保留 20 份）
+pub fn record_doc_history_snapshot(
+    cache_dir: &Path,
+    data_dir: &Path,
+    rel_path: &str,
+    content: &str,
+) {
+    record_doc_history_snapshot_with_options(cache_dir, data_dir, rel_path, content, false);
+}
+
+/// 带受保护快照开关的本地历史快照写入（`force_snapshot` 为 `true` 时写入 `_keep` 保护标记并跳过 30 秒微小改动合并）
+pub fn record_doc_history_snapshot_with_options(
+    cache_dir: &Path,
+    data_dir: &Path,
+    rel_path: &str,
+    content: &str,
+    force_snapshot: bool,
+) {
+    const MAX_HISTORY_PER_DOC: usize = 20;
+    const COALESCE_WINDOW_MS: u64 = 30_000;
+    const MAX_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
+
+    if content.is_empty() || content.len() > MAX_SNAPSHOT_BYTES {
+        return;
+    }
+    let bucket = doc_history_bucket_dir(cache_dir, data_dir, rel_path);
+    if fs::create_dir_all(&bucket).is_err() {
+        return;
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(content.as_bytes());
+    let short_hash = format!("{:x}", hasher.finalize())[..8].to_string();
+    let now_ms = system_time_ms(SystemTime::now());
+
+    let mut existing: Vec<(u64, String, PathBuf, u64)> = Vec::new();
+    if let Ok(rd) = fs::read_dir(&bucket) {
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.ends_with(".md") {
+                continue;
+            }
+            let stem = name.trim_end_matches(".md");
+            let Some((ts_str, hash_part)) = stem.split_once('_') else {
+                continue;
+            };
+            if let Ok(ts) = ts_str.parse::<u64>() {
+                let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                existing.push((ts, hash_part.to_string(), path, len));
+            }
+        }
+    }
+    existing.sort_by_key(|item| item.0);
+
+    if let Some((last_ts, last_hash, last_path, last_len)) = existing.last() {
+        let last_hash_base = last_hash.split('_').next().unwrap_or(last_hash.as_str());
+        let last_protected = last_hash.ends_with("_keep");
+        if last_hash_base == short_hash.as_str() {
+            // 若本次请求强制保留快照而上一份未打保护标记，原地补标 `_keep` 防止后续 30 秒自动保存将其误合并
+            if force_snapshot && !last_protected {
+                let protected_dest = bucket.join(format!("{last_ts}_{short_hash}_keep.md"));
+                let _ = fs::rename(last_path, protected_dest);
+            }
+            return;
+        }
+        let len_diff = last_len.abs_diff(content.len() as u64);
+        if !force_snapshot
+            && !last_protected
+            && now_ms.saturating_sub(*last_ts) < COALESCE_WINDOW_MS
+            && len_diff < 40
+        {
+            let _ = fs::remove_file(last_path);
+            existing.pop();
+        }
+    }
+
+    let file_name = if force_snapshot {
+        format!("{now_ms}_{short_hash}_keep.md")
+    } else {
+        format!("{now_ms}_{short_hash}.md")
+    };
+    let dest = bucket.join(&file_name);
+    let _ = atomic_write_text(&dest, content);
+
+    // 超出单篇上限 20 份时删除最旧历史
+    while existing.len() + 1 > MAX_HISTORY_PER_DOC {
+        let oldest = existing.remove(0);
+        let _ = fs::remove_file(oldest.2);
+    }
+
+    // 约束全库本地历史缓存总桶数与总字节上限，避免长期使用占用过多本机磁盘
+    prune_doc_history_global_cache(cache_dir);
+}
+
+/// 约束 `<app_cache_dir>/doc-history/` 全局体积上限（最多 200 个文档桶且总容量 <= 64 MB）
+fn prune_doc_history_global_cache(cache_dir: &Path) {
+    const MAX_HISTORY_BUCKETS: usize = 200;
+    const MAX_TOTAL_HISTORY_BYTES: u64 = 64 * 1024 * 1024;
+
+    let root = cache_dir.join("doc-history");
+    let Ok(rd) = fs::read_dir(&root) else {
+        return;
+    };
+    let mut buckets: Vec<(u64, u64, PathBuf)> = Vec::new();
+    let mut total_bytes: u64 = 0;
+
+    for entry in rd.flatten() {
+        let dir_path = entry.path();
+        if !dir_path.is_dir() {
+            continue;
+        }
+        let mut dir_bytes: u64 = 0;
+        let mut latest_mtime: u64 = 0;
+        if let Ok(sub_rd) = fs::read_dir(&dir_path) {
+            for sub in sub_rd.flatten() {
+                if let Ok(meta) = sub.metadata() {
+                    if meta.is_file() {
+                        dir_bytes = dir_bytes.saturating_add(meta.len());
+                        if let Ok(mt) = meta.modified() {
+                            latest_mtime = latest_mtime.max(system_time_ms(mt));
+                        }
+                    }
+                }
+            }
+        }
+        total_bytes = total_bytes.saturating_add(dir_bytes);
+        buckets.push((latest_mtime, dir_bytes, dir_path));
+    }
+
+    if buckets.len() <= MAX_HISTORY_BUCKETS && total_bytes <= MAX_TOTAL_HISTORY_BYTES {
+        return;
+    }
+    buckets.sort_by_key(|item| item.0);
+    let mut remaining = buckets.len();
+    for (_mtime, dir_bytes, dir_path) in buckets {
+        if remaining <= MAX_HISTORY_BUCKETS && total_bytes <= MAX_TOTAL_HISTORY_BYTES {
+            break;
+        }
+        if fs::remove_dir_all(&dir_path).is_ok() {
+            remaining = remaining.saturating_sub(1);
+            total_bytes = total_bytes.saturating_sub(dir_bytes);
+        }
+    }
+}
+
+/// 文档或文件夹重命名/移动后，同步迁移对应单篇历史快照桶，防止改名导致历史记录丢失
+pub fn migrate_doc_history_on_rename(
+    cache_dir: &Path,
+    data_dir: &Path,
+    old_rel_path: &str,
+    new_rel_path: &str,
+    moved_docs_new_rels: &[String],
+) {
+    let Ok((old_norm, _)) = resolve_doc_path(data_dir, old_rel_path) else {
+        return;
+    };
+    let Ok((new_norm, _)) = resolve_doc_path(data_dir, new_rel_path) else {
+        return;
+    };
+    if old_norm == new_norm {
+        return;
+    }
+
+    let move_bucket = |old_doc: &str, new_doc: &str| {
+        let src_dir = doc_history_bucket_dir(cache_dir, data_dir, old_doc);
+        if !src_dir.is_dir() {
+            return;
+        }
+        let dst_dir = doc_history_bucket_dir(cache_dir, data_dir, new_doc);
+        if src_dir == dst_dir {
+            return;
+        }
+        if dst_dir.exists() {
+            let _ = fs::remove_dir_all(&dst_dir);
+        }
+        let _ = fs::rename(&src_dir, &dst_dir);
+    };
+
+    if moved_docs_new_rels.is_empty() {
+        move_bucket(&old_norm, &new_norm);
+        return;
+    }
+    let new_prefix = format!("{new_norm}/");
+    for new_doc in moved_docs_new_rels {
+        if new_doc == &new_norm {
+            move_bucket(&old_norm, new_doc);
+        } else if let Some(rest) = new_doc.strip_prefix(&new_prefix) {
+            let old_doc = format!("{old_norm}/{rest}");
+            move_bucket(&old_doc, new_doc);
+        }
+    }
+}
+
+/// 列出单篇文档的全部本地历史快照元数据（按保存时间倒序）
+pub fn list_doc_history(
+    cache_dir: &Path,
+    data_dir: &Path,
+    rel_path: &str,
+) -> Result<Vec<DocHistoryEntry>, String> {
+    let (norm, _) = resolve_doc_path(data_dir, rel_path)?;
+    let bucket = doc_history_bucket_dir(cache_dir, data_dir, &norm);
+    if !bucket.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut items: Vec<DocHistoryEntry> = Vec::new();
+    let rd = fs::read_dir(&bucket).map_err(|e| format!("读取历史快照目录失败: {e}"))?;
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.ends_with(".md") {
+            continue;
+        }
+        let stem = name.trim_end_matches(".md");
+        let Some((ts_str, _)) = stem.split_once('_') else {
+            continue;
+        };
+        let Ok(saved_at) = ts_str.parse::<u64>() else {
+            continue;
+        };
+        let byte_len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        let preview = fs::read_to_string(&path)
+            .ok()
+            .and_then(|txt| {
+                txt.lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty() && *l != "---")
+                    .map(|l| l.chars().take(72).collect::<String>())
+            })
+            .unwrap_or_default();
+        items.push(DocHistoryEntry {
+            id: name.to_string(),
+            saved_at,
+            byte_len,
+            preview,
+        });
+    }
+    items.sort_by(|a, b| b.saved_at.cmp(&a.saved_at));
+    Ok(items)
+}
+
+/// 读取单篇文档指定历史快照的完整 Markdown 原文（严格防路径穿越校验）
+pub fn read_doc_history_snapshot(
+    cache_dir: &Path,
+    data_dir: &Path,
+    rel_path: &str,
+    snapshot_id: &str,
+) -> Result<String, String> {
+    let (norm, _) = resolve_doc_path(data_dir, rel_path)?;
+    let clean_id = snapshot_id.trim();
+    if clean_id.is_empty()
+        || !clean_id.ends_with(".md")
+        || clean_id.contains('/')
+        || clean_id.contains('\\')
+        || clean_id.contains("..")
+        || !clean_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-')
+    {
+        return Err("无效的历史快照标识".to_string());
+    }
+    let path = doc_history_bucket_dir(cache_dir, data_dir, &norm).join(clean_id);
+    fs::read_to_string(&path).map_err(|e| format!("读取历史快照失败: {e}"))
+}
+
+/// 重命名/移动文档或文件夹，同时返回新路径及被自动同步改链的文档路径集合
+pub fn rename_doc_entry_with_rewrites(
     data_dir: &Path,
     old_rel_path: &str,
     new_rel_path: &str,
     tracker: &SelfWriteTracker,
-) -> Result<String, String> {
+) -> Result<(String, Vec<String>), String> {
     let (old_norm, old_full) = resolve_doc_path(data_dir, old_rel_path)?;
     let (new_norm, new_full) = resolve_doc_path(data_dir, new_rel_path)?;
 
@@ -375,15 +1099,20 @@ pub fn rename_doc_entry(
         return Err(format!("源文件或文件夹不存在：{old_norm}"));
     }
     if old_norm == new_norm {
-        return Ok(new_norm);
+        return Ok((new_norm, Vec::new()));
     }
-    if old_full.is_file() {
-        ensure_md_extension(&new_norm)?;
+    let is_dir = old_full.is_dir();
+    if !is_dir {
+        if is_pdf_path(&old_norm) {
+            ensure_pdf_extension(&new_norm)?;
+        } else {
+            ensure_md_extension(&new_norm)?;
+        }
     }
     let old_lower = old_norm.to_lowercase();
     let new_lower = new_norm.to_lowercase();
     // 兼容 macOS/Windows 大小写不敏感文件系统，按小写前缀校验禁止文件夹移入自身子目录
-    if old_full.is_dir()
+    if is_dir
         && (new_norm == old_norm
             || new_norm.starts_with(&format!("{old_norm}/"))
             || new_lower.starts_with(&format!("{old_lower}/")))
@@ -427,7 +1156,11 @@ pub fn rename_doc_entry(
         fix_moved_docs_attachment_paths(&docs_root(data_dir), &new_full, tracker);
     }
 
-    Ok(new_norm)
+    // 同步自动修正全知识库内指向被移动/重命名文档的相对 `.md` 链接
+    let rewritten_paths =
+        rewrite_doc_relative_links_on_rename(data_dir, &old_norm, &new_norm, is_dir, tracker);
+
+    Ok((new_norm, rewritten_paths))
 }
 
 pub fn delete_doc_entry(
@@ -461,11 +1194,15 @@ pub fn import_md_file_into_dir(
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| "无法识别导入文件名".to_string())?;
-    let stem = if let Some(s) = raw_name.strip_suffix(".md").or_else(|| raw_name.strip_suffix(".MD")) {
+    let raw_lower = raw_name.to_lowercase();
+    let is_pdf_source = raw_lower.ends_with(".pdf");
+    let stem = if is_pdf_source {
+        &raw_name[..raw_name.len() - ".pdf".len()]
+    } else if let Some(s) = raw_name.strip_suffix(".md").or_else(|| raw_name.strip_suffix(".MD")) {
         s
-    } else if raw_name.to_lowercase().ends_with(".markdown") {
+    } else if raw_lower.ends_with(".markdown") {
         &raw_name[..raw_name.len() - ".markdown".len()]
-    } else if raw_name.to_lowercase().ends_with(".md") {
+    } else if raw_lower.ends_with(".md") {
         &raw_name[..raw_name.len() - ".md".len()]
     } else {
         raw_name
@@ -496,10 +1233,11 @@ pub fn import_md_file_into_dir(
     let (dir_norm, dir_full) = resolve_doc_dir_path(data_dir, target_dir_rel)?;
     fs::create_dir_all(&dir_full).map_err(|e| format!("创建目标目录失败: {e}"))?;
 
-    let mut candidate_name = format!("{base_stem}.md");
+    let target_ext = if is_pdf_source { "pdf" } else { "md" };
+    let mut candidate_name = format!("{base_stem}.{target_ext}");
     let mut counter = 1usize;
     while dir_full.join(&candidate_name).exists() {
-        candidate_name = format!("{base_stem}-{counter}.md");
+        candidate_name = format!("{base_stem}-{counter}.{target_ext}");
         counter += 1;
     }
 
@@ -508,6 +1246,22 @@ pub fn import_md_file_into_dir(
     } else {
         format!("{dir_norm}/{candidate_name}")
     };
+    if is_pdf_source {
+        let dest_full = dir_full.join(&candidate_name);
+        tracker.record(&dest_full);
+        fs::copy(source, &dest_full)
+            .map_err(|e| format!("导入 PDF 文件 {} 失败: {e}", source.display()))?;
+        tracker.record(&dest_full);
+        let size = fs::metadata(&dest_full).map(|m| m.len()).unwrap_or(0);
+        let updated_at = file_updated_ms(&dest_full);
+        return Ok(DocEntry {
+            rel_path,
+            name: candidate_name,
+            is_dir: false,
+            updated_at,
+            size,
+        });
+    }
     let content = fs::read_to_string(source)
         .map_err(|e| format!("读取导入文件 {} 失败（仅支持 UTF-8 文本）: {e}", source.display()))?;
     let saved = write_doc_file(data_dir, &rel_path, &content, tracker)?;
@@ -591,7 +1345,7 @@ fn collect_md_files_recursive(
                 continue;
             }
             let lower = name.to_lowercase();
-            if lower.ends_with(".md") || lower.ends_with(".markdown") {
+            if lower.ends_with(".md") || lower.ends_with(".markdown") || lower.ends_with(".pdf") {
                 out_files.push((rel_dirs.clone(), path));
             } else {
                 *skipped_count += 1;
@@ -707,15 +1461,17 @@ pub fn import_doc_paths_into_dir(
             }
             imported_docs.extend(res.imported_docs);
         } else if src.is_file() {
-            let is_md = src
+            let is_supported = src
                 .file_name()
                 .and_then(|n| n.to_str())
                 .map(|n| {
                     let lower = n.to_lowercase();
-                    lower.ends_with(".md") || lower.ends_with(".markdown")
+                    lower.ends_with(".md")
+                        || lower.ends_with(".markdown")
+                        || lower.ends_with(".pdf")
                 })
                 .unwrap_or(false);
-            if !is_md {
+            if !is_supported {
                 skipped_count += 1;
                 continue;
             }
@@ -741,6 +1497,8 @@ fn lowercase_doc_stem(name: &str) -> String {
     if let Some(stem) = lower.strip_suffix(".markdown") {
         stem.to_string()
     } else if let Some(stem) = lower.strip_suffix(".md") {
+        stem.to_string()
+    } else if let Some(stem) = lower.strip_suffix(".pdf") {
         stem.to_string()
     } else {
         lower
@@ -796,7 +1554,7 @@ pub fn search_docs(data_dir: &Path, raw_query: &str, limit: usize) -> Result<Vec
         let mut refreshed: Vec<(String, CachedDocIndexEntry)> = Vec::with_capacity(stale_entries.len());
         for entry in stale_entries {
             let full = root.join(entry.rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
-            let content = if entry.size <= MAX_INDEXED_DOC_BYTES {
+            let content = if is_md_path(&entry.rel_path) && entry.size <= MAX_INDEXED_DOC_BYTES {
                 fs::read_to_string(&full).unwrap_or_default()
             } else {
                 String::new()
@@ -992,7 +1750,7 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].rel_path, "工作/方案/架构设计.md");
 
-        let moved = rename_doc_entry(
+        let (moved, _) = rename_doc_entry_with_rewrites(
             &dir,
             "工作/方案/架构设计.md",
             "工作/架构设计-v2.md",
@@ -1003,7 +1761,7 @@ mod tests {
         assert!(read_doc_file(&dir, "工作/架构设计-v2.md").is_ok());
 
         // Cannot move folder into itself
-        assert!(rename_doc_entry(&dir, "工作", "工作/子目录", &tracker).is_err());
+        assert!(rename_doc_entry_with_rewrites(&dir, "工作", "工作/子目录", &tracker).is_err());
 
         delete_doc_entry(&dir, "工作", &tracker).unwrap();
         assert!(list_docs_tree(&dir).unwrap().is_empty());

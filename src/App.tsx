@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, type ReactNode } from 'react';
+import { lazy, Suspense, useEffect, useState, type ReactNode } from 'react';
 import { AlertTriangle, X } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import type { ViewKey } from '@/domain/types';
@@ -9,6 +9,7 @@ import { ToastHost } from '@/components/Dialogs';
 import { AUTO_UPDATE_INTERVAL_MS } from '@/services/updater';
 import { isTauriRuntime, storageApi } from '@/services/storage';
 import { getDemoQueryParams, isWebsiteDemoMode } from '@/services/demoMode';
+import { markWorkbenchReady, saveBootVisualSnapshot } from '@/services/startupSplash';
 import { hasOpenDialog, isImeComposing } from '@/hooks/useDialogA11y';
 import { TasksView } from '@/views/TasksView';
 import '@/styles/global.css';
@@ -145,13 +146,27 @@ export function App() {
     })),
   );
 
+  const [showSlowLoadingHint, setShowSlowLoadingHint] = useState(false);
+
   // Initialize workspace & listeners
   useEffect(() => {
     void init();
   }, [init]);
 
+  // 当用户关闭或跳过开场动画且磁盘初始化异常偏慢（> 600ms）时，柔和展示加载提示避免界面显空
+  useEffect(() => {
+    if (ready) {
+      setShowSlowLoadingHint(false);
+      return;
+    }
+    const timer = setTimeout(() => setShowSlowLoadingHint(true), 600);
+    return () => clearTimeout(timer);
+  }, [ready]);
+
   // Apply Light / Dark / System theme + Accent color to document root
   useEffect(() => {
+    // 配置尚未从磁盘载入前保留 index.html 首帧预还原的主题与强调色，杜绝深色用户闪回默认浅色
+    if (!ready && !isWebsiteDemoMode()) return;
     const root = document.documentElement;
     const mq = window.matchMedia('(prefers-color-scheme: dark)');
 
@@ -166,9 +181,27 @@ export function App() {
     };
 
     apply();
+    if (ready && !isWebsiteDemoMode()) {
+      saveBootVisualSnapshot({ theme, accent, lang });
+    }
     mq.addEventListener('change', apply);
     return () => mq.removeEventListener('change', apply);
-  }, [theme, accent, lang]);
+  }, [ready, theme, accent, lang]);
+
+  // 主工作台首帧提交完成后通知开场动画可以触发中心破界展开，避免揭幕瞬间露出空白壳
+  useEffect(() => {
+    if (!ready) return;
+    let raf2 = 0;
+    const raf1 = requestAnimationFrame(() => {
+      raf2 = requestAnimationFrame(() => {
+        markWorkbenchReady();
+      });
+    });
+    return () => {
+      cancelAnimationFrame(raf1);
+      cancelAnimationFrame(raf2);
+    };
+  }, [ready]);
 
   // Flush writes on hide/unload and verify external changes + stale update checks on focus
   useEffect(() => {
@@ -375,6 +408,7 @@ export function App() {
         updateModalOpen;
       const lower = e.key.toLowerCase();
       if (lower === 'k') {
+        if (e.defaultPrevented) return;
         if (modalBlocking && !commandPaletteOpen) return;
         e.preventDefault();
         setCommandPaletteOpen(!commandPaletteOpen);
@@ -388,6 +422,12 @@ export function App() {
       }
       const num = Number(e.key);
       if (num >= 1 && num <= VIEW_SHORTCUTS.length) {
+        if (e.defaultPrevented) return;
+        // 正文编辑器（所见即所得 / CodeMirror 源码）聚焦时，将 Cmd/Ctrl+1..6 让位给标题层级快捷键
+        const activeTarget = e.target as HTMLElement | null;
+        if (activeTarget?.closest('.ProseMirror, .cm-editor')) {
+          return;
+        }
         e.preventDefault();
         setView(VIEW_SHORTCUTS[num - 1]);
       }
@@ -410,20 +450,29 @@ export function App() {
     return (
       <div
         data-tauri-drag-region="deep"
-        className="h-full flex items-center justify-center text-[13px] select-none"
+        className="h-full w-full flex items-center justify-center select-none"
         style={{
           backgroundColor: 'var(--bg-canvas)',
           backgroundImage: 'var(--bg-canvas-glow)',
-          color: 'var(--text-3)',
         }}
       >
-        Loading Anchor…
+        {showSlowLoadingHint && (
+          <div
+            className="px-3.5 py-1.5 rounded-full text-[12px]"
+            style={{ background: 'var(--bg-subtle)', color: 'var(--text-3)' }}
+          >
+            {lang === 'en' || document.documentElement.lang === 'en'
+              ? 'Loading workspace…'
+              : '正在载入工作区…'}
+          </div>
+        )}
       </div>
     );
   }
 
   return (
     <div
+      id="anchor-app-shell"
       className="h-full w-full flex overflow-hidden"
       style={{
         backgroundColor: 'var(--bg-canvas)',

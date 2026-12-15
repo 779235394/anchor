@@ -23,10 +23,13 @@ import {
 import type { Lang } from '@/domain/types';
 import {
   ensureMdFileName,
+  extractToc,
   getBaseName,
   getParentRelPath,
   joinDocRelPath,
+  matchHeadingByAnchor,
   normalizeDocRelPath,
+  resolveDocRelativeLink,
   sanitizeEntryName,
   stripMdExtension,
   type DocEntry,
@@ -237,6 +240,7 @@ export function MobileKnowledgeTab({
       setEditTab('source');
       setConflictDiskDoc(null);
     } catch (err) {
+      pendingAnchorRef.current = null;
       onToast(err instanceof Error ? err.message : String(err), 'err');
     } finally {
       setLoadingDoc(false);
@@ -293,12 +297,144 @@ export function MobileKnowledgeTab({
     }));
   }, [currentDir]);
 
+  const readProseRef = useRef<HTMLDivElement | null>(null);
+  const pendingAnchorRef = useRef<string | null>(null);
+  const [mobileThemeEpoch, setMobileThemeEpoch] = useState(0);
+
+  // 监听移动端根节点 data-theme 明暗切换，自动重绘 Mermaid 矢量图
+  useEffect(() => {
+    if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return;
+    const obs = new MutationObserver(() => {
+      setMobileThemeEpoch((n) => n + 1);
+    });
+    obs.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['data-theme'],
+    });
+    return () => obs.disconnect();
+  }, []);
+
   const renderedReadHtml = useMemo(() => {
     if (!activeDoc) return '';
     return markdownToHtml(editing ? draftContent : activeDoc.content, {
+      addHeadingIds: true,
+      allowInternalLinks: true,
+      renderImageCaptions: true,
+      lang,
       resolveImageSrc: (src) => attachmentRelPathToMobileUrl(src) ?? src,
     });
-  }, [activeDoc, editing, draftContent]);
+  }, [activeDoc, editing, draftContent, lang]);
+
+  // 跨文档带 `#章节锚点` 跳转加载完成后自动定位至对应标题
+  useEffect(() => {
+    const anchor = pendingAnchorRef.current;
+    if (!anchor || !activeDoc || !renderedReadHtml) return;
+    pendingAnchorRef.current = null;
+    const toc = extractToc(editing ? draftContent : activeDoc.content);
+    const hit = matchHeadingByAnchor(toc, anchor);
+    const targetId = hit ? hit.item.id : anchor;
+    const timer = setTimeout(() => {
+      const el = readProseRef.current?.querySelector<HTMLElement>(`#${CSS.escape(targetId)}`);
+      el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 100);
+    return () => clearTimeout(timer);
+  }, [activeDoc, draftContent, editing, renderedReadHtml]);
+
+  // 移动端按需异步增强：表格列对齐、代码语法高亮、KaTeX 公式与 Mermaid 图表（零增加移动端首屏体积）
+  useEffect(() => {
+    const root = readProseRef.current;
+    if (!root || !renderedReadHtml) return;
+    let cancelled = false;
+    const cleanups: Array<() => void> = [];
+
+    const wrappers = Array.from(root.querySelectorAll('.tableWrapper[data-col-align]'));
+    for (const wrap of wrappers) {
+      const aligns = (wrap.getAttribute('data-col-align') || '').split(',');
+      for (const row of Array.from(wrap.querySelectorAll('tr'))) {
+        const cells = Array.from(row.children) as HTMLElement[];
+        cells.forEach((cell, idx) => {
+          const a = aligns[idx]?.trim();
+          if (a === 'left' || a === 'center' || a === 'right') cell.style.textAlign = a;
+        });
+      }
+    }
+
+    const codeNodes = Array.from(root.querySelectorAll<HTMLElement>('pre > code'));
+    const mermaidNodes: HTMLElement[] = [];
+    const highlightNodes: Array<{ el: HTMLElement; lang: string; raw: string }> = [];
+    for (const el of codeNodes) {
+      const langClass = el.className.match(/language-([^\s]+)/)?.[1] || '';
+      if (langClass.toLowerCase() === 'mermaid') {
+        mermaidNodes.push(el);
+      } else if (langClass) {
+        highlightNodes.push({ el, lang: langClass, raw: el.textContent || '' });
+      }
+    }
+
+    if (highlightNodes.length > 0) {
+      void import('@/services/codeHighlight').then(
+        async ({ ensureCodeLanguageLoaded, highlightCodeToHtml }) => {
+          // 直接按 DOM 实际提取的语种列表并发按需加载，覆盖列表缩进与引用内嵌套代码块
+          const uniqueLangs = Array.from(new Set(highlightNodes.map((item) => item.lang)));
+          await Promise.all(uniqueLangs.map((langId) => ensureCodeLanguageLoaded(langId)));
+          if (cancelled) return;
+          for (const item of highlightNodes) {
+            item.el.innerHTML = highlightCodeToHtml(item.raw, item.lang);
+          }
+        },
+      );
+    }
+
+    if (mermaidNodes.length > 0) {
+      void import('@/services/mermaidRender').then(
+        async ({ renderMermaidToSvg, resolveCurrentThemeMode }) => {
+          const theme = resolveCurrentThemeMode();
+          for (const el of mermaidNodes) {
+            if (cancelled) return;
+            const pre = el.parentElement;
+            if (!pre || !pre.parentNode) continue;
+            const raw = el.textContent || '';
+            const res = await renderMermaidToSvg(raw, theme);
+            if (!cancelled && res.svg && pre.parentNode) {
+              const box = document.createElement('div');
+              box.className = 'ap-mermaid-stage';
+              box.innerHTML = res.svg;
+              pre.parentNode.insertBefore(box, pre);
+              pre.style.display = 'none';
+              cleanups.push(() => {
+                box.remove();
+                pre.style.display = '';
+              });
+            }
+          }
+        },
+      );
+    }
+
+    const mathBlocks = Array.from(root.querySelectorAll<HTMLElement>('[data-type="mathBlock"]'));
+    const mathInlines = Array.from(root.querySelectorAll<HTMLElement>('[data-type="mathInline"]'));
+    if (mathBlocks.length > 0 || mathInlines.length > 0) {
+      void import('@/services/mathRender').then(async ({ renderMathToHtml }) => {
+        for (const el of mathBlocks) {
+          if (cancelled) return;
+          const latex = el.getAttribute('data-latex') || '';
+          const res = await renderMathToHtml(latex, true);
+          if (!cancelled && res.html) el.innerHTML = res.html;
+        }
+        for (const el of mathInlines) {
+          if (cancelled) return;
+          const latex = el.getAttribute('data-latex') || '';
+          const res = await renderMathToHtml(latex, false);
+          if (!cancelled && res.html) el.innerHTML = res.html;
+        }
+      });
+    }
+
+    return () => {
+      cancelled = true;
+      cleanups.forEach((fn) => fn());
+    };
+  }, [renderedReadHtml, mobileThemeEpoch, activeDoc, editing, editTab, draftContent]);
 
   const handleSaveDoc = async (force = false) => {
     if (!activeDoc) return;
@@ -333,6 +469,56 @@ export function MobileKnowledgeTab({
   const handleReadAreaClick = async (e: React.MouseEvent<HTMLDivElement>) => {
     const target = e.target as HTMLElement | null;
     if (!target) return;
+
+    const anchor = target.closest('a') as HTMLAnchorElement | null;
+    if (anchor) {
+      const docLink = anchor.getAttribute('data-doc-link');
+      const rawHref = anchor.getAttribute('href') || '';
+      if (docLink || rawHref.startsWith('#')) {
+        e.preventDefault();
+        const targetHref = docLink || rawHref;
+        if (targetHref.startsWith('#')) {
+          let anchorText = targetHref.slice(1);
+          try {
+            anchorText = decodeURIComponent(anchorText);
+          } catch {
+            // 保留原始锚点文本
+          }
+          let targetId = anchorText;
+          if (activeDoc && !anchorText.startsWith('fn-') && !anchorText.startsWith('fnref-')) {
+            const toc = extractToc(editing ? draftContent : activeDoc.content);
+            const hit = matchHeadingByAnchor(toc, anchorText);
+            if (hit) targetId = hit.item.id;
+          }
+          const el = readProseRef.current?.querySelector(
+            `#${CSS.escape(targetId)}`,
+          ) as HTMLElement | null;
+          el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          return;
+        }
+        if (activeDoc) {
+          const resolved = resolveDocRelativeLink(activeDoc.relPath, targetHref);
+          if (resolved?.targetDocRelPath) {
+            if (resolved.anchor) {
+              pendingAnchorRef.current = resolved.anchor;
+            }
+            if (resolved.targetDocRelPath === activeDoc.relPath && resolved.anchor) {
+              const toc = extractToc(editing ? draftContent : activeDoc.content);
+              const hit = matchHeadingByAnchor(toc, resolved.anchor);
+              const targetId = hit ? hit.item.id : resolved.anchor;
+              pendingAnchorRef.current = null;
+              const el = readProseRef.current?.querySelector(
+                `#${CSS.escape(targetId)}`,
+              ) as HTMLElement | null;
+              el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+              return;
+            }
+            await openDocument(resolved.targetDocRelPath);
+            return;
+          }
+        }
+      }
+    }
 
     if (target.tagName === 'IMG') {
       const src = (target as HTMLImageElement).getAttribute('src');
@@ -882,6 +1068,7 @@ export function MobileKnowledgeTab({
         ) : (
           <div className="flex-1 overflow-y-auto m-scroll px-4 py-4 pb-24">
             <div
+              ref={readProseRef}
               className="m-md-prose"
               onClick={(e) => void handleReadAreaClick(e)}
               dangerouslySetInnerHTML={{ __html: renderedReadHtml }}
@@ -987,21 +1174,30 @@ export function MobileKnowledgeTab({
 
       {/* Tree / Search List */}
       <div className="flex-1 overflow-y-auto m-scroll px-4 pb-24 space-y-2">
-        {loadingDoc ? (
-          <div className="py-16 flex items-center justify-center">
-            <Loader2 className="w-6 h-6 animate-spin" style={{ color: 'var(--accent)' }} />
-          </div>
-        ) : searchHits !== null ? (
-          searching ? (
-            <div className="py-12 text-center text-[13px]" style={{ color: 'var(--text-3)' }}>
-              {zh ? '搜索中…' : 'Searching…'}
-            </div>
-          ) : searchHits.length === 0 ? (
-            <div className="py-12 text-center text-[13px]" style={{ color: 'var(--text-3)' }}>
-              {zh ? '未找到匹配文档' : 'No matching documents'}
-            </div>
-          ) : (
-            searchHits.map((hit) => (
+        {(() => {
+          if (loadingDoc) {
+            return (
+              <div className="py-16 flex items-center justify-center">
+                <Loader2 className="w-6 h-6 animate-spin" style={{ color: 'var(--accent)' }} />
+              </div>
+            );
+          }
+          if (searchHits !== null) {
+            if (searching) {
+              return (
+                <div className="py-12 text-center text-[13px]" style={{ color: 'var(--text-3)' }}>
+                  {zh ? '搜索中…' : 'Searching…'}
+                </div>
+              );
+            }
+            if (searchHits.length === 0) {
+              return (
+                <div className="py-12 text-center text-[13px]" style={{ color: 'var(--text-3)' }}>
+                  {zh ? '未找到匹配文档' : 'No matching documents'}
+                </div>
+              );
+            }
+            return searchHits.map((hit) => (
               <button
                 key={hit.relPath}
                 type="button"
@@ -1020,14 +1216,16 @@ export function MobileKnowledgeTab({
                   </div>
                 )}
               </button>
-            ))
-          )
-        ) : visibleEntries.length === 0 ? (
-          <div className="py-16 text-center text-[13.5px]" style={{ color: 'var(--text-3)' }}>
-            {zh ? '该目录下暂无文档，点右上角新建吧' : 'Empty folder — tap + above to create a doc'}
-          </div>
-        ) : (
-          visibleEntries.map((entry) => {
+            ));
+          }
+          if (visibleEntries.length === 0) {
+            return (
+              <div className="py-16 text-center text-[13.5px]" style={{ color: 'var(--text-3)' }}>
+                {zh ? '该目录下暂无文档，点右上角新建吧' : 'Empty folder — tap + above to create a doc'}
+              </div>
+            );
+          }
+          return visibleEntries.map((entry) => {
             const menuOpen = entryMenuPath === entry.relPath;
             const entryDisplayName = entry.isDir ? entry.name : stripMdExtension(entry.name);
             return (
@@ -1118,8 +1316,8 @@ export function MobileKnowledgeTab({
                 )}
               </div>
             );
-          })
-        )}
+          });
+        })()}
       </div>
 
       {/* Create / Rename Dialog */}

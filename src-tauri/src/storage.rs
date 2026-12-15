@@ -1283,7 +1283,7 @@ pub fn resolve_attachment_path(data_dir: &Path, rel_path: &str) -> Result<PathBu
     Ok(data_dir.join("attachments").join(stripped))
 }
 
-fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), String> {
+pub fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = target
         .parent()
         .ok_or_else(|| format!("Invalid target path: {}", target.display()))?;

@@ -257,6 +257,212 @@
     background: rgba(37, 99, 235, 0.32);
     color: transparent;
   }
+
+  /* 桌面主窗口冷启动「星盘引力融合」开场动画样式（随 base-shared.css 首帧就绪，严守 @layer components） */
+  .ap-splash-root {
+    position: fixed;
+    inset: 0;
+    z-index: 9999;
+    pointer-events: none;
+    overflow: hidden;
+    user-select: none;
+  }
+
+  .ap-splash-backdrop {
+    position: absolute;
+    inset: 0;
+    background-color: var(--bg-canvas);
+    background-image: var(--bg-canvas-glow);
+    overflow: hidden;
+    pointer-events: auto;
+    will-change: opacity;
+  }
+
+  .ap-splash-aurora-ribbon {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: 960px;
+    height: 960px;
+    transform: translate(-50%, -50%);
+    background: conic-gradient(
+      from 0deg at 50% 50%,
+      color-mix(in srgb, var(--accent) 22%, transparent) 0deg,
+      rgba(124, 92, 240, 0.16) 110deg,
+      rgba(14, 165, 233, 0.18) 215deg,
+      transparent 290deg,
+      color-mix(in srgb, var(--accent) 22%, transparent) 360deg
+    );
+    filter: blur(68px);
+    opacity: 0.72;
+    pointer-events: none;
+    will-change: transform;
+  }
+
+  .ap-splash-workspace-sheen {
+    position: absolute;
+    inset: -30%;
+    pointer-events: none;
+    background: linear-gradient(
+      112deg,
+      transparent 42%,
+      rgba(255, 255, 255, 0.56) 50%,
+      transparent 58%
+    );
+    transform: translateX(-110%);
+    opacity: 0;
+    will-change: transform, opacity;
+  }
+
+  .ap-splash-canvas {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+  }
+
+  .ap-splash-center-stage {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    pointer-events: none;
+  }
+
+  .ap-splash-center {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 16px;
+    opacity: 0;
+    transform: scale(0.72);
+    will-change: transform, opacity, filter;
+  }
+
+  .ap-splash-badge-shell {
+    position: relative;
+    width: 88px;
+    height: 88px;
+    border-radius: 25px;
+    padding: 2px;
+    background: linear-gradient(
+      145deg,
+      color-mix(in srgb, var(--accent) 68%, rgba(255, 255, 255, 0.85)),
+      rgba(124, 92, 240, 0.45) 48%,
+      rgba(14, 165, 233, 0.55)
+    );
+    box-shadow:
+      0 22px 54px color-mix(in srgb, var(--accent) 32%, rgba(15, 23, 42, 0.24)),
+      0 4px 16px rgba(15, 23, 42, 0.14);
+  }
+
+  .ap-splash-badge-inner {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    border-radius: 23px;
+    background: var(--bg-elevated);
+    -webkit-backdrop-filter: var(--glass-blur-md);
+    backdrop-filter: var(--glass-blur-md);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    box-shadow: var(--glass-specular);
+  }
+
+  .ap-splash-logo-img {
+    width: 72px;
+    height: 72px;
+    border-radius: 18px;
+    object-fit: cover;
+    display: block;
+    position: relative;
+    z-index: 2;
+    opacity: 0;
+    transform: scale(0.84);
+    will-change: transform, opacity;
+  }
+
+  .ap-splash-anchor-svg {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    padding: 18px;
+    z-index: 3;
+    pointer-events: none;
+  }
+
+  .ap-splash-anchor-svg path,
+  .ap-splash-anchor-svg circle,
+  .ap-splash-anchor-svg line {
+    fill: none;
+    stroke: var(--accent);
+    stroke-width: 2.2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+
+  .ap-splash-badge-sheen {
+    position: absolute;
+    inset: -40%;
+    z-index: 4;
+    background: linear-gradient(
+      115deg,
+      transparent 36%,
+      rgba(255, 255, 255, 0.85) 50%,
+      transparent 64%
+    );
+    transform: translateX(-140%);
+    opacity: 0;
+    pointer-events: none;
+    will-change: transform, opacity;
+  }
+
+  .ap-splash-wordmark {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+    opacity: 0;
+    transform: translateY(10px);
+    will-change: transform, opacity;
+  }
+
+  .ap-splash-wordmark-main {
+    font-size: 17px;
+    font-weight: 700;
+    letter-spacing: 0.34em;
+    padding-left: 0.22em;
+    color: var(--text-1);
+    will-change: letter-spacing;
+  }
+
+  .ap-splash-wordmark-sub {
+    font-size: 11px;
+    font-weight: 500;
+    letter-spacing: 0.28em;
+    padding-left: 0.28em;
+    color: var(--text-3);
+  }
+
+  .ap-splash-status-pill {
+    position: absolute;
+    bottom: 26px;
+    left: 50%;
+    transform: translateX(-50%);
+    font-size: 11px;
+    color: var(--text-3);
+    padding: 4px 12px;
+    border-radius: 999px;
+    background: var(--bg-subtle);
+    opacity: 0;
+    transition: opacity 220ms ease;
+    pointer-events: none;
+  }
 }
 
 @keyframes toastUp {

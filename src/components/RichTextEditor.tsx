@@ -49,7 +49,7 @@ import {
   type RichTextNode,
 } from '@/domain/markdown';
 import { getDict } from '@/i18n';
-import { isMacPlatform, registerNativeDropZone, storageApi } from '@/services/storage';
+import { registerNativeDropZone, storageApi } from '@/services/storage';
 import { registerBeforeFlushHook, useWorkbenchStore } from '@/store/workbenchStore';
 import { isImeComposing } from '@/hooks/useDialogA11y';
 import {
@@ -57,6 +57,12 @@ import {
   ingestLocalPathsToAttachments,
   interceptSmartPaste,
 } from './AttachmentPanel';
+import { stepCurrentHeadingLevel } from './docEditor/docEditorPlugins';
+import {
+  isBlockedNonTyporaEditorShortcut,
+  resolveDocEditorShortcut,
+  withShortcutTitle,
+} from './docEditor/docShortcuts';
 
 export interface RichTextEditorHandle {
   focus: () => void;
@@ -122,17 +128,38 @@ function useEditorToolbarTick(editor: Editor | null): number {
   return tick;
 }
 
+/** 切换轻量富文本编辑器内当前光标所在任务清单项的勾选态 */
+function toggleRichTaskItemChecked(editor: Editor): boolean {
+  const { state } = editor;
+  const { $from } = state.selection;
+  for (let d = $from.depth; d >= 1; d -= 1) {
+    const node = $from.node(d);
+    if (node.type.name === 'taskItem') {
+      const pos = $from.before(d);
+      const tr = state.tr.setNodeMarkup(pos, undefined, {
+        ...node.attrs,
+        checked: !Boolean(node.attrs.checked),
+      });
+      editor.view.dispatch(tr);
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * 常驻富文本排版工具栏独立子组件：自行响应选区激活态，零触发主编辑器重渲染。
  */
 function PermanentRichToolbar({
   editor,
   variant,
+  openLinkSignal,
   t,
   pushToast,
 }: {
   editor: Editor;
   variant: 'plain' | 'input';
+  openLinkSignal: number;
   t: ReturnType<typeof getDict>;
   pushToast: (msg: string, tone?: 'ok' | 'err' | 'info') => void;
 }) {
@@ -140,6 +167,13 @@ function PermanentRichToolbar({
   const [toolbarEditingLink, setToolbarEditingLink] = useState(false);
   const [linkDraft, setLinkDraft] = useState('');
   const activeLinkHref = editor.getAttributes('link').href as string | undefined;
+
+  useEffect(() => {
+    if (openLinkSignal === 0) return;
+    const prev = (editor.getAttributes('link').href as string | undefined) || '';
+    setLinkDraft(prev);
+    setToolbarEditingLink(true);
+  }, [editor, openLinkSignal]);
 
   return (
     <div
@@ -159,7 +193,7 @@ function PermanentRichToolbar({
       <ToolbarBtn
         compact
         active={editor.isActive('bold')}
-        title={`${t.richBold} (${isMacPlatform() ? '⌘' : 'Ctrl+'}B)`}
+        title={withShortcutTitle(t.richBold, 'bold')}
         onClick={() => editor.chain().focus().toggleBold().run()}
       >
         <Bold className="w-3.5 h-3.5" />
@@ -167,7 +201,7 @@ function PermanentRichToolbar({
       <ToolbarBtn
         compact
         active={editor.isActive('italic')}
-        title={`${t.richItalic} (${isMacPlatform() ? '⌘' : 'Ctrl+'}I)`}
+        title={withShortcutTitle(t.richItalic, 'italic')}
         onClick={() => editor.chain().focus().toggleItalic().run()}
       >
         <Italic className="w-3.5 h-3.5" />
@@ -175,7 +209,7 @@ function PermanentRichToolbar({
       <ToolbarBtn
         compact
         active={editor.isActive('strike')}
-        title={t.richStrike}
+        title={withShortcutTitle(t.richStrike, 'strike')}
         onClick={() => editor.chain().focus().toggleStrike().run()}
       >
         <Strikethrough className="w-3.5 h-3.5" />
@@ -183,7 +217,7 @@ function PermanentRichToolbar({
       <ToolbarBtn
         compact
         active={editor.isActive('highlight')}
-        title={t.richHighlight}
+        title={withShortcutTitle(t.richHighlight, 'highlight')}
         onClick={() => editor.chain().focus().toggleHighlight().run()}
       >
         <Highlighter className="w-3.5 h-3.5" />
@@ -191,7 +225,7 @@ function PermanentRichToolbar({
       <ToolbarBtn
         compact
         active={editor.isActive('code')}
-        title={t.richCode}
+        title={withShortcutTitle(t.richCode, 'code')}
         onClick={() => editor.chain().focus().toggleCode().run()}
       >
         <Code className="w-3.5 h-3.5" />
@@ -202,7 +236,7 @@ function PermanentRichToolbar({
       <ToolbarBtn
         compact
         active={editor.isActive('heading', { level: 2 })}
-        title={t.richHeading2}
+        title={withShortcutTitle(t.richHeading2, 'heading2')}
         onClick={() => editor.chain().focus().toggleHeading({ level: 2 }).run()}
       >
         <Heading2 className="w-3.5 h-3.5" />
@@ -210,7 +244,7 @@ function PermanentRichToolbar({
       <ToolbarBtn
         compact
         active={editor.isActive('heading', { level: 3 })}
-        title={t.richHeading3}
+        title={withShortcutTitle(t.richHeading3, 'heading3')}
         onClick={() => editor.chain().focus().toggleHeading({ level: 3 }).run()}
       >
         <Heading3 className="w-3.5 h-3.5" />
@@ -218,7 +252,7 @@ function PermanentRichToolbar({
       <ToolbarBtn
         compact
         active={editor.isActive('taskList')}
-        title={t.richChecklist}
+        title={withShortcutTitle(t.richChecklist, 'taskList')}
         onClick={() => editor.chain().focus().toggleTaskList().run()}
       >
         <CheckSquare className="w-3.5 h-3.5" />
@@ -226,7 +260,7 @@ function PermanentRichToolbar({
       <ToolbarBtn
         compact
         active={editor.isActive('bulletList')}
-        title={t.richBullet}
+        title={withShortcutTitle(t.richBullet, 'bulletList')}
         onClick={() => editor.chain().focus().toggleBulletList().run()}
       >
         <List className="w-3.5 h-3.5" />
@@ -234,7 +268,7 @@ function PermanentRichToolbar({
       <ToolbarBtn
         compact
         active={editor.isActive('orderedList')}
-        title={t.richOrdered}
+        title={withShortcutTitle(t.richOrdered, 'orderedList')}
         onClick={() => editor.chain().focus().toggleOrderedList().run()}
       >
         <ListOrdered className="w-3.5 h-3.5" />
@@ -242,7 +276,7 @@ function PermanentRichToolbar({
       <ToolbarBtn
         compact
         active={editor.isActive('blockquote')}
-        title={t.richQuote}
+        title={withShortcutTitle(t.richQuote, 'blockquote')}
         onClick={() => editor.chain().focus().toggleBlockquote().run()}
       >
         <Quote className="w-3.5 h-3.5" />
@@ -253,7 +287,7 @@ function PermanentRichToolbar({
       <ToolbarBtn
         compact
         active={editor.isActive('link') || toolbarEditingLink}
-        title={t.richLink}
+        title={withShortcutTitle(t.richLink, 'link')}
         onClick={() => {
           const prev = (editor.getAttributes('link').href as string | undefined) || '';
           setLinkDraft(prev);
@@ -399,9 +433,25 @@ function SelectionBubbleContent({
       pushToast(t.attBadUrl, 'err');
       return;
     }
-    editor.chain().focus().extendMarkRange('link').setLink({ href: safe }).run();
+    if (editor.state.selection.empty) {
+      editor
+        .chain()
+        .focus()
+        .insertContent([
+          {
+            type: 'text',
+            text: safe,
+            marks: [{ type: 'link', attrs: { href: safe } }],
+          },
+          { type: 'text', text: ' ' },
+        ])
+        .run();
+    } else {
+      editor.chain().focus().extendMarkRange('link').setLink({ href: safe }).run();
+    }
     setEditingLink(false);
     setLinkDraft('');
+    onHide();
   };
 
   /** 打开气泡内嵌链接输入框并回填当前选区已有链接 */
@@ -473,34 +523,38 @@ function SelectionBubbleContent({
         <>
           <ToolbarBtn
             active={editor.isActive('bold')}
-            title={t.richBold}
+            title={withShortcutTitle(t.richBold, 'bold')}
             onClick={() => editor.chain().focus().toggleBold().run()}
           >
             <Bold className="w-3.5 h-3.5" />
           </ToolbarBtn>
           <ToolbarBtn
             active={editor.isActive('italic')}
-            title={t.richItalic}
+            title={withShortcutTitle(t.richItalic, 'italic')}
             onClick={() => editor.chain().focus().toggleItalic().run()}
           >
             <Italic className="w-3.5 h-3.5" />
           </ToolbarBtn>
           <ToolbarBtn
             active={editor.isActive('highlight')}
-            title={t.richHighlight}
+            title={withShortcutTitle(t.richHighlight, 'highlight')}
             onClick={() => editor.chain().focus().toggleHighlight().run()}
           >
             <Highlighter className="w-3.5 h-3.5" />
           </ToolbarBtn>
           <ToolbarBtn
             active={editor.isActive('code')}
-            title={t.richCode}
+            title={withShortcutTitle(t.richCode, 'code')}
             onClick={() => editor.chain().focus().toggleCode().run()}
           >
             <Code className="w-3.5 h-3.5" />
           </ToolbarBtn>
           <span className="w-[1px] h-4 mx-0.5" style={{ background: 'var(--hairline)' }} />
-          <ToolbarBtn active={editor.isActive('link')} title={t.richLink} onClick={openLinkPrompt}>
+          <ToolbarBtn
+            active={editor.isActive('link')}
+            title={withShortcutTitle(t.richLink, 'link')}
+            onClick={openLinkPrompt}
+          >
             <Link2 className="w-3.5 h-3.5" />
           </ToolbarBtn>
           {activeLinkHref && (
@@ -524,14 +578,14 @@ function SelectionBubbleContent({
           <span className="w-[1px] h-4 mx-0.5" style={{ background: 'var(--hairline)' }} />
           <ToolbarBtn
             active={editor.isActive('taskList')}
-            title={t.richChecklist}
+            title={withShortcutTitle(t.richChecklist, 'taskList')}
             onClick={() => editor.chain().focus().toggleTaskList().run()}
           >
             <CheckSquare className="w-3.5 h-3.5" />
           </ToolbarBtn>
           <ToolbarBtn
             active={editor.isActive('bulletList')}
-            title={t.richBullet}
+            title={withShortcutTitle(t.richBullet, 'bulletList')}
             onClick={() => editor.chain().focus().toggleBulletList().run()}
           >
             <List className="w-3.5 h-3.5" />
@@ -548,16 +602,36 @@ function SelectionBubbleContent({
  */
 function SelectionBubbleToolbar({
   editor,
+  openLinkSignal,
   t,
   pushToast,
 }: {
   editor: Editor;
+  openLinkSignal: number;
   t: ReturnType<typeof getDict>;
   pushToast: (msg: string, tone?: 'ok' | 'err' | 'info') => void;
 }) {
   const [bubblePos, setBubblePos] = useState<BubblePos | null>(null);
   const [editingLink, setEditingLink] = useState(false);
   const [linkDraft, setLinkDraft] = useState('');
+
+  useEffect(() => {
+    if (openLinkSignal === 0) return;
+    try {
+      const { from, to } = editor.state.selection;
+      const start = editor.view.coordsAtPos(from);
+      const end = editor.view.coordsAtPos(to);
+      const centerX = (start.left + end.right) / 2;
+      const clampedX = Math.max(150, Math.min(window.innerWidth - 150, centerX));
+      const top = Math.max(12, Math.min(start.top, end.top) - 46);
+      const existing = (editor.getAttributes('link').href as string | undefined) || '';
+      setLinkDraft(existing);
+      setBubblePos({ top, left: clampedX });
+      setEditingLink(true);
+    } catch {
+      // 忽略异常坐标
+    }
+  }, [editor, openLinkSignal]);
 
   useEffect(() => {
     let blurTimer: ReturnType<typeof setTimeout> | null = null;
@@ -724,6 +798,7 @@ export function RichTextEditor({
   dictRef.current = t;
 
   const [dragOver, setDragOver] = useState(false);
+  const [openLinkSignal, setOpenLinkSignal] = useState(0);
 
   /** 立即同步将待发射的编辑器内容序列化为 Markdown 并回调父组件，清除防抖计时器 */
   const flushPendingEmit = useCallback((): string => {
@@ -751,13 +826,13 @@ export function RichTextEditor({
         priority: 1000,
         addKeyboardShortcuts() {
           return {
-            'Mod-Enter': () => {
+            'Mod-Enter': ({ editor: ed }) => {
               if (onSubmitRef.current) {
                 flushPendingEmit();
                 onSubmitRef.current();
                 return true;
               }
-              return false;
+              return toggleRichTaskItemChecked(ed);
             },
             'Shift-Enter': ({ editor: ed }) => {
               if (!submitOnEnterRef.current) return false;
@@ -804,8 +879,8 @@ export function RichTextEditor({
           },
         },
       }),
-      Highlight,
-      TaskList,
+      Highlight.extend({ addKeyboardShortcuts: () => ({}) }),
+      TaskList.extend({ addKeyboardShortcuts: () => ({}) }),
       TaskItem.extend({
         addInputRules() {
           return [
@@ -1022,6 +1097,49 @@ export function RichTextEditor({
       }}
       className={resolveContainerClassName(variant, showToolbar, fillHeight, className)}
       style={resolveContainerStyle(variant, showToolbar, fillHeight, minHeight, maxHeight)}
+      onKeyDownCapture={(e) => {
+        const target = e.target as HTMLElement | null;
+        if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
+        const ed = editorInstanceRef.current;
+        if (!ed || ed.isDestroyed) return;
+        const action = resolveDocEditorShortcut(e.nativeEvent);
+        if (!action) {
+          if (isBlockedNonTyporaEditorShortcut(e.nativeEvent)) {
+            e.preventDefault();
+            e.stopPropagation();
+          }
+          return;
+        }
+        let handled = true;
+        if (action === 'bold') ed.chain().focus().toggleBold().run();
+        else if (action === 'italic') ed.chain().focus().toggleItalic().run();
+        else if (action === 'strike') ed.chain().focus().toggleStrike().run();
+        else if (action === 'code') ed.chain().focus().toggleCode().run();
+        else if (action === 'link') setOpenLinkSignal((n) => n + 1);
+        else if (action === 'toggleTaskCheck' && !onSubmitRef.current) {
+          handled = toggleRichTaskItemChecked(ed);
+        }
+        else if (action === 'clearFormat') ed.chain().focus().unsetAllMarks().clearNodes().run();
+        else if (action === 'paragraph') ed.chain().focus().setParagraph().run();
+        else if (action === 'heading1') ed.chain().focus().toggleHeading({ level: 1 }).run();
+        else if (action === 'heading2') ed.chain().focus().toggleHeading({ level: 2 }).run();
+        else if (action === 'heading3') ed.chain().focus().toggleHeading({ level: 3 }).run();
+        else if (action === 'heading4') ed.chain().focus().toggleHeading({ level: 4 }).run();
+        else if (action === 'heading5') ed.chain().focus().toggleHeading({ level: 5 }).run();
+        else if (action === 'heading6') ed.chain().focus().toggleHeading({ level: 6 }).run();
+        else if (action === 'headingPromote') handled = stepCurrentHeadingLevel(ed, -1);
+        else if (action === 'headingDemote') handled = stepCurrentHeadingLevel(ed, 1);
+        else if (action === 'orderedList') ed.chain().focus().toggleOrderedList().run();
+        else if (action === 'bulletList') ed.chain().focus().toggleBulletList().run();
+        else if (action === 'taskList') ed.chain().focus().toggleTaskList().run();
+        else if (action === 'blockquote') ed.chain().focus().toggleBlockquote().run();
+        else if (action === 'codeBlock') ed.chain().focus().toggleCodeBlock().run();
+        else handled = false;
+        if (handled) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+      }}
       onClick={(e) => {
         if (!showToolbar && editor) {
           const target = e.target as HTMLElement | null;
@@ -1033,7 +1151,13 @@ export function RichTextEditor({
     >
       {/* Permanent Compact Rich-Text Formatting Toolbar */}
       {showToolbar && editor && (
-        <PermanentRichToolbar editor={editor} variant={variant} t={t} pushToast={pushToast} />
+        <PermanentRichToolbar
+          editor={editor}
+          variant={variant}
+          openLinkSignal={openLinkSignal}
+          t={t}
+          pushToast={pushToast}
+        />
       )}
 
       {showToolbar ? (
@@ -1083,7 +1207,14 @@ export function RichTextEditor({
       )}
 
       {/* Apple Floating Selection Bubble Toolbar */}
-      {editor && <SelectionBubbleToolbar editor={editor} t={t} pushToast={pushToast} />}
+      {editor && (
+        <SelectionBubbleToolbar
+          editor={editor}
+          openLinkSignal={showToolbar ? 0 : openLinkSignal}
+          t={t}
+          pushToast={pushToast}
+        />
+      )}
     </div>
   );
 }

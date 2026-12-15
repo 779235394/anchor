@@ -575,6 +575,20 @@ export const ScreenshotOverlayWindow: React.FC = () => {
     dragRef.current = { kind: 'none' };
   }, [clearOcrAndTranslateState, cancelPendingPointerRaf]);
 
+  /** 仅在仍处于同一截屏会话时同步清理遮罩状态与画布，防止异步对话框返回后误清新一轮截屏 */
+  const clearOverlayIfSameSession = useCallback(
+    (capturedSessionId: string | null) => {
+      if (capturedSessionId === null || activeSessionIdRef.current !== capturedSessionId) {
+        return;
+      }
+      activeSessionIdRef.current = null;
+      resetCaptureState();
+      setFrameReady(false);
+      clearDisplayCanvas();
+    },
+    [resetCaptureState, clearDisplayCanvas],
+  );
+
   const loadSessionFrame = useCallback(
     async (nextSession: ScreenshotMonitorSession) => {
       if (activeSessionIdRef.current === nextSession.sessionId) return;
@@ -1091,54 +1105,73 @@ export const ScreenshotOverlayWindow: React.FC = () => {
 
   const handleCompleteCopy = useCallback(async () => {
     if (busy || !selection) return;
+    const capturedSessionId = activeSessionIdRef.current;
     setBusy(true);
     try {
       const res = await compositeCroppedPng();
       if (res) {
         await screenshotApi.completeCopy(res.bytes, res.width, res.height);
+        clearOverlayIfSameSession(capturedSessionId);
       }
     } catch (err) {
-      setErrorToast(String(err));
+      if (activeSessionIdRef.current === capturedSessionId) {
+        setErrorToast(String(err));
+      }
     } finally {
-      setBusy(false);
+      if (activeSessionIdRef.current === capturedSessionId || activeSessionIdRef.current === null) {
+        setBusy(false);
+      }
     }
-  }, [busy, selection, compositeCroppedPng]);
+  }, [busy, selection, compositeCroppedPng, clearOverlayIfSameSession]);
 
   const handleSaveFile = useCallback(async () => {
     if (busy || !selection) return;
+    const capturedSessionId = activeSessionIdRef.current;
     setBusy(true);
     try {
       const res = await compositeCroppedPng();
       if (res) {
         await screenshotApi.saveFile(res.bytes);
+        clearOverlayIfSameSession(capturedSessionId);
       }
     } catch (err) {
-      setErrorToast(String(err));
+      if (activeSessionIdRef.current === capturedSessionId) {
+        setErrorToast(String(err));
+      }
     } finally {
-      setBusy(false);
+      if (activeSessionIdRef.current === capturedSessionId || activeSessionIdRef.current === null) {
+        setBusy(false);
+      }
     }
-  }, [busy, selection, compositeCroppedPng]);
+  }, [busy, selection, compositeCroppedPng, clearOverlayIfSameSession]);
 
   const handlePinScreenshot = useCallback(async () => {
     if (busy || !selection) return;
+    const capturedSessionId = activeSessionIdRef.current;
     setBusy(true);
     try {
       const res = await compositeCroppedPng();
       if (res) {
         // 传入包含译文扩展外框的 `res.exportRect`，避免翻译溢出选区时贴图被裁切或变形
         await screenshotApi.pinScreenshot(res.bytes, res.width, res.height, res.exportRect);
+        clearOverlayIfSameSession(capturedSessionId);
       }
     } catch (err) {
-      setErrorToast(String(err));
+      if (activeSessionIdRef.current === capturedSessionId) {
+        setErrorToast(String(err));
+      }
     } finally {
-      setBusy(false);
+      if (activeSessionIdRef.current === capturedSessionId || activeSessionIdRef.current === null) {
+        setBusy(false);
+      }
     }
-  }, [busy, selection, compositeCroppedPng]);
+  }, [busy, selection, compositeCroppedPng, clearOverlayIfSameSession]);
 
   const handleCancel = useCallback(async () => {
-    resetCaptureState();
+    const capturedSessionId = activeSessionIdRef.current;
+    clearOverlayIfSameSession(capturedSessionId);
     await screenshotApi.cancelScreenshot();
-  }, [resetCaptureState]);
+  }, [clearOverlayIfSameSession]);
 
   const measureTextWidth = useCallback((segment: string, fontSize: number): number => {
     if (!measureCtxRef.current) {
@@ -1479,7 +1512,10 @@ export const ScreenshotOverlayWindow: React.FC = () => {
 
       if (!selection && (e.key === 'c' || e.key === 'C') && !mod) {
         e.preventDefault();
-        void screenshotApi.copyColor(cursorHex);
+        const capturedSessionId = activeSessionIdRef.current;
+        void screenshotApi.copyColor(cursorHex).then(() => {
+          clearOverlayIfSameSession(capturedSessionId);
+        });
         return;
       }
 
@@ -1524,6 +1560,7 @@ export const ScreenshotOverlayWindow: React.FC = () => {
     selection,
     cursorHex,
     commitTextDraft,
+    clearOverlayIfSameSession,
     handleCancel,
     handleCompleteCopy,
     handleCopyActiveText,

@@ -1,0 +1,184 @@
+type MermaidApi = (typeof import('mermaid'))['default'];
+
+let mermaidLoader: Promise<MermaidApi> | null = null;
+let lastInitializedTheme: 'light' | 'dark' | null = null;
+let renderSeq = 0;
+/** 串行化全局 mermaid.initialize + render 队列，避免深色预览与浅色导出并发渲染互相污染主题 */
+let mermaidRenderQueue: Promise<unknown> = Promise.resolve();
+
+const MERMAID_CACHE_MAX = 96;
+const mermaidSvgCache = new Map<string, string>();
+
+/** 懒加载 Mermaid 图表引擎（仅在文档存在 mermaid 代码块并进入视口时触发，失败自动允许重试） */
+async function loadMermaid(theme: 'light' | 'dark'): Promise<MermaidApi> {
+  if (!mermaidLoader) {
+    mermaidLoader = import('mermaid')
+      .then((m) => m.default)
+      .catch((err) => {
+        mermaidLoader = null;
+        throw err;
+      });
+  }
+  const mermaid = await mermaidLoader;
+  if (lastInitializedTheme !== theme) {
+    lastInitializedTheme = theme;
+    mermaid.initialize({
+      startOnLoad: false,
+      securityLevel: 'strict',
+      theme: theme === 'dark' ? 'dark' : 'default',
+      fontFamily:
+        '-apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", sans-serif',
+      suppressErrorRendering: true,
+    });
+  }
+  return mermaid;
+}
+
+/** 获取当前文档生效主题（light 或 dark） */
+export function resolveCurrentThemeMode(): 'light' | 'dark' {
+  if (typeof document !== 'undefined' && document.documentElement.dataset.theme === 'dark') {
+    return 'dark';
+  }
+  return 'light';
+}
+
+/** 同步检查缓存中是否已有对应主题下的 Mermaid SVG 产物，避免分屏输入闪烁 */
+export function peekCachedMermaidSvg(code: string, theme: 'light' | 'dark'): string | null {
+  const key = `${theme}\u0000${(code || '').trim()}`;
+  return mermaidSvgCache.get(key) ?? null;
+}
+
+/** 异步渲染 Mermaid 源码为安全 SVG 并写入有界 LRU 缓存 */
+export async function renderMermaidToSvg(
+  code: string,
+  theme: 'light' | 'dark',
+): Promise<{ svg: string; error: string | null }> {
+  const src = (code || '').trim();
+  if (!src) {
+    return { svg: '', error: null };
+  }
+  const key = `${theme}\u0000${src}`;
+  const cached = mermaidSvgCache.get(key);
+  if (cached !== undefined) {
+    mermaidSvgCache.delete(key);
+    mermaidSvgCache.set(key, cached);
+    return { svg: cached, error: null };
+  }
+
+  const task = async (): Promise<{ svg: string; error: string | null }> => {
+    // 排队轮到本任务时再检查一次缓存，避免重复渲染相同图谱
+    const hitAfterWait = mermaidSvgCache.get(key);
+    if (hitAfterWait !== undefined) {
+      return { svg: hitAfterWait, error: null };
+    }
+    try {
+      const mermaid = await loadMermaid(theme);
+      renderSeq += 1;
+      const id = `ap-mermaid-${Date.now()}-${renderSeq}`;
+      const result = await mermaid.render(id, src);
+      const svg = result.svg || '';
+      mermaidSvgCache.set(key, svg);
+      if (mermaidSvgCache.size > MERMAID_CACHE_MAX) {
+        const oldest = mermaidSvgCache.keys().next().value;
+        if (oldest !== undefined) mermaidSvgCache.delete(oldest);
+      }
+      return { svg, error: null };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return { svg: '', error: message };
+    }
+  };
+
+  const scheduled = mermaidRenderQueue.then(task, task);
+  mermaidRenderQueue = scheduled.then(
+    () => undefined,
+    () => undefined,
+  );
+  return scheduled;
+}
+
+/** 解析 SVG 矢量图的逻辑尺寸，为 2× 高清光栅化提供精确画布宽高 */
+function extractSvgDimensions(svgMarkup: string): { width: number; height: number } {
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(svgMarkup, 'image/svg+xml');
+  const svgEl = doc.querySelector('svg');
+  if (!svgEl) return { width: 800, height: 480 };
+
+  const viewBox = svgEl.getAttribute('viewBox');
+  if (viewBox) {
+    const nums = viewBox
+      .trim()
+      .split(/[\s,]+/)
+      .map(Number)
+      .filter((n) => Number.isFinite(n));
+    if (nums.length === 4 && nums[2] > 0 && nums[3] > 0) {
+      return { width: Math.ceil(nums[2]), height: Math.ceil(nums[3]) };
+    }
+  }
+  const rawW = parseFloat(svgEl.getAttribute('width') || '');
+  const rawH = parseFloat(svgEl.getAttribute('height') || '');
+  return {
+    width: Number.isFinite(rawW) && rawW > 0 ? Math.ceil(rawW) : 800,
+    height: Number.isFinite(rawH) && rawH > 0 ? Math.ceil(rawH) : 480,
+  };
+}
+
+/** 将已渲染的 Mermaid SVG 图表光栅化为 2× 高清 PNG Blob */
+export async function renderMermaidSvgToPngBlob(
+  svgMarkup: string,
+  theme: 'light' | 'dark',
+): Promise<Blob> {
+  const { width, height } = extractSvgDimensions(svgMarkup);
+  const pad = 20;
+  const fullW = width + pad * 2;
+  const fullH = height + pad * 2;
+  const scale = fullW * 2 > 4096 || fullH * 2 > 4096 ? 1 : 2;
+  const bg = theme === 'dark' ? '#141925' : '#FFFFFF';
+
+  const normalizedSvg = svgMarkup.includes('xmlns=')
+    ? svgMarkup
+    : svgMarkup.replace('<svg', '<svg xmlns="http://www.w3.org/2000/svg"');
+  const dataUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(normalizedSvg)}`;
+
+  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const el = new Image();
+    el.onload = () => resolve(el);
+    el.onerror = () => reject(new Error('无法加载 Mermaid SVG 图像'));
+    el.src = dataUrl;
+  });
+
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.round(fullW * scale);
+  canvas.height = Math.round(fullH * scale);
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('无法创建图表离屏画布');
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.scale(scale, scale);
+  ctx.drawImage(img, pad, pad, width, height);
+
+  return new Promise<Blob>((resolve, reject) => {
+    canvas.toBlob((blob) => {
+      if (blob) resolve(blob);
+      else reject(new Error('编码 Mermaid PNG 图片失败'));
+    }, 'image/png');
+  });
+}
+
+/** 将 Mermaid 图表复制为剪贴板高清 PNG 图片（受限环境自动降级复制 SVG 源码） */
+export async function copyMermaidSvgAsPng(
+  svgMarkup: string,
+  theme: 'light' | 'dark',
+): Promise<'png' | 'svg'> {
+  if (typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
+    try {
+      const pngBlob = await renderMermaidSvgToPngBlob(svgMarkup, theme);
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngBlob })]);
+      return 'png';
+    } catch {
+      // 某些 WebView 沙箱限制写入图片项，安全降级复制 SVG 源码
+    }
+  }
+  await navigator.clipboard?.writeText(svgMarkup);
+  return 'svg';
+}

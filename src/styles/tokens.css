@@ -117,6 +117,23 @@
   --sticky-graphite-border: rgba(60, 60, 67, 0.16);
   --sticky-graphite-dot: #8E8E93;
   --sticky-graphite-accent: #48484A;
+
+  /* Code Syntax Highlighting Tokens (Porcelain Light — High Readability) */
+  --code-card-bg: #F6F8FC;
+  --code-card-header: rgba(15, 23, 42, 0.036);
+  --code-fg: #1F2430;
+  --code-comment: #7A869A;
+  --code-keyword: #AF00DB;
+  --code-string: #0F7B45;
+  --code-number: #C25E00;
+  --code-function: #005CC5;
+  --code-type: #0D7A7A;
+  --code-variable: #B31D28;
+  --code-operator: #4E5668;
+  --code-add-bg: rgba(52, 199, 89, 0.14);
+  --code-del-bg: rgba(255, 59, 48, 0.14);
+  --callout-purple: #7C5CF0;
+  --callout-purple-soft: rgba(124, 92, 240, 0.12);
 }
 
 :root[data-theme="dark"] {
@@ -232,6 +249,23 @@
   --sticky-graphite-border: rgba(255, 255, 255, 0.13);
   --sticky-graphite-dot: #98989F;
   --sticky-graphite-accent: #D1D1D6;
+
+  /* Code Syntax Highlighting Tokens (Obsidian Dark — Soft Neon Contrast) */
+  --code-card-bg: #141923;
+  --code-card-header: rgba(255, 255, 255, 0.045);
+  --code-fg: #E6EDF7;
+  --code-comment: #6E7B94;
+  --code-keyword: #D29BFF;
+  --code-string: #7EE787;
+  --code-number: #FFA657;
+  --code-function: #79C0FF;
+  --code-type: #56D4DD;
+  --code-variable: #FF7B72;
+  --code-operator: #A2ABC0;
+  --code-add-bg: rgba(48, 209, 88, 0.18);
+  --code-del-bg: rgba(255, 69, 58, 0.18);
+  --callout-purple: #A78BFA;
+  --callout-purple-soft: rgba(167, 139, 250, 0.18);
 }
 
 /* 4 System Accent Presets (Aligned with Design Spec 3.2) */

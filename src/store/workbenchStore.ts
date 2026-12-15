@@ -82,7 +82,7 @@ export type TaskSegKey = 'today' | 'overdue' | 'week' | 'month' | 'all' | 'done'
 export type KanbanSchedFilterKey = 'all' | 'scheduled' | 'unscheduled' | 'overdue';
 export type CalendarModeKey = 'day' | 'week' | 'month';
 export type ProjectViewModeKey = 'board' | 'grid';
-export type KnowledgeViewModeKey = 'view' | 'edit' | 'source' | 'split';
+export type KnowledgeViewModeKey = 'view' | 'edit' | 'preview';
 export type StickyStatusFilterKey = 'all' | 'open' | 'autoOpen';
 export type ReviewGranularityKey = 'day' | 'week' | 'month' | 'year' | 'custom';
 
@@ -120,9 +120,21 @@ export interface ViewStateSlice {
   knowledge: {
     treeQuery: string;
     viewMode: KnowledgeViewModeKey;
+    /** 编辑主视图下的源码模式微开关（默认 false=所见即所得可视化，true=CodeMirror 6 原生源码） */
+    editSourceMode: boolean;
     sidebarCollapsed: boolean;
     tocOpen: boolean;
-    collapsedFolders: string[];
+    tocFloating: boolean;
+    openTabs: string[];
+    pinnedTabs: string[];
+    secondaryDocPath: string | null;
+    typewriterMode: boolean;
+    focusParagraphMode: boolean;
+    wideWidth: boolean;
+    showLineNumbers: boolean;
+    tabsHidden: boolean;
+    formatSpaceCjkLatin: boolean;
+    sourceToolbarCollapsed: boolean;
   };
   notes: {
     query: string;
@@ -150,6 +162,161 @@ function readSavedProjectViewMode(): ProjectViewModeKey {
     // 忽略受限存储异常
   }
   return 'board';
+}
+
+/** 持久化至本机的知识库写作视图偏好集合 */
+interface SavedKnowledgePrefs {
+  tocFloating: boolean;
+  typewriterMode: boolean;
+  focusParagraphMode: boolean;
+  wideWidth: boolean;
+  showLineNumbers: boolean;
+  tabsHidden: boolean;
+  formatSpaceCjkLatin: boolean;
+  sourceToolbarCollapsed: boolean;
+}
+
+const KB_PREFS_STORAGE_KEY = 'anchor_kb_prefs_v1';
+
+/** 读取本地持久化的知识库写作视图与大纲偏好（兼容旧版 `anchor_kb_toc_floating_v1` 键） */
+function readSavedKnowledgePrefs(): SavedKnowledgePrefs {
+  const defaults: SavedKnowledgePrefs = {
+    tocFloating: false,
+    typewriterMode: false,
+    focusParagraphMode: false,
+    wideWidth: false,
+    showLineNumbers: true,
+    tabsHidden: false,
+    formatSpaceCjkLatin: true,
+    sourceToolbarCollapsed: false,
+  };
+  try {
+    const legacyFloating = localStorage.getItem('anchor_kb_toc_floating_v1');
+    if (legacyFloating === '1') {
+      defaults.tocFloating = true;
+    }
+    const legacySourceCollapsed = localStorage.getItem('anchor_kb_source_toolbar_collapsed_v1');
+    if (legacySourceCollapsed === '1') {
+      defaults.sourceToolbarCollapsed = true;
+    }
+    const raw = localStorage.getItem(KB_PREFS_STORAGE_KEY);
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw) as Partial<SavedKnowledgePrefs>;
+    return {
+      tocFloating: typeof parsed.tocFloating === 'boolean' ? parsed.tocFloating : defaults.tocFloating,
+      typewriterMode:
+        typeof parsed.typewriterMode === 'boolean' ? parsed.typewriterMode : defaults.typewriterMode,
+      focusParagraphMode:
+        typeof parsed.focusParagraphMode === 'boolean'
+          ? parsed.focusParagraphMode
+          : defaults.focusParagraphMode,
+      wideWidth: typeof parsed.wideWidth === 'boolean' ? parsed.wideWidth : defaults.wideWidth,
+      showLineNumbers:
+        typeof parsed.showLineNumbers === 'boolean'
+          ? parsed.showLineNumbers
+          : defaults.showLineNumbers,
+      tabsHidden: typeof parsed.tabsHidden === 'boolean' ? parsed.tabsHidden : defaults.tabsHidden,
+      formatSpaceCjkLatin:
+        typeof parsed.formatSpaceCjkLatin === 'boolean'
+          ? parsed.formatSpaceCjkLatin
+          : defaults.formatSpaceCjkLatin,
+      sourceToolbarCollapsed:
+        typeof parsed.sourceToolbarCollapsed === 'boolean'
+          ? parsed.sourceToolbarCollapsed
+          : defaults.sourceToolbarCollapsed,
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+/** 按工作区维度持久化的知识库目录展开态与打开文档会话 */
+export interface SavedKnowledgeWorkspaceSession {
+  expandedDirs: Record<string, boolean>;
+  lastActiveDocPath: string | null;
+  openTabs: string[];
+  pinnedTabs: string[];
+  secondaryDocPath: string | null;
+}
+
+const KB_SESSIONS_STORAGE_KEY = 'anchor_kb_sessions_v1';
+const MAX_SAVED_KB_SESSIONS = 12;
+
+/** 读取指定工作区（storageMode:dataDir）持久化的目录展开态与上次停留文档会话；首次访问返回 null */
+export function readKnowledgeWorkspaceSession(
+  scopeKey: string,
+): SavedKnowledgeWorkspaceSession | null {
+  if (!scopeKey) return null;
+  try {
+    const raw = localStorage.getItem(KB_SESSIONS_STORAGE_KEY);
+    if (!raw) return null;
+    const all = JSON.parse(raw) as Record<string, Partial<SavedKnowledgeWorkspaceSession>>;
+    const hit = all[scopeKey];
+    if (!hit || typeof hit !== 'object') return null;
+    const expandedDirs: Record<string, boolean> = {};
+    if (hit.expandedDirs && typeof hit.expandedDirs === 'object') {
+      for (const [k, v] of Object.entries(hit.expandedDirs)) {
+        if (v === true) expandedDirs[k] = true;
+      }
+    }
+    return {
+      expandedDirs,
+      lastActiveDocPath: typeof hit.lastActiveDocPath === 'string' ? hit.lastActiveDocPath : null,
+      openTabs: Array.isArray(hit.openTabs)
+        ? hit.openTabs.filter((x): x is string => typeof x === 'string')
+        : [],
+      pinnedTabs: Array.isArray(hit.pinnedTabs)
+        ? hit.pinnedTabs.filter((x): x is string => typeof x === 'string')
+        : [],
+      secondaryDocPath: typeof hit.secondaryDocPath === 'string' ? hit.secondaryDocPath : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** 原子持久化指定工作区的目录展开态与打开文档会话（最多保留最近 12 个工作区记录） */
+export function writeKnowledgeWorkspaceSession(
+  scopeKey: string,
+  session: SavedKnowledgeWorkspaceSession,
+): void {
+  if (!scopeKey) return;
+  try {
+    const raw = localStorage.getItem(KB_SESSIONS_STORAGE_KEY);
+    const all: Record<string, SavedKnowledgeWorkspaceSession> = raw ? JSON.parse(raw) : {};
+    // 仅持久化处于展开态的文件夹键，保持存储精简
+    const compactExpanded: Record<string, boolean> = {};
+    for (const [k, v] of Object.entries(session.expandedDirs)) {
+      if (v) compactExpanded[k] = true;
+    }
+    delete all[scopeKey];
+    all[scopeKey] = {
+      expandedDirs: compactExpanded,
+      lastActiveDocPath: session.lastActiveDocPath,
+      openTabs: session.openTabs.slice(0, 24),
+      pinnedTabs: session.pinnedTabs.slice(0, 24),
+      secondaryDocPath: session.secondaryDocPath,
+    };
+    const keys = Object.keys(all);
+    if (keys.length > MAX_SAVED_KB_SESSIONS) {
+      for (const oldKey of keys.slice(0, keys.length - MAX_SAVED_KB_SESSIONS)) {
+        delete all[oldKey];
+      }
+    }
+    localStorage.setItem(KB_SESSIONS_STORAGE_KEY, JSON.stringify(all));
+  } catch {
+    // 忽略受限存储异常
+  }
+}
+
+/** 将知识库写作视图偏好原子写回 localStorage */
+function writeSavedKnowledgePrefs(prefs: SavedKnowledgePrefs): void {
+  try {
+    localStorage.setItem(KB_PREFS_STORAGE_KEY, JSON.stringify(prefs));
+    localStorage.setItem('anchor_kb_toc_floating_v1', prefs.tocFloating ? '1' : '0');
+  } catch {
+    // 忽略受限存储异常
+  }
 }
 
 /** 构造默认的跨视图状态切片 */
@@ -184,13 +351,27 @@ function createDefaultViewState(today: string): ViewStateSlice {
       searchQuery: '',
       showDone: false,
     },
-    knowledge: {
-      treeQuery: '',
-      viewMode: 'view',
-      sidebarCollapsed: false,
-      tocOpen: false,
-      collapsedFolders: [],
-    },
+    knowledge: (() => {
+      const savedKb = readSavedKnowledgePrefs();
+      return {
+        treeQuery: '',
+        viewMode: 'view' as KnowledgeViewModeKey,
+        editSourceMode: false,
+        sidebarCollapsed: false,
+        tocOpen: false,
+        tocFloating: savedKb.tocFloating,
+        openTabs: [],
+        pinnedTabs: [],
+        secondaryDocPath: null,
+        typewriterMode: savedKb.typewriterMode,
+        focusParagraphMode: savedKb.focusParagraphMode,
+        wideWidth: savedKb.wideWidth,
+        showLineNumbers: savedKb.showLineNumbers,
+        tabsHidden: savedKb.tabsHidden,
+        formatSpaceCjkLatin: savedKb.formatSpaceCjkLatin,
+        sourceToolbarCollapsed: savedKb.sourceToolbarCollapsed,
+      };
+    })(),
     notes: {
       query: '',
       activeTag: '',
@@ -767,15 +948,43 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
     },
 
     patchViewState: (section, patch) => {
-      set((s) => ({
-        viewState: {
-          ...s.viewState,
-          [section]: {
-            ...s.viewState[section],
-            ...patch,
+      set((s) => {
+        const nextSection = {
+          ...s.viewState[section],
+          ...patch,
+        };
+        if (section === 'knowledge') {
+          const kb = nextSection as ViewStateSlice['knowledge'];
+          const p = patch as Partial<ViewStateSlice['knowledge']>;
+          if (
+            typeof p.tocFloating === 'boolean' ||
+            typeof p.typewriterMode === 'boolean' ||
+            typeof p.focusParagraphMode === 'boolean' ||
+            typeof p.wideWidth === 'boolean' ||
+            typeof p.showLineNumbers === 'boolean' ||
+            typeof p.tabsHidden === 'boolean' ||
+            typeof p.formatSpaceCjkLatin === 'boolean' ||
+            typeof p.sourceToolbarCollapsed === 'boolean'
+          ) {
+            writeSavedKnowledgePrefs({
+              tocFloating: kb.tocFloating,
+              typewriterMode: kb.typewriterMode,
+              focusParagraphMode: kb.focusParagraphMode,
+              wideWidth: kb.wideWidth,
+              showLineNumbers: kb.showLineNumbers,
+              tabsHidden: kb.tabsHidden,
+              formatSpaceCjkLatin: kb.formatSpaceCjkLatin,
+              sourceToolbarCollapsed: kb.sourceToolbarCollapsed,
+            });
+          }
+        }
+        return {
+          viewState: {
+            ...s.viewState,
+            [section]: nextSection,
           },
-        },
-      }));
+        };
+      });
     },
 
     resetViewState: () => {
@@ -1491,6 +1700,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
           inspector: null,
           taskProjectFilter: '',
           focusedNoteId: null,
+          activeDocPath: null,
           viewState: createDefaultViewState(get().today),
           syncStatus: 'saved',
         });
@@ -1534,6 +1744,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
           inspector: null,
           taskProjectFilter: '',
           focusedNoteId: null,
+          activeDocPath: null,
           viewState: createDefaultViewState(get().today),
           syncStatus: 'saved',
         });
@@ -2494,6 +2705,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
           ? {
               taskProjectFilter: '',
               focusedNoteId: null,
+              activeDocPath: null,
               viewState: createDefaultViewState(get().today),
             }
           : {}),
@@ -2542,6 +2754,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
         inspector: null,
         taskProjectFilter: '',
         focusedNoteId: null,
+        activeDocPath: null,
         viewState: createDefaultViewState(get().today),
       });
       syncTrayForData(wiped, get().config.lang);

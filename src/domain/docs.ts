@@ -1,5 +1,6 @@
 import type { Note } from './types';
 import {
+  extractFrontmatter,
   isCodeFenceClose,
   markdownToPlainText,
   matchCodeFenceStart,
@@ -53,9 +54,28 @@ export interface DocStats {
   readMinutes: number;
 }
 
+export interface DetailedDocStats extends DocStats {
+  cjkChars: number;
+  latinWords: number;
+  charsWithSpaces: number;
+  lines: number;
+  paragraphs: number;
+}
+
+export interface ResolvedDocLink {
+  targetDocRelPath: string | null;
+  anchor: string | null;
+}
+
 export type DocSortBy = 'manual' | 'name' | 'updated';
 export type DocOrderMap = Record<string, string[]>;
-export type DocTemplateKind = 'blank' | 'daily' | 'meeting';
+export type DocTemplateKind =
+  | 'blank'
+  | 'daily'
+  | 'meeting'
+  | 'tech'
+  | 'troubleshoot'
+  | 'reading';
 
 export const DEFAULT_DOCS_SIDEBAR_WIDTH = 252;
 export const MIN_DOCS_SIDEBAR_WIDTH = 200;
@@ -111,8 +131,18 @@ export function getBaseName(relPath: string): string {
   return idx === -1 ? norm : norm.slice(idx + 1);
 }
 
+/** 判断知识库相对路径是否为 PDF 文档 */
+export function isPdfDocPath(relPath: string | null | undefined): boolean {
+  return Boolean(relPath && /\.pdf$/i.test(relPath));
+}
+
 export function stripMdExtension(name: string): string {
   return name.replace(/\.md$/i, '');
+}
+
+/** 剥离知识库支持的文件扩展名（`.md` 或 `.pdf`）用于标题与目录树展示 */
+export function stripDocExtension(name: string): string {
+  return name.replace(/\.(?:md|pdf)$/i, '');
 }
 
 export function sanitizeEntryName(raw: string): string {
@@ -127,6 +157,13 @@ export function sanitizeEntryName(raw: string): string {
 export function ensureMdFileName(raw: string): string {
   const clean = sanitizeEntryName(stripMdExtension(raw));
   return `${clean || '未命名文档'}.md`;
+}
+
+/** 根据原文档类型规范化重命名后的文件名（保留 `.md` 或 `.pdf` 后缀） */
+export function ensureDocFileName(raw: string, isPdf: boolean): string {
+  if (!isPdf) return ensureMdFileName(raw);
+  const clean = sanitizeEntryName(stripDocExtension(raw));
+  return `${clean || '未命名文档'}.pdf`;
 }
 
 export function joinDocRelPath(parentDir: string, name: string): string {
@@ -417,12 +454,15 @@ export function pruneDocOrderOnDelete(
 }
 
 export function extractToc(markdown: string): DocTocItem[] {
-  const lines = (markdown || '').replace(/\r\n?/g, '\n').split('\n');
+  const normalized = (markdown || '').replace(/\r\n?/g, '\n');
+  const lines = normalized.split('\n');
+  const fm = extractFrontmatter(normalized);
+  const startLine = fm ? fm.lineCount : 0;
   const toc: DocTocItem[] = [];
   let fence: CodeFenceState | null = null;
   let headingIdx = 0;
 
-  for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
+  for (let lineIndex = startLine; lineIndex < lines.length; lineIndex += 1) {
     const line = lines[lineIndex];
     if (fence) {
       if (isCodeFenceClose(line, fence)) fence = null;
@@ -457,9 +497,12 @@ export function extractToc(markdown: string): DocTocItem[] {
 }
 
 export function countDocStats(markdown: string): DocStats {
-  const plain = (markdown || '')
+  const normalized = (markdown || '').replace(/\r\n?/g, '\n');
+  const fm = extractFrontmatter(normalized);
+  const body = fm ? fm.body : normalized;
+  const plain = body
     .replace(/```[\s\S]*?```/g, (m) => m.replace(/```[^\n]*/g, ''))
-    .replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1')
+    .replace(/!\[([^\]]*)\]\([^)]+\)(?:\{[^}\n]+\})?/g, '$1')
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
     .replace(/[#>*`~_|=-]/g, ' ')
     .trim();
@@ -467,15 +510,150 @@ export function countDocStats(markdown: string): DocStats {
   if (!plain) return { words: 0, chars: 0, readMinutes: 0 };
 
   const cjkMatches = plain.match(/[\u4E00-\u9FFF\u3400-\u4DBF\uF900-\uFAFF]/g) || [];
-  const latinWords = plain
-    .replace(/[\u4E00-\u9FFF\u3400-\u4DBF\uF900-\uFAFF]/g, ' ')
-    .split(/\s+/)
-    .filter(Boolean);
+  // 仅统计真实拉丁字母与数字单词，彻底排除中文与英文标点符号被误计为英文词
+  const latinWords =
+    plain
+      .replace(/[\u4E00-\u9FFF\u3400-\u4DBF\uF900-\uFAFF]/g, ' ')
+      .match(/[A-Za-z0-9]+(?:['’.-][A-Za-z0-9]+)*/g) || [];
 
   const words = cjkMatches.length + latinWords.length;
   const chars = plain.replace(/\s+/g, '').length;
   const readMinutes = Math.max(1, Math.ceil(words / 300));
   return { words, chars, readMinutes };
+}
+
+/** 统计文档或选区的精细字数指标（中文字符数、英文词数、含/不含空白字符数、行数与段落数） */
+export function countDetailedDocStats(markdown: string): DetailedDocStats {
+  const normalized = (markdown || '').replace(/\r\n?/g, '\n');
+  const fm = extractFrontmatter(normalized);
+  const body = fm ? fm.body : normalized;
+  const lines = body ? body.split('\n').length : 0;
+  const paragraphs = body
+    .split(/\n{2,}/)
+    .map((b) => b.trim())
+    .filter(Boolean).length;
+
+  const plain = body
+    .replace(/```[\s\S]*?```/g, (m) => m.replace(/```[^\n]*/g, ''))
+    .replace(/!\[([^\]]*)\]\([^)]+\)(?:\{[^}\n]+\})?/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/[#>*`~_|=-]/g, ' ')
+    .trim();
+
+  if (!plain) {
+    return {
+      words: 0,
+      chars: 0,
+      charsWithSpaces: body.length,
+      cjkChars: 0,
+      latinWords: 0,
+      lines,
+      paragraphs,
+      readMinutes: 0,
+    };
+  }
+
+  const cjkMatches = plain.match(/[\u4E00-\u9FFF\u3400-\u4DBF\uF900-\uFAFF]/g) || [];
+  // 仅统计真实拉丁字母与数字单词，避免中文标点符号虚增英文词数与总字数
+  const latinList =
+    plain
+      .replace(/[\u4E00-\u9FFF\u3400-\u4DBF\uF900-\uFAFF]/g, ' ')
+      .match(/[A-Za-z0-9]+(?:['’.-][A-Za-z0-9]+)*/g) || [];
+
+  const cjkChars = cjkMatches.length;
+  const latinWords = latinList.length;
+  const words = cjkChars + latinWords;
+  const chars = plain.replace(/\s+/g, '').length;
+  const readMinutes = Math.max(1, Math.ceil(words / 300));
+  return {
+    words,
+    chars,
+    charsWithSpaces: body.length,
+    cjkChars,
+    latinWords,
+    lines,
+    paragraphs,
+    readMinutes,
+  };
+}
+
+/** 将文档内的相对 `.md` 链接或 `#章节` 锚点解析为规范化的知识库目标路径与章节锚点 */
+export function resolveDocRelativeLink(
+  currentDocRelPath: string,
+  rawHref: string,
+): ResolvedDocLink | null {
+  const s = (rawHref || '').trim();
+  if (!s) return null;
+  if (s.startsWith('#')) {
+    const anchor = decodeAnchorSafely(s.slice(1));
+    return { targetDocRelPath: null, anchor: anchor || null };
+  }
+  const hashIdx = s.indexOf('#');
+  const rawPathPart = hashIdx >= 0 ? s.slice(0, hashIdx) : s;
+  const rawAnchorPart = hashIdx >= 0 ? s.slice(hashIdx + 1) : '';
+  const decodedPath = decodeAnchorSafely(rawPathPart).replace(/\\/g, '/');
+  if (!decodedPath || !/\.(?:md|pdf)$/i.test(decodedPath)) return null;
+
+  const baseDir = getParentRelPath(currentDocRelPath);
+  const stack = baseDir ? baseDir.split('/').filter(Boolean) : [];
+  for (const seg of decodedPath.split('/')) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (stack.length === 0) return null;
+      stack.pop();
+    } else {
+      stack.push(seg);
+    }
+  }
+  if (stack.length === 0) return null;
+  return {
+    targetDocRelPath: stack.join('/'),
+    anchor: rawAnchorPart ? decodeAnchorSafely(rawAnchorPart) : null,
+  };
+}
+
+function decodeAnchorSafely(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+/** 规范化标题锚点文本，用于匹配 GitHub 风格连字符锚点或中文标题直链 */
+function normalizeAnchorSlug(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[\s]+/g, '-')
+    .replace(/[^\p{L}\p{N}\-_]/gu, '')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '');
+}
+
+/** 根据锚点名在目录项列表中定位对应章节与序号（支持 `doc-heading-N`、原文本与 Slug 匹配） */
+export function matchHeadingByAnchor(
+  toc: DocTocItem[],
+  anchor: string,
+): { item: DocTocItem; index: number } | null {
+  const clean = (anchor || '').replace(/^#/, '').trim();
+  if (!clean) return null;
+  const exactIdIdx = toc.findIndex((item) => item.id === clean);
+  if (exactIdIdx >= 0) {
+    return { item: toc[exactIdIdx], index: exactIdIdx };
+  }
+  const lowerClean = clean.toLowerCase();
+  const exactTextIdx = toc.findIndex((item) => item.text.trim().toLowerCase() === lowerClean);
+  if (exactTextIdx >= 0) {
+    return { item: toc[exactTextIdx], index: exactTextIdx };
+  }
+  const slugTarget = normalizeAnchorSlug(clean);
+  if (!slugTarget) return null;
+  const slugIdx = toc.findIndex((item) => normalizeAnchorSlug(item.text) === slugTarget);
+  if (slugIdx >= 0) {
+    return { item: toc[slugIdx], index: slugIdx };
+  }
+  return null;
 }
 
 /**
@@ -563,6 +741,7 @@ export function extractExternalMarkdownAssets(markdown: string): ExternalDocAsse
   return results;
 }
 
+/** 按模板类型生成内置 Markdown 模板默认文件名与内容（支持 {{date}}/{{time}}/{{title}} 动态变量） */
 export function buildDocTemplate(
   kind: DocTemplateKind,
   today: string,
@@ -573,22 +752,87 @@ export function buildDocTemplate(
     return {
       fileName: zh ? `${today} 日常记录.md` : `${today} Daily Note.md`,
       content: zh
-        ? `# ${today} 日常记录\n\n## 今日重点\n- [ ] \n\n## 记录与思考\n\n`
-        : `# ${today} Daily Note\n\n## Focus\n- [ ] \n\n## Notes & Thoughts\n\n`,
+        ? `# ${today} 日常记录\n\n> 日期：{{date}}（{{weekday}}） {{time}}\n\n## 今日重点\n- [ ] \n\n## 记录与思考\n\n`
+        : `# ${today} Daily Note\n\n> Date: {{date}} ({{weekday}}) {{time}}\n\n## Focus\n- [ ] \n\n## Notes & Thoughts\n\n`,
     };
   }
   if (kind === 'meeting') {
     return {
       fileName: zh ? `${today} 会议纪要.md` : `${today} Meeting Notes.md`,
       content: zh
-        ? `# 会议纪要（${today}）\n\n- **主题**：\n- **参与人**：\n\n## 核心结论\n1. \n\n## 行动项\n- [ ] \n`
-        : `# Meeting Notes (${today})\n\n- **Topic**: \n- **Attendees**: \n\n## Key Decisions\n1. \n\n## Action Items\n- [ ] \n`,
+        ? `# 会议纪要（${today}）\n\n- **时间**：{{datetime}}（{{weekday}}）\n- **主题**：\n- **参与人**：\n\n## 核心结论\n1. \n\n## 行动项\n- [ ] \n`
+        : `# Meeting Notes (${today})\n\n- **Time**: {{datetime}} ({{weekday}})\n- **Topic**: \n- **Attendees**: \n\n## Key Decisions\n1. \n\n## Action Items\n- [ ] \n`,
+    };
+  }
+  if (kind === 'tech') {
+    return {
+      fileName: zh ? `${today} 技术方案设计.md` : `${today} Tech Design Spec.md`,
+      content: zh
+        ? `# {{title}}\n\n- **作者**：\n- **创建日期**：{{date}}\n- **状态**：草案\n\n## 1. 背景与目标\n\n## 2. 架构与核心流程\n\n## 3. 数据模型与接口变更\n\n## 4. 风险评估与回滚方案\n\n## 5. 实施里程碑\n- [ ] 方案评审\n- [ ] 研发与联调\n- [ ] 灰度与验证\n`
+        : `# {{title}}\n\n- **Author**: \n- **Date**: {{date}}\n- **Status**: Draft\n\n## 1. Context & Goals\n\n## 2. Architecture & Flow\n\n## 3. Data Model & API Changes\n\n## 4. Risks & Rollback Plan\n\n## 5. Milestones\n- [ ] Design review\n- [ ] Implementation & testing\n- [ ] Rollout & verification\n`,
+    };
+  }
+  if (kind === 'troubleshoot') {
+    return {
+      fileName: zh ? `${today} 故障排查复盘.md` : `${today} Incident Postmortem.md`,
+      content: zh
+        ? `# {{title}}\n\n- **发生时间**：{{datetime}}\n- **影响范围**：\n- **当前状态**：定位中 / 已恢复\n\n## 1. 现象与告警\n\n## 2. 排查时间线\n| 时间 | 操作与发现 | 负责人 |\n| --- | --- | --- |\n| {{time}} |  |  |\n\n## 3. 根因分析\n\n## 4. 止血与修复方案\n\n## 5. 长期改进项\n- [ ] \n`
+        : `# {{title}}\n\n- **Occurred At**: {{datetime}}\n- **Impact**: \n- **Status**: Investigating / Resolved\n\n## 1. Symptoms & Alerts\n\n## 2. Investigation Timeline\n| Time | Action & Findings | Owner |\n| --- | --- | --- |\n| {{time}} |  |  |\n\n## 3. Root Cause\n\n## 4. Mitigation & Fix\n\n## 5. Follow-up Actions\n- [ ] \n`,
+    };
+  }
+  if (kind === 'reading') {
+    return {
+      fileName: zh ? `${today} 读书笔记.md` : `${today} Reading Notes.md`,
+      content: zh
+        ? `# {{title}}\n\n- **来源 / 作者**：\n- **记录日期**：{{date}}\n- **关键词**：\n\n## 核心观点\n1. \n\n## 精彩摘录\n> \n\n## 思考与启发\n\n## 行动转化\n- [ ] \n`
+        : `# {{title}}\n\n- **Source / Author**: \n- **Date**: {{date}}\n- **Tags**: \n\n## Key Takeaways\n1. \n\n## Highlights\n> \n\n## Reflections\n\n## Actionable Next Steps\n- [ ] \n`,
     };
   }
   return {
     fileName: zh ? '未命名文档.md' : 'Untitled.md',
     content: zh ? '# 未命名文档\n\n' : '# Untitled\n\n',
   };
+}
+
+const WEEKDAYS_ZH = ['星期日', '星期一', '星期二', '星期三', '星期四', '星期五', '星期六'];
+const WEEKDAYS_EN = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+
+/** 渲染文档模板中的动态占位符变量（{{date}}、{{time}}、{{datetime}}、{{weekday}}、{{title}}） */
+export function renderDocTemplateVariables(
+  raw: string,
+  ctx: { title?: string; date?: Date; lang?: 'zh' | 'en' },
+): string {
+  const now = ctx.date ?? new Date();
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const dateStr = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+  const timeStr = `${pad(now.getHours())}:${pad(now.getMinutes())}`;
+  const datetimeStr = `${dateStr} ${timeStr}`;
+  const weekday =
+    ctx.lang === 'en' ? WEEKDAYS_EN[now.getDay()] : WEEKDAYS_ZH[now.getDay()];
+  const title = (ctx.title ?? '').trim() || (ctx.lang === 'en' ? 'Untitled' : '未命名文档');
+
+  const vars: Record<string, string> = {
+    date: dateStr,
+    time: timeStr,
+    datetime: datetimeStr,
+    weekday,
+    title,
+  };
+  return raw.replace(/\{\{\s*(date|time|datetime|weekday|title)\s*\}\}/gi, (match, key: string) => {
+    const lower = key.toLowerCase();
+    return Object.prototype.hasOwnProperty.call(vars, lower) ? vars[lower] : match;
+  });
+}
+
+/** 扫描知识库顶层 `_templates/` 目录下的全部自定义 Markdown 模板文件（忽略大小写，按名称排序） */
+export function listCustomTemplateEntries(entries: DocEntry[]): DocEntry[] {
+  return entries
+    .filter((entry) => {
+      if (entry.isDir) return false;
+      const lower = entry.relPath.toLowerCase();
+      return lower.startsWith('_templates/') && lower.endsWith('.md');
+    })
+    .sort((a, b) => a.name.localeCompare(b.name, 'zh-CN', { numeric: true, sensitivity: 'base' }));
 }
 
 export type ConsolidateNotesOrder = 'asc' | 'desc';
@@ -789,4 +1033,134 @@ export function buildConsolidatedNotesMarkdown(
     return `${header}\n`;
   }
   return `${header}\n\n${nonEmptySections.join('\n\n---\n\n')}\n`;
+}
+
+/** 对相对链接中的空格与括号进行最小安全编码，保留中文直观可读且兼容 Markdown 链接解析 */
+function encodeMarkdownLinkSegment(raw: string): string {
+  return raw
+    .replace(/%/g, '%25')
+    .replace(/ /g, '%20')
+    .replace(/\(/g, '%28')
+    .replace(/\)/g, '%29')
+    .replace(/#/g, '%23');
+}
+
+/** 计算从当前文档路径指向目标文档路径的标准相对路径（如 `./架构.md` 或 `../设计/规范.md`） */
+export function computeRelativeDocPath(
+  fromDocRelPath: string,
+  targetDocRelPath: string,
+): string {
+  const fromDir = getParentRelPath(fromDocRelPath);
+  const targetNorm = normalizeDocRelPath(targetDocRelPath);
+  if (!targetNorm) return '';
+
+  const fromParts = fromDir ? fromDir.split('/').filter(Boolean) : [];
+  const targetParts = targetNorm.split('/').filter(Boolean);
+  let common = 0;
+  while (
+    common < fromParts.length &&
+    common < targetParts.length - 1 &&
+    fromParts[common] === targetParts[common]
+  ) {
+    common += 1;
+  }
+
+  const upCount = fromParts.length - common;
+  const downParts = targetParts.slice(common).map(encodeMarkdownLinkSegment);
+  if (upCount === 0) {
+    return `./${downParts.join('/')}`;
+  }
+  return `${'../'.repeat(upCount)}${downParts.join('/')}`;
+}
+
+/** 构造跨文档或带章节锚点的标准 Markdown 引用链接（可直接粘贴并在应用内直达） */
+export function buildDocMarkdownLink(
+  fromDocRelPath: string,
+  targetDocRelPath: string,
+  anchorText?: string,
+): string {
+  const relPath = computeRelativeDocPath(fromDocRelPath, targetDocRelPath);
+  const docTitle = escapeMdBracketText(stripDocExtension(getBaseName(targetDocRelPath))) || '文档';
+  const cleanAnchor = anchorText ? escapeMdBracketText(anchorText) : '';
+  if (!cleanAnchor) {
+    return `[${docTitle}](${relPath})`;
+  }
+  const encodedAnchor = encodeMarkdownLinkSegment(cleanAnchor);
+  return `[${docTitle} § ${cleanAnchor}](${relPath}#${encodedAnchor})`;
+}
+
+/** 构造仅限当前文档内部跳转的 `#章节锚点` 标准 Markdown 链接 */
+export function buildHeadingAnchorLink(anchorText: string): string {
+  const cleanAnchor = escapeMdBracketText(anchorText);
+  if (!cleanAnchor) return '';
+  const encodedAnchor = encodeMarkdownLinkSegment(cleanAnchor);
+  return `[${cleanAnchor}](#${encodedAnchor})`;
+}
+
+/** 统计每个文件夹递归包含的 Markdown 文档总数（不含子文件夹本身） */
+export function countFolderDocsMap(entries: DocEntry[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const entry of entries) {
+    if (entry.isDir) {
+      if (!counts.has(entry.relPath)) {
+        counts.set(entry.relPath, 0);
+      }
+      continue;
+    }
+    let parent = getParentRelPath(entry.relPath);
+    while (parent) {
+      counts.set(parent, (counts.get(parent) ?? 0) + 1);
+      parent = getParentRelPath(parent);
+    }
+  }
+  return counts;
+}
+
+/** 将当前展开状态的文档树按视觉渲染顺序扁平化，供目录树键盘方向键导航使用 */
+export function flattenVisibleTreeNodes(
+  nodes: DocTreeNode[],
+  expandedDirs: Record<string, boolean>,
+  forceExpandAll: boolean,
+): DocTreeNode[] {
+  const result: DocTreeNode[] = [];
+  const walk = (list: DocTreeNode[]) => {
+    for (const node of list) {
+      result.push(node);
+      const isExpanded = forceExpandAll || Boolean(expandedDirs[node.entry.relPath]);
+      if (node.entry.isDir && isExpanded && node.children.length > 0) {
+        walk(node.children);
+      }
+    }
+  };
+  walk(nodes);
+  return result;
+}
+
+/** 为「创建副本」在同级目录下生成大小写不敏感的无碰撞副本路径（自动递增编号） */
+export function resolveDuplicateDocRelPath(
+  existingRelPaths: string[],
+  sourceRelPath: string,
+  lang: 'zh' | 'en',
+): string {
+  const existingLower = new Set(
+    existingRelPaths.map((p) => normalizeDocRelPath(p).toLowerCase()),
+  );
+  const parentDir = getParentRelPath(sourceRelPath);
+  const baseName = stripMdExtension(getBaseName(sourceRelPath)) || (lang === 'en' ? 'Untitled' : '未命名文档');
+  const suffixWord = lang === 'en' ? 'Copy' : '副本';
+
+  const firstCandidate = joinDocRelPath(parentDir, `${baseName} ${suffixWord}.md`);
+  if (!existingLower.has(firstCandidate.toLowerCase())) {
+    return firstCandidate;
+  }
+
+  let idx = 2;
+  while (idx < 1000) {
+    const candidate = joinDocRelPath(parentDir, `${baseName} ${suffixWord} ${idx}.md`);
+    if (!existingLower.has(candidate.toLowerCase())) {
+      return candidate;
+    }
+    idx += 1;
+  }
+  return joinDocRelPath(parentDir, `${baseName} ${suffixWord} ${Date.now()}.md`);
 }

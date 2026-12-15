@@ -1,13 +1,22 @@
-import { lazy, StrictMode, Suspense, type ReactNode } from 'react';
+import { lazy, StrictMode, Suspense, useCallback, useEffect, useState, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow';
 import { isStickyColor } from './domain/stickies';
 import type { StickyColor } from './domain/types';
+import {
+  shouldAutoPlayStartupSplash,
+  subscribeStartupSplashReplay,
+} from './services/startupSplash';
 import { isTauriRuntime } from './services/storage';
 import './styles/base-shared.css';
 
-// 按窗口路由按需懒加载，避免轻量贴图/晾衣绳/截图浮窗解析全量主包、TipTap 与 9 大视图
-const App = lazy(() => import('./App').then((m) => ({ default: m.App })));
+// 按窗口路由按需懒加载，确保轻量贴图/晾衣绳/截图/便签浮窗零开场动画与零主包代码混入
+const loadApp = () => import('./App').then((m) => ({ default: m.App }));
+const loadStartupSplash = () =>
+  import('./components/StartupSplashOverlay').then((m) => ({ default: m.StartupSplashOverlay }));
+
+const App = lazy(loadApp);
+const StartupSplashOverlay = lazy(loadStartupSplash);
 const QuickCaptureWindow = lazy(() =>
   import('./components/QuickCaptureWindow').then((m) => ({ default: m.QuickCaptureWindow })),
 );
@@ -88,6 +97,70 @@ function resolveWindowRoute(): WindowRoute {
 }
 
 /**
+ * 主工作台启动宿主：在主窗口冷启动首帧即并行挂载「星盘引力融合」开场动画，
+ * 同时响应设置页「预览开场」一键重播，且严格隔离于所有轻量悬浮副窗之外。
+ */
+function MainWindowBootHost() {
+  const [splashState, setSplashState] = useState<{
+    open: boolean;
+    isReplay: boolean;
+    runKey: number;
+  }>(() => ({
+    open: shouldAutoPlayStartupSplash(),
+    isReplay: false,
+    runKey: 0,
+  }));
+
+  useEffect(() => {
+    return subscribeStartupSplashReplay(() => {
+      setSplashState((prev) => ({
+        open: true,
+        isReplay: true,
+        runKey: prev.runKey + 1,
+      }));
+    });
+  }, []);
+
+  const handleSplashDone = useCallback(() => {
+    setSplashState((prev) => (prev.open ? { ...prev, open: false } : prev));
+  }, []);
+
+  return (
+    <>
+      <Suspense
+        fallback={
+          <div
+            data-tauri-drag-region="deep"
+            className="h-full w-full"
+            style={{
+              backgroundColor: 'var(--bg-canvas)',
+              backgroundImage: 'var(--bg-canvas-glow)',
+            }}
+          />
+        }
+      >
+        <App />
+      </Suspense>
+      {splashState.open && (
+        <Suspense
+          fallback={
+            <div className="ap-splash-root" aria-hidden="true">
+              <div className="ap-splash-backdrop" />
+            </div>
+          }
+        >
+          <StartupSplashOverlay
+            key={splashState.runKey}
+            isReplay={splashState.isReplay}
+            onDone={handleSplashDone}
+          />
+        </Suspense>
+      )}
+    </>
+  );
+}
+
+/**
  * 按窗口路由渲染对应的懒加载根组件，避免多层嵌套三元表达式。
  */
 function renderWindowRoot(target: WindowRoute): ReactNode {
@@ -109,11 +182,19 @@ function renderWindowRoot(target: WindowRoute): ReactNode {
         />
       );
     default:
-      return <App />;
+      return <MainWindowBootHost />;
   }
 }
 
 const route = resolveWindowRoute();
+
+// 主窗口在模块顶层并行预拉 App 与开场分包，兼顾零延迟首帧与轻量副窗 0 字节混入
+if (route.kind === 'main') {
+  void loadApp();
+  if (shouldAutoPlayStartupSplash()) {
+    void loadStartupSplash();
+  }
+}
 
 // Synchronously mark transparent overlay/floating windows BEFORE React mounts so `#root` never
 // paints an opaque Obsidian/Porcelain canvas frame behind transparent NSPanel / WebView2 windows.
@@ -127,23 +208,12 @@ if (
   document.documentElement.classList.add('ap-transparent-root');
 }
 
-const rootFallback: ReactNode =
-  route.kind === 'main' ? (
-    <div
-      data-tauri-drag-region="deep"
-      className="h-full flex items-center justify-center text-[13px] select-none"
-      style={{
-        backgroundColor: 'var(--bg-canvas)',
-        backgroundImage: 'var(--bg-canvas-glow)',
-        color: 'var(--text-3)',
-      }}
-    >
-      Loading Anchor…
-    </div>
-  ) : null;
-
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <Suspense fallback={rootFallback}>{renderWindowRoot(route)}</Suspense>
+    {route.kind === 'main' ? (
+      <MainWindowBootHost />
+    ) : (
+      <Suspense fallback={null}>{renderWindowRoot(route)}</Suspense>
+    )}
   </StrictMode>,
 );

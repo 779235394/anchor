@@ -1,6 +1,7 @@
 use crate::docs::{
-    create_doc_folder, delete_doc_entry, list_docs_tree, read_doc_file, rename_doc_entry,
-    resolve_doc_path, search_docs, write_doc_file, DocEntry, DocFileContent,
+    create_doc_folder, delete_doc_entry, list_docs_tree, migrate_doc_history_on_rename,
+    read_doc_file, record_doc_history_snapshot, rename_doc_entry_with_rewrites, resolve_doc_path,
+    search_docs, write_doc_file, DocEntry, DocFileContent,
 };
 use crate::mobile_tunnel::{TunnelHandle, TunnelStatus};
 use crate::storage::{
@@ -115,6 +116,7 @@ pub type UiPrefsProvider = Arc<dyn Fn() -> MobileUiPrefs + Send + Sync>;
 pub type StaticAssetLoader = Arc<dyn Fn(&str) -> Option<StaticAsset> + Send + Sync>;
 pub type ShardEventEmitter = Arc<dyn Fn(MobileShardUpdateEvent) + Send + Sync>;
 pub type DocsEventEmitter = Arc<dyn Fn() + Send + Sync>;
+pub type DocsLinksRewrittenEmitter = Arc<dyn Fn(Vec<String>) + Send + Sync>;
 pub type StatusEventEmitter = Arc<dyn Fn(MobileServerStatus) + Send + Sync>;
 
 struct StoredSession {
@@ -157,6 +159,7 @@ pub struct MobileHttpContext {
     asset_loader: StaticAssetLoader,
     on_shard_update: ShardEventEmitter,
     on_docs_update: DocsEventEmitter,
+    on_docs_links_rewritten: DocsLinksRewrittenEmitter,
     on_status_change: StatusEventEmitter,
     sse_tx: broadcast::Sender<String>,
     /// 停服取消信号通道，用于瞬间终止所有活跃 SSE 长连接防止优雅停机阻塞
@@ -594,6 +597,7 @@ impl MobileServerState {
         asset_loader: StaticAssetLoader,
         on_shard_update: ShardEventEmitter,
         on_docs_update: DocsEventEmitter,
+        on_docs_links_rewritten: DocsLinksRewrittenEmitter,
         on_status_change: StatusEventEmitter,
         thumb_cache_dir: PathBuf,
     ) -> Self {
@@ -619,6 +623,7 @@ impl MobileServerState {
             asset_loader,
             on_shard_update,
             on_docs_update,
+            on_docs_links_rewritten,
             on_status_change,
             sse_tx,
             sse_stop_tx,
@@ -2450,29 +2455,39 @@ async fn api_docs_write(
 
     let origin = extract_client_id(&headers);
     let dir = (ctx.data_dir)();
+    let cache_root = ctx.thumb_cache_dir.parent().map(|p| p.to_path_buf());
     let shard_lock = ctx.shard_lock.clone();
     let tracker = ctx.tracker.clone();
     let write_res = tokio::task::spawn_blocking(move || -> Result<DocFileContent, DocWriteError> {
-        let _guard = shard_lock.lock().unwrap();
-        if req.create_only {
-            match resolve_doc_path(&dir, &req.rel_path) {
-                Ok((_, full_path)) if full_path.exists() => {
-                    return Err(DocWriteError::AlreadyExists);
+        let saved = {
+            let _guard = shard_lock.lock().unwrap();
+            if req.create_only {
+                match resolve_doc_path(&dir, &req.rel_path) {
+                    Ok((_, full_path)) if full_path.exists() => {
+                        return Err(DocWriteError::AlreadyExists);
+                    }
+                    Err(e) => return Err(DocWriteError::BadRequest(e)),
+                    _ => {}
                 }
-                Err(e) => return Err(DocWriteError::BadRequest(e)),
-                _ => {}
             }
-        }
-        if !req.force {
-            if let Some(expected) = req.expected_updated_at {
-                if let Ok(disk_doc) = read_doc_file(&dir, &req.rel_path) {
-                    if disk_doc.updated_at > expected {
-                        return Err(DocWriteError::Conflict(disk_doc));
+            if !req.force {
+                if let Some(expected) = req.expected_updated_at {
+                    if let Ok(disk_doc) = read_doc_file(&dir, &req.rel_path) {
+                        if disk_doc.updated_at > expected {
+                            return Err(DocWriteError::Conflict(disk_doc));
+                        }
                     }
                 }
             }
+            write_doc_file(&dir, &req.rel_path, &req.content, &tracker)
+                .map_err(DocWriteError::BadRequest)?
+        };
+        // 释放全局 shard_lock 后再落盘单篇历史快照与缓存淘汰扫描，并归一化换行符确保跨端内容哈希一致
+        if let Some(cache_dir) = cache_root.as_deref() {
+            let normalized = saved.content.replace("\r\n", "\n").replace('\r', "\n");
+            record_doc_history_snapshot(cache_dir, &dir, &saved.rel_path, &normalized);
         }
-        write_doc_file(&dir, &req.rel_path, &req.content, &tracker).map_err(DocWriteError::BadRequest)
+        Ok(saved)
     })
     .await;
 
@@ -2565,16 +2580,33 @@ async fn api_docs_rename(
     }
     let origin = extract_client_id(&headers);
     let dir = (ctx.data_dir)();
+    let cache_root = ctx.thumb_cache_dir.parent().map(|p| p.to_path_buf());
     let shard_lock = ctx.shard_lock.clone();
     let tracker = ctx.tracker.clone();
     let res = tokio::task::spawn_blocking(move || {
-        let _guard = shard_lock.lock().unwrap();
-        rename_doc_entry(&dir, &req.old_rel_path, &req.new_rel_path, &tracker)
+        let (renamed, rewritten_paths) = {
+            let _guard = shard_lock.lock().unwrap();
+            rename_doc_entry_with_rewrites(&dir, &req.old_rel_path, &req.new_rel_path, &tracker)?
+        };
+        // 释放全局 shard_lock 后再遍历文档树迁移历史快照，避免阻塞全应用分片写入
+        if let Some(cache_dir) = cache_root.as_deref() {
+            let moved_docs: Vec<String> = list_docs_tree(&dir)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|e| !e.is_dir)
+                .map(|e| e.rel_path)
+                .collect();
+            migrate_doc_history_on_rename(cache_dir, &dir, &req.old_rel_path, &renamed, &moved_docs);
+        }
+        Ok::<(String, Vec<String>), String>((renamed, rewritten_paths))
     })
     .await;
     match res {
-        Ok(Ok(new_path)) => {
+        Ok(Ok((new_path, rewritten_paths))) => {
             (ctx.on_docs_update)();
+            if !rewritten_paths.is_empty() {
+                (ctx.on_docs_links_rewritten)(rewritten_paths);
+            }
             ctx.broadcast_sse_with_origin("docs", origin.as_deref());
             Json(json!({ "relPath": new_path })).into_response()
         }
@@ -3147,6 +3179,7 @@ mod tests {
             }),
             on_shard_update: Arc::new(|_| {}),
             on_docs_update: Arc::new(|| {}),
+            on_docs_links_rewritten: Arc::new(|_| {}),
             on_status_change: Arc::new(|_| {}),
             sse_tx,
             sse_stop_tx,

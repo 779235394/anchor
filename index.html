@@ -5,6 +5,79 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <link rel="icon" type="image/png" href="./app-icon.png" />
     <title>Anchor</title>
+    <style>
+      html[data-theme="dark"]:not(.ap-transparent-root) {
+        background-color: #080a10;
+      }
+      html[data-theme="light"]:not(.ap-transparent-root) {
+        background-color: #e6ecf5;
+      }
+    </style>
+    <script>
+      (function () {
+        var root = document.documentElement;
+        var hash = window.location.hash || '';
+        if (
+          hash === '#clipboard-clothesline' ||
+          hash === '#screenshot-overlay' ||
+          hash.indexOf('#screenshot-pin/') === 0 ||
+          hash.indexOf('#sticky/') === 0
+        ) {
+          root.classList.add('ap-transparent-root');
+          return;
+        }
+        var theme = 'system';
+        var accent = 'blue';
+        var lang = 'zh';
+        try {
+          var qs = new URLSearchParams(window.location.search);
+          if (qs.get('demo') === '1' && !('__TAURI_INTERNALS__' in window)) {
+            var qTheme = qs.get('theme');
+            var qAccent = qs.get('accent');
+            theme = qTheme === 'light' || qTheme === 'dark' ? qTheme : 'dark';
+            if (
+              qAccent === 'blue' ||
+              qAccent === 'indigo' ||
+              qAccent === 'teal' ||
+              qAccent === 'graphite'
+            ) {
+              accent = qAccent;
+            }
+            lang = qs.get('lang') === 'en' ? 'en' : 'zh';
+          } else {
+            var raw = window.localStorage.getItem('anchor_boot_visual_v1');
+            if (raw) {
+              var parsed = JSON.parse(raw);
+              if (
+                parsed &&
+                (parsed.theme === 'light' || parsed.theme === 'dark' || parsed.theme === 'system')
+              ) {
+                theme = parsed.theme;
+              }
+              if (
+                parsed &&
+                (parsed.accent === 'blue' ||
+                  parsed.accent === 'indigo' ||
+                  parsed.accent === 'teal' ||
+                  parsed.accent === 'graphite')
+              ) {
+                accent = parsed.accent;
+              }
+              if (parsed && parsed.lang === 'en') {
+                lang = 'en';
+              }
+            }
+          }
+        } catch (e) {}
+        var resolved = theme;
+        if (theme === 'system') {
+          resolved = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+        }
+        root.dataset.theme = resolved;
+        root.dataset.accent = accent;
+        root.lang = lang === 'en' ? 'en' : 'zh-CN';
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>
