@@ -11,10 +11,11 @@ const ACCENT_PALETTE: Record<
   AccentKey,
   { primary: [number, number, number]; secondary: [number, number, number] }
 > = {
-  blue: { primary: [10, 132, 255], secondary: [56, 189, 248] },
-  indigo: { primary: [99, 102, 241], secondary: [56, 189, 248] },
-  teal: { primary: [20, 184, 166], secondary: [56, 189, 248] },
-  graphite: { primary: [148, 163, 184], secondary: [100, 116, 139] },
+  brass: { primary: [201, 160, 99], secondary: [106, 175, 207] },
+  blue: { primary: [61, 142, 240], secondary: [106, 175, 207] },
+  chart: { primary: [106, 175, 207], secondary: [61, 142, 240] },
+  green: { primary: [76, 195, 138], secondary: [106, 175, 207] },
+  graphite: { primary: [180, 182, 186], secondary: [108, 122, 131] },
 };
 
 interface DepthParticle {

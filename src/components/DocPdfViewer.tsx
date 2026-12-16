@@ -125,6 +125,8 @@ export interface DocPdfViewerProps {
   lang: 'zh' | 'en';
   /** 滚动比例回调（可选，供双文档对照同步滚动使用） */
   onScrollRatioChange?: (ratio: number) => void;
+  /** 页码与缩放状态变化回调（供知识库底部 26px 状态栏实时展示，D6） */
+  onStatusChange?: (info: { currentPage: number; pageCount: number; scalePercent: number }) => void;
 }
 
 /** 知识库只读 PDF 按需懒加载预览组件（支持视口虚拟化、适宽/缩放、旋转与快速翻页） */
@@ -133,6 +135,7 @@ export function DocPdfViewer({
   refreshSignal = 0,
   lang,
   onScrollRatioChange,
+  onStatusChange,
 }: DocPdfViewerProps) {
   const zh = lang !== 'en';
   const scrollHostRef = useRef<HTMLDivElement | null>(null);
@@ -342,133 +345,135 @@ export function DocPdfViewer({
   const zoomPercent = Math.round(effectiveScale * 100);
   const pageNumbers = Array.from({ length: pageCount }, (_, i) => i + 1);
 
+  // 向知识库底部 26px 状态栏同步当前页码、总页数与缩放比例
+  useEffect(() => {
+    onStatusChange?.({ currentPage, pageCount, scalePercent: zoomPercent });
+  }, [currentPage, pageCount, zoomPercent, onStatusChange]);
+
   return (
-    <div className="flex-1 min-w-0 h-full flex flex-col overflow-hidden">
-      {/* 轻量只读 PDF 预览控制条（页码跳转 / 缩放 / 适宽 / 旋转） */}
-      <div
-        className="h-9 px-3 shrink-0 flex items-center justify-between gap-2 select-none"
-        style={{
-          background: 'var(--bg-header-glass)',
-          borderBottom: '1px solid var(--hairline-soft)',
-        }}
-      >
-        <div className="flex items-center gap-1">
-          <button
-            type="button"
-            disabled={pageCount <= 1 || currentPage <= 1}
-            onClick={() => scrollToPage(currentPage - 1)}
-            title={zh ? '上一页' : 'Previous page'}
-            className="w-6 h-6 rounded-[6px] inline-flex items-center justify-center hover:bg-[var(--bg-subtle-hover)] disabled:opacity-35"
-            style={{ color: 'var(--text-2)' }}
-          >
-            <ChevronLeft className="w-3.5 h-3.5" />
-          </button>
-          <div className="inline-flex items-center gap-1 text-[11.5px] tabular-nums" style={{ color: 'var(--text-2)' }}>
-            <input
-              type="text"
-              inputMode="numeric"
-              value={pageInput}
-              disabled={pageCount === 0}
-              onChange={(e) => setPageInput(e.target.value.replace(/[^\d]/g, ''))}
-              onBlur={() => {
-                const parsed = Number(pageInput);
-                if (Number.isFinite(parsed) && parsed >= 1) {
-                  scrollToPage(parsed);
-                } else {
-                  setPageInput(String(currentPage));
-                }
-              }}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  e.preventDefault();
+    <div className="flex-1 min-w-0 h-full flex flex-col overflow-hidden relative">
+      {/* 悬浮玻璃胶囊 PDF 控制条（页码跳转 / 缩放 / 适宽 / 旋转） */}
+      <div className="px-4 pt-2.5 pb-1 shrink-0 flex items-center justify-center select-none pointer-events-none">
+        <div className="pointer-events-auto ap-lg ap-lg-thick rounded-full h-9 px-3 inline-flex items-center gap-2.5">
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              disabled={pageCount <= 1 || currentPage <= 1}
+              onClick={() => scrollToPage(currentPage - 1)}
+              title={zh ? '上一页' : 'Previous page'}
+              className="w-6 h-6 rounded-full inline-flex items-center justify-center hover:bg-[var(--bg-subtle-hover)] disabled:opacity-35 ap-ease"
+              style={{ color: 'var(--text-2)' }}
+            >
+              <ChevronLeft className="w-3.5 h-3.5" />
+            </button>
+            <div className="inline-flex items-center gap-1 text-[12px] ap-din" style={{ color: 'var(--text-2)' }}>
+              <input
+                type="text"
+                inputMode="numeric"
+                value={pageInput}
+                disabled={pageCount === 0}
+                onChange={(e) => setPageInput(e.target.value.replace(/[^\d]/g, ''))}
+                onBlur={() => {
                   const parsed = Number(pageInput);
                   if (Number.isFinite(parsed) && parsed >= 1) {
                     scrollToPage(parsed);
                   } else {
                     setPageInput(String(currentPage));
                   }
-                  e.currentTarget.blur();
-                }
-              }}
-              className="w-10 h-6 px-1 rounded-[5px] text-center text-[11.5px] tabular-nums outline-none"
-              style={{
-                background: 'var(--bg-subtle)',
-                color: 'var(--text-1)',
-                border: '1px solid var(--hairline-soft)',
-              }}
-            />
-            <span style={{ color: 'var(--text-4)' }}>/ {pageCount || '-'}</span>
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    const parsed = Number(pageInput);
+                    if (Number.isFinite(parsed) && parsed >= 1) {
+                      scrollToPage(parsed);
+                    } else {
+                      setPageInput(String(currentPage));
+                    }
+                    e.currentTarget.blur();
+                  }
+                }}
+                className="w-10 h-6 px-1 rounded-[6px] text-center text-[12px] ap-din outline-none"
+                style={{
+                  background: 'var(--bg-subtle)',
+                  color: 'var(--text-1)',
+                  border: '1px solid var(--hairline-soft)',
+                }}
+              />
+              <span style={{ color: 'var(--text-4)' }}>/ {pageCount || '-'}</span>
+            </div>
+            <button
+              type="button"
+              disabled={pageCount <= 1 || currentPage >= pageCount}
+              onClick={() => scrollToPage(currentPage + 1)}
+              title={zh ? '下一页' : 'Next page'}
+              className="w-6 h-6 rounded-full inline-flex items-center justify-center hover:bg-[var(--bg-subtle-hover)] disabled:opacity-35 ap-ease"
+              style={{ color: 'var(--text-2)' }}
+            >
+              <ChevronRight className="w-3.5 h-3.5" />
+            </button>
           </div>
-          <button
-            type="button"
-            disabled={pageCount <= 1 || currentPage >= pageCount}
-            onClick={() => scrollToPage(currentPage + 1)}
-            title={zh ? '下一页' : 'Next page'}
-            className="w-6 h-6 rounded-[6px] inline-flex items-center justify-center hover:bg-[var(--bg-subtle-hover)] disabled:opacity-35"
-            style={{ color: 'var(--text-2)' }}
-          >
-            <ChevronRight className="w-3.5 h-3.5" />
-          </button>
-        </div>
 
-        <div className="flex items-center gap-1">
-          <button
-            type="button"
-            disabled={effectiveScale <= MIN_SCALE}
-            onClick={() => stepZoom(-SCALE_STEP)}
-            title={zh ? '缩小' : 'Zoom out'}
-            className="w-6 h-6 rounded-[6px] inline-flex items-center justify-center hover:bg-[var(--bg-subtle-hover)] disabled:opacity-35"
-            style={{ color: 'var(--text-2)' }}
-          >
-            <ZoomOut className="w-3.5 h-3.5" />
-          </button>
-          <span
-            className="min-w-[42px] text-center text-[11.5px] font-medium tabular-nums"
-            style={{ color: 'var(--text-2)' }}
-          >
-            {zoomPercent}%
-          </span>
-          <button
-            type="button"
-            disabled={effectiveScale >= MAX_SCALE}
-            onClick={() => stepZoom(SCALE_STEP)}
-            title={zh ? '放大' : 'Zoom in'}
-            className="w-6 h-6 rounded-[6px] inline-flex items-center justify-center hover:bg-[var(--bg-subtle-hover)] disabled:opacity-35"
-            style={{ color: 'var(--text-2)' }}
-          >
-            <ZoomIn className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => setFitWidth(true)}
-            title={zh ? '适合宽度' : 'Fit width'}
-            className="h-6 px-2 rounded-[6px] inline-flex items-center gap-1 text-[11px] font-medium hover:bg-[var(--bg-subtle-hover)]"
-            style={{
-              background: fitWidth ? 'var(--accent-soft)' : 'transparent',
-              color: fitWidth ? 'var(--accent)' : 'var(--text-2)',
-            }}
-          >
-            <Maximize2 className="w-3 h-3" />
-            <span>{zh ? '适宽' : 'Fit'}</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setRotation((prev) => (prev + 90) % 360)}
-            title={zh ? '顺时针旋转 90°' : 'Rotate 90° clockwise'}
-            className="w-6 h-6 rounded-[6px] inline-flex items-center justify-center hover:bg-[var(--bg-subtle-hover)]"
-            style={{ color: 'var(--text-2)' }}
-          >
-            <RotateCw className="w-3.5 h-3.5" />
-          </button>
+          <span className="w-px h-4" style={{ background: 'var(--hairline)' }} />
+
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              disabled={effectiveScale <= MIN_SCALE}
+              onClick={() => stepZoom(-SCALE_STEP)}
+              title={zh ? '缩小' : 'Zoom out'}
+              className="w-6 h-6 rounded-full inline-flex items-center justify-center hover:bg-[var(--bg-subtle-hover)] disabled:opacity-35 ap-ease"
+              style={{ color: 'var(--text-2)' }}
+            >
+              <ZoomOut className="w-3.5 h-3.5" />
+            </button>
+            <span
+              className="min-w-[44px] text-center text-[12px] font-medium ap-din"
+              style={{ color: 'var(--text-2)' }}
+            >
+              {zoomPercent}%
+            </span>
+            <button
+              type="button"
+              disabled={effectiveScale >= MAX_SCALE}
+              onClick={() => stepZoom(SCALE_STEP)}
+              title={zh ? '放大' : 'Zoom in'}
+              className="w-6 h-6 rounded-full inline-flex items-center justify-center hover:bg-[var(--bg-subtle-hover)] disabled:opacity-35 ap-ease"
+              style={{ color: 'var(--text-2)' }}
+            >
+              <ZoomIn className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setFitWidth(true)}
+              title={zh ? '适合宽度' : 'Fit width'}
+              className="h-6 px-2.5 rounded-full inline-flex items-center gap-1 text-[11.5px] font-medium hover:bg-[var(--bg-subtle-hover)] ap-ease"
+              style={{
+                background: fitWidth ? 'var(--accent-soft)' : 'transparent',
+                color: fitWidth ? 'var(--accent)' : 'var(--text-2)',
+              }}
+            >
+              <Maximize2 className="w-3 h-3" />
+              <span>{zh ? '适宽' : 'Fit'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setRotation((prev) => (prev + 90) % 360)}
+              title={zh ? '顺时针旋转 90°' : 'Rotate 90° clockwise'}
+              className="w-6 h-6 rounded-full inline-flex items-center justify-center hover:bg-[var(--bg-subtle-hover)] ap-ease"
+              style={{ color: 'var(--text-2)' }}
+            >
+              <RotateCw className="w-3.5 h-3.5" />
+            </button>
+          </div>
         </div>
       </div>
 
-      {/* 滚页预览主画布 */}
+      {/* 滚页预览主画布（页面直接置于等深线海图画布之上） */}
       <div
         ref={scrollHostRef}
         onScroll={handleScroll}
-        className="flex-1 min-h-0 overflow-auto px-6 py-5"
-        style={{ background: 'var(--bg-subtle)' }}
+        className="flex-1 min-h-0 overflow-auto px-6 py-4"
       >
         {loading && (
           <div

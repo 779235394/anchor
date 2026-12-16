@@ -39,6 +39,8 @@ export interface MarkdownRenderOptions {
   renderImageCaptions?: boolean;
   /** 渲染语言，用于提示块默认标题与文内目录标题双语适配 */
   lang?: 'zh' | 'en';
+  /** 是否在顶层块级 HTML 元素上输出 `data-source-line`（1-based 源码行号，默认 false，专供分屏航线定位） */
+  includeSourceLines?: boolean;
 }
 
 export interface CodeFenceState {
@@ -1146,6 +1148,11 @@ function hasBlockSyntaxInLines(lines: string[]): boolean {
   return false;
 }
 
+/** 在块级 HTML 字符串首个开始标签上追加 `data-source-line` 属性（用于分屏源码⇄渲染块航线联动） */
+function attachSourceLineAttr(html: string, lineNum: number): string {
+  return html.replace(/^<([a-zA-Z][a-zA-Z0-9-]*)\b/, `<$1 data-source-line="${lineNum}"`);
+}
+
 /**
  * 递归块级解析核心：将归一化后的 Markdown 行数组转为 TipTap 兼容且 XSS 安全的 HTML。
  */
@@ -1156,8 +1163,14 @@ function renderBlocksToHtml(
   headingState: { index: number },
   allHeadings: Array<{ id: string; level: number; text: string }>,
   isTopLevel = true,
+  lineOffset = 0,
 ): string {
   const out: string[] = [];
+  const emitSourceLine = isTopLevel && Boolean(opts?.includeSourceLines);
+  /** 推入顶层或嵌套块 HTML，按需为顶层块标记源码起始行号 */
+  const pushBlock = (html: string, startIdx: number) => {
+    out.push(emitSourceLine ? attachSourceLineAttr(html, lineOffset + startIdx + 1) : html);
+  };
   let i = 0;
 
   while (i < lines.length) {
@@ -1168,6 +1181,8 @@ function renderBlocksToHtml(
       i += 1;
       continue;
     }
+
+    const blockStart = i;
 
     // 围栏代码块（``` 或 ~~~，兼容可选外部语法高亮器）
     const fenceStart = matchCodeFenceStart(line);
@@ -1184,7 +1199,7 @@ function renderBlocksToHtml(
       const renderedCode = opts?.highlightCode
         ? opts.highlightCode(rawCode, fenceStart.lang)
         : escapeHtml(rawCode);
-      out.push(`<pre><code${cls}>${renderedCode}</code></pre>`);
+      pushBlock(`<pre><code${cls}>${renderedCode}</code></pre>`, blockStart);
       continue;
     }
 
@@ -1193,8 +1208,9 @@ function renderBlocksToHtml(
     const singleMathMatch = trimmed.match(/^\$\$(.+)\$\$$/);
     if (singleMathMatch && singleMathMatch[1].trim()) {
       const latex = singleMathMatch[1].trim();
-      out.push(
+      pushBlock(
         `<div data-type="mathBlock" data-latex="${escapeHtml(latex)}" class="ap-math-block"><code>${escapeHtml(latex)}</code></div>`,
+        blockStart,
       );
       i += 1;
       continue;
@@ -1211,8 +1227,9 @@ function renderBlocksToHtml(
       }
       if (closeIdx > i) {
         const latex = mathLines.join('\n').trim();
-        out.push(
+        pushBlock(
           `<div data-type="mathBlock" data-latex="${escapeHtml(latex)}" class="ap-math-block"><code>${escapeHtml(latex)}</code></div>`,
+          blockStart,
         );
         i = closeIdx + 1;
         continue;
@@ -1271,8 +1288,9 @@ function renderBlocksToHtml(
         const innerHtml =
           renderBlocksToHtml(contentLines, opts, ctx, headingState, allHeadings, false) || '<p></p>';
         const openAttr = isOpen ? ' open="open"' : '';
-        out.push(
+        pushBlock(
           `<details data-type="detailsBlock" data-summary="${escapeHtml(summary)}"${openAttr} class="ap-details-block"><summary>${renderInlineMarkdown(summary || 'Details', opts, ctx)}</summary><div data-type="detailsContent">${innerHtml}</div></details>`,
+          blockStart,
         );
         i = closeIdx + 1;
         continue;
@@ -1290,8 +1308,9 @@ function renderBlocksToHtml(
         })
         .join('');
       const tocTitleLabel = opts?.lang === 'zh' ? '文内目录' : 'Table of Contents';
-      out.push(
+      pushBlock(
         `<nav data-type="inlineToc" class="ap-inline-toc"><div class="ap-inline-toc-title">${tocTitleLabel}</div><ul>${tocLinks}</ul></nav>`,
+        blockStart,
       );
       i += 1;
       continue;
@@ -1299,7 +1318,7 @@ function renderBlocksToHtml(
 
     // 水平分割线
     if (isHorizontalRuleLine(line)) {
-      out.push('<hr>');
+      pushBlock('<hr>', blockStart);
       i += 1;
       continue;
     }
@@ -1334,8 +1353,9 @@ function renderBlocksToHtml(
       const alignAttr = hasCustomAlign
         ? ` data-col-align="${alignments.map((a) => a || '').join(',')}"`
         : '';
-      out.push(
+      pushBlock(
         `<div class="tableWrapper"${alignAttr}><table><thead><tr>${thHtml}</tr></thead><tbody>${trsHtml}</tbody></table></div>`,
+        blockStart,
       );
       continue;
     }
@@ -1347,8 +1367,9 @@ function renderBlocksToHtml(
       const safe = sanitizeImageSrc(spec.src);
       if (safe) {
         const resolved = opts?.resolveImageSrc ? opts.resolveImageSrc(safe) : safe;
-        out.push(
+        pushBlock(
           buildImageTagHtml(resolved, safe, imgOnlyMatch[1], spec, Boolean(opts?.renderImageCaptions)),
+          blockStart,
         );
         i += 1;
         continue;
@@ -1370,7 +1391,7 @@ function renderBlocksToHtml(
         idAttr = ` id="doc-heading-${headingState.index}"`;
         headingState.index += 1;
       }
-      out.push(`<h${level}${idAttr}>${renderInlineMarkdown(headingRaw, opts, ctx)}</h${level}>`);
+      pushBlock(`<h${level}${idAttr}>${renderInlineMarkdown(headingRaw, opts, ctx)}</h${level}>`, blockStart);
       i += 1;
       continue;
     }
@@ -1394,17 +1415,19 @@ function renderBlocksToHtml(
         const defaultTitle =
           opts?.lang === 'zh' ? CALLOUT_LABELS_ZH[cType] : CALLOUT_LABELS_DEFAULT[cType];
         const displayTitle = customTitle || defaultTitle;
-        out.push(
+        pushBlock(
           `<div data-type="callout" data-callout-type="${cType}" data-callout-title="${escapeHtml(customTitle)}" class="ap-callout ap-callout-${cType}"><div class="ap-callout-header" contenteditable="false">${CALLOUT_ICONS_SVG[cType]}<span class="ap-callout-label">${escapeHtml(displayTitle)}</span></div><div class="ap-callout-body">${bodyHtml}</div></div>`,
+          blockStart,
         );
         continue;
       }
       if (hasBlockSyntaxInLines(qLines)) {
         const innerHtml = renderBlocksToHtml(qLines, opts, ctx, headingState, allHeadings, false);
-        out.push(`<blockquote>${innerHtml}</blockquote>`);
+        pushBlock(`<blockquote>${innerHtml}</blockquote>`, blockStart);
       } else {
-        out.push(
+        pushBlock(
           `<blockquote><p>${qLines.map((l) => renderInlineMarkdown(l, opts, ctx)).join('<br>')}</p></blockquote>`,
+          blockStart,
         );
       }
       continue;
@@ -1413,7 +1436,7 @@ function renderBlocksToHtml(
     // 任务 / 无序 / 有序列表（支持空项、自定义起始序号、嵌套子列表与缩进子块）
     if (matchListLine(line)) {
       const parsedList = parseListBlock(lines, i, opts, ctx, headingState, allHeadings);
-      out.push(parsedList.html);
+      pushBlock(parsedList.html, blockStart);
       i = parsedList.nextIdx;
       continue;
     }
@@ -1443,7 +1466,7 @@ function renderBlocksToHtml(
       paraLines.push(renderInlineMarkdown(lines[i], opts, ctx));
       i += 1;
     }
-    out.push(`<p>${paraLines.join('<br>')}</p>`);
+    pushBlock(`<p>${paraLines.join('<br>')}</p>`, blockStart);
   }
 
   return out.join('');
@@ -1488,7 +1511,8 @@ export function markdownToHtml(md: string, opts?: MarkdownRenderOptions): string
   const outParts: string[] = [];
   let workingBody = normalized;
 
-  // 1. 提取文档顶部 YAML 前置元数据
+  // 1. 提取文档顶部 YAML 前置元数据并计算正文起始行偏移
+  let bodyLineOffset = 0;
   const fm = extractFrontmatter(normalized);
   if (fm) {
     const pills = fm.entries
@@ -1497,9 +1521,13 @@ export function markdownToHtml(md: string, opts?: MarkdownRenderOptions): string
           `<span class="ap-fm-pill"><span class="ap-fm-key">${escapeHtml(entry.key)}</span><span class="ap-fm-val">${escapeHtml(entry.value)}</span></span>`,
       )
       .join('');
+    const fmLineAttr = opts?.includeSourceLines ? ' data-source-line="1"' : '';
     outParts.push(
-      `<div data-type="frontmatter" data-raw="${escapeHtml(fm.raw)}" class="ap-frontmatter-card"><div class="ap-fm-list">${pills}</div></div>`,
+      `<div${fmLineAttr} data-type="frontmatter" data-raw="${escapeHtml(fm.raw)}" class="ap-frontmatter-card"><div class="ap-fm-list">${pills}</div></div>`,
     );
+    const totalLines = normalized.split('\n').length;
+    const remainLines = fm.body.split('\n').length;
+    bodyLineOffset = Math.max(0, totalLines - remainLines);
     workingBody = fm.body;
   }
 
@@ -1515,7 +1543,15 @@ export function markdownToHtml(md: string, opts?: MarkdownRenderOptions): string
   const headingState = { index: 0 };
 
   // 3. 递归渲染正文全部块级元素
-  const bodyHtml = renderBlocksToHtml(bodyLines, opts, ctx, headingState, allHeadings);
+  const bodyHtml = renderBlocksToHtml(
+    bodyLines,
+    opts,
+    ctx,
+    headingState,
+    allHeadings,
+    true,
+    bodyLineOffset,
+  );
   if (bodyHtml) {
     outParts.push(bodyHtml);
   }

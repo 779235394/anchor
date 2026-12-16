@@ -13,7 +13,6 @@ import {
   FileText,
   Lightbulb,
   ListPlus,
-  Sparkles,
 } from 'lucide-react';
 import { isActive, type Priority, type TaskStatus } from '@/domain/types';
 import { formatClock, quarterStart, shiftDate } from '@/domain/date';
@@ -38,6 +37,7 @@ import { getDict, taskStatusLabel } from '@/i18n';
 import { storageApi } from '@/services/storage';
 import { useWorkbenchStore } from '@/store/workbenchStore';
 import { PRIO_COLORS } from '@/components/CircularCheck';
+import { PageHeader } from '@/components/PageHeader';
 import { SegmentedControl } from '@/components/SegmentedControl';
 import { STATUS_COLORS, TaskInspector } from '@/components/TaskInspector';
 
@@ -53,6 +53,60 @@ function formatItemTime(ts: number | null | undefined, singleDay: boolean): stri
   const pad = (n: number) => String(n).padStart(2, '0');
   if (singleDay) return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
   return `${pad(d.getMonth() + 1)}/${pad(d.getDate())}`;
+}
+
+/** 将毫秒时间戳格式化为本地 YYYY-MM-DD，用于复盘热力日历按日聚合 */
+function toLocalYmd(ts: number): string {
+  const d = new Date(ts);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+/** 根据单日完成任务数映射 5 级深海水深填充色（强调色不同透明度阶梯） */
+function getHeatCellFill(count: number): string {
+  if (count <= 0) return 'var(--bg-subtle)';
+  if (count === 1) return 'color-mix(in srgb, var(--accent) 24%, var(--bg-subtle))';
+  if (count === 2) return 'color-mix(in srgb, var(--accent) 48%, var(--bg-subtle))';
+  if (count <= 4) return 'color-mix(in srgb, var(--accent) 74%, var(--bg-subtle))';
+  return 'var(--accent)';
+}
+
+/** 根据当前复盘周期构造热力日历日期序列（年度为 53 周网格，单日回看近 28 天，其余展示当期每一天） */
+function buildHeatmapDays(
+  granularity: ReviewGranularity,
+  startDate: string,
+  endDate: string,
+  daySpan: number,
+): string[] {
+  if (granularity === 'year' || daySpan > 62) {
+    const start = shiftDate(endDate, -370);
+    const result: string[] = [];
+    let cur = start;
+    for (let i = 0; i < 371; i += 1) {
+      result.push(cur);
+      if (cur >= endDate) break;
+      cur = shiftDate(cur, 1);
+    }
+    return result;
+  }
+  if (granularity === 'day') {
+    const result: string[] = [];
+    for (let i = 27; i >= 0; i -= 1) {
+      result.push(shiftDate(endDate, -i));
+    }
+    return result;
+  }
+  const result: string[] = [];
+  let cur = startDate;
+  const limit = Math.min(62, Math.max(1, daySpan));
+  for (let i = 0; i < limit; i += 1) {
+    result.push(cur);
+    if (cur >= endDate) break;
+    cur = shiftDate(cur, 1);
+  }
+  return result;
 }
 
 export function ReviewView() {
@@ -167,6 +221,36 @@ export function ReviewView() {
   const prioMax = Math.max(1, ...Object.values(review.personal.prioDist));
   const effortMax = Math.max(1, ...review.personal.effortByProject.map((e) => e.count));
 
+  /** 按本地日期统计全部已完成任务数量，供航海日志热力日历直接查表（零新增存储字段） */
+  const dailyDoneCountMap = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const task of data.tasks) {
+      if (!isActive(task) || !task.done || !task.doneAt) continue;
+      const ymd = toLocalYmd(task.doneAt);
+      map.set(ymd, (map.get(ymd) ?? 0) + 1);
+    }
+    return map;
+  }, [data.tasks]);
+
+  const heatmapDays = useMemo(
+    () => buildHeatmapDays(period.granularity, period.startDate, period.endDate, period.daySpan),
+    [period.granularity, period.startDate, period.endDate, period.daySpan],
+  );
+  const isYearlyHeatmap = period.granularity === 'year' || period.daySpan > 62;
+  let heatmapHeading = lang === 'zh' ? '周期完成热力' : 'Period heatmap';
+  if (isYearlyHeatmap) {
+    heatmapHeading = lang === 'zh' ? '近一年完成节律' : '53-week completion rhythm';
+  } else if (period.granularity === 'day') {
+    heatmapHeading = lang === 'zh' ? '近 28 天完成节律' : 'Last 28 days rhythm';
+  }
+  const maxGaugeMetric = Math.max(
+    1,
+    review.personal.doneCount,
+    review.personal.createdCount,
+    review.personal.docsCount,
+    review.personal.notesCount,
+  );
+
   const prioNames: Record<Priority, string> = {
     1: t.prio1,
     2: t.prio2,
@@ -174,14 +258,14 @@ export function ReviewView() {
     4: t.prio4,
   };
 
-  const currentPeriodBtnLabel =
-    granularity === 'day'
-      ? t.revCurrentDay
-      : granularity === 'month'
-        ? t.revCurrentMonth
-        : granularity === 'year'
-          ? t.revCurrentYear
-          : t.revCurrentWeek;
+  let currentPeriodBtnLabel: string = t.revCurrentWeek;
+  if (granularity === 'day') {
+    currentPeriodBtnLabel = t.revCurrentDay;
+  } else if (granularity === 'month') {
+    currentPeriodBtnLabel = t.revCurrentMonth;
+  } else if (granularity === 'year') {
+    currentPeriodBtnLabel = t.revCurrentYear;
+  }
 
   const subtitleText = useMemo(() => {
     const startFmt = period.startDate.replace(/-/g, '/');
@@ -283,26 +367,17 @@ export function ReviewView() {
         openInspector(null);
       }}
     >
-      {/* Scroll-Behind Frosted Header (Skeleton D) */}
-      <header
-        data-tauri-drag-region="deep"
-        className="absolute top-0 inset-x-0 z-20 shrink-0 px-7 pt-5 pb-3.5 select-none ap-header-glass"
-      >
-        <div className="max-w-[960px] mx-auto flex flex-wrap items-end justify-between gap-3">
-          <div>
-            <h1 className="text-[22px] font-semibold tracking-[-0.025em] leading-[1.25]">
-              {t.reviewTitle}
-            </h1>
-            <p className="text-[12.5px] mt-0.5" style={{ color: 'var(--text-2)' }}>
-              {subtitleText}
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
+      <PageHeader
+        floating
+        title={t.reviewTitle}
+        subtitle={subtitleText}
+        actions={
+          <>
             {lastSavedDocPath && (
               <button
                 type="button"
                 onClick={() => openDoc(lastSavedDocPath)}
-                className="ap-btn ap-btn-sm"
+                className="ap-lg h-[36px] px-3.5 rounded-full inline-flex items-center gap-1.5 text-[12.5px] font-medium ap-ease hover:opacity-90"
                 style={{ color: 'var(--accent)' }}
               >
                 <BookOpen className="w-3.5 h-3.5" />
@@ -313,7 +388,8 @@ export function ReviewView() {
               type="button"
               disabled={savingDoc}
               onClick={() => void handleSaveMd()}
-              className="ap-btn ap-btn-sm disabled:opacity-50"
+              className="ap-lg h-[36px] px-3.5 rounded-full inline-flex items-center gap-1.5 text-[12.5px] font-medium ap-ease hover:opacity-90 disabled:opacity-50"
+              style={{ color: 'var(--text-1)' }}
             >
               <FileDown className="w-3.5 h-3.5" />
               {t.exportMdBtn}
@@ -321,7 +397,7 @@ export function ReviewView() {
             <button
               type="button"
               onClick={() => void handleCopyMd()}
-              className="ap-btn ap-btn-primary ap-btn-sm"
+              className="ap-btn ap-btn-primary h-[36px] px-4 rounded-full"
             >
               {copiedFlag ? (
                 <Check className="w-3.5 h-3.5" />
@@ -330,12 +406,12 @@ export function ReviewView() {
               )}
               {copiedFlag ? t.revCopiedBtn : t.copyMdBtn}
             </button>
-          </div>
-        </div>
-      </header>
+          </>
+        }
+      />
 
-      <div className="flex-1 min-h-0 overflow-y-auto px-7 pt-[96px] pb-8">
-        <div className="max-w-[960px] mx-auto space-y-6">
+      <div className="flex-1 min-h-0 overflow-y-auto px-7 pt-[68px] pb-8">
+        <div className="space-y-6">
           {/* Multi-Range Granularity Bar */}
           <div className="flex flex-wrap items-center justify-between gap-2.5">
             <SegmentedControl<ReviewGranularity>
@@ -417,7 +493,7 @@ export function ReviewView() {
                         className="ap-pill ap-ease"
                         style={{
                           background: active ? 'var(--accent)' : 'var(--bg-subtle)',
-                          color: active ? '#ffffff' : 'var(--text-2)',
+                          color: active ? 'var(--accent-ink)' : 'var(--text-2)',
                         }}
                       >
                         {preset.label}
@@ -429,110 +505,205 @@ export function ReviewView() {
             )}
           </div>
 
-        {/* Section 1: KPI Summary Cards (click to jump straight to details) */}
-        <section className="space-y-3.5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2
-              className="text-[11px] font-semibold uppercase tracking-[0.06em]"
-              style={{ color: 'var(--text-3)' }}
-            >
+        {/* Section 1: 航海日志仪表读数条 + 竖向完成率水深计 + 手写 SVG 热力日历（宽屏并排） */}
+        <section className="space-y-3">
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <h2 className="text-[15px] font-semibold" style={{ color: 'var(--text-1)' }}>
               {t.reviewPersonalSec}
             </h2>
             {!isSingleDay && review.personal.bestDay && (
-              <span
-                className="ap-pill inline-flex items-center gap-1"
-                style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
-              >
-                <Sparkles className="w-3 h-3" />
+              <span className="text-[12.5px] ap-din" style={{ color: 'var(--text-3)' }}>
                 {t.revBestDay(review.personal.bestDay.date, review.personal.bestDay.count)}
               </span>
             )}
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
-            {[
-              {
-                n: review.personal.doneCount,
-                l: t.revDoneTasks,
-                target: 'rev-sec-done',
-                icon: CheckCircle2,
-                tone: 'var(--accent)',
-                soft: 'var(--accent-soft)',
-              },
-              {
-                n: review.personal.createdCount,
-                l: t.revNewTasks,
-                target: 'rev-sec-created',
-                icon: ListPlus,
-                tone: 'var(--status-sky)',
-                soft: 'var(--status-sky-soft)',
-              },
-              {
-                n: `${review.personal.completionRate}%`,
-                l: t.revRate,
-                target: '',
-                icon: Sparkles,
-                tone: 'var(--status-green)',
-                soft: 'var(--status-green-soft)',
-              },
-              {
-                n: review.personal.docsCount,
-                l: t.revDocs,
-                target: 'rev-sec-docs',
-                icon: BookOpen,
-                tone: '#8B5CF6',
-                soft: 'rgba(139, 92, 246, 0.13)',
-              },
-              {
-                n: review.personal.notesCount,
-                l: t.revNotes,
-                target: 'rev-sec-notes',
-                icon: Lightbulb,
-                tone: 'var(--status-orange)',
-                soft: 'var(--status-orange-soft)',
-              },
-            ].map((k) => {
-              const Icon = k.icon;
-              return (
-                <button
-                  key={k.l}
-                  type="button"
-                  onClick={() => k.target && scrollToDetail(k.target)}
-                  className={`relative overflow-hidden ap-card px-4 py-4 text-left ${
-                    k.target
-                      ? 'ap-card-interactive hover:border-[var(--accent)] cursor-pointer'
-                      : 'cursor-default'
-                  }`}
-                  style={{
-                    backgroundImage: `radial-gradient(90% 80% at 100% 0%, color-mix(in srgb, ${k.tone} 11%, transparent), transparent 70%)`,
-                  }}
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="text-[28px] font-semibold tracking-[-0.035em] leading-[1.05]">
-                      {k.n}
-                    </div>
-                    <span
-                      className="w-7 h-7 rounded-[9px] inline-flex items-center justify-center shrink-0"
-                      style={{ background: k.soft, color: k.tone }}
+          <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-stretch">
+            {/* 左：横向仪表读数条 + 竖向完成率水深计 */}
+            <div className="xl:col-span-7 ap-card flex flex-col sm:flex-row items-stretch overflow-hidden">
+              <div className="flex-1 grid grid-cols-2 sm:grid-cols-4">
+                {[
+                  {
+                    n: review.personal.doneCount,
+                    l: t.revDoneTasks,
+                    target: 'rev-sec-done',
+                    tone: 'var(--accent)',
+                  },
+                  {
+                    n: review.personal.createdCount,
+                    l: t.revNewTasks,
+                    target: 'rev-sec-created',
+                    tone: 'var(--status-sky)',
+                  },
+                  {
+                    n: review.personal.docsCount,
+                    l: t.revDocs,
+                    target: 'rev-sec-docs',
+                    tone: 'var(--status-green)',
+                  },
+                  {
+                    n: review.personal.notesCount,
+                    l: t.revNotes,
+                    target: 'rev-sec-notes',
+                    tone: 'var(--status-orange)',
+                  },
+                ].map((k, idx) => {
+                  const fillPct = k.n > 0 ? Math.max(12, Math.round((k.n / maxGaugeMetric) * 100)) : 0;
+                  return (
+                    <button
+                      key={k.l}
+                      type="button"
+                      onClick={() => scrollToDetail(k.target)}
+                      className="px-4 py-4 text-left flex flex-col justify-between gap-3 hover:bg-[var(--bg-subtle)] ap-ease cursor-pointer"
+                      style={{
+                        borderLeft: idx > 0 ? '0.5px solid var(--hairline-soft)' : 'none',
+                      }}
                     >
-                      <Icon className="w-3.5 h-3.5" />
+                      <div>
+                        <div
+                          className="text-[30px] font-semibold leading-none ap-din"
+                          style={{ color: 'var(--text-1)' }}
+                        >
+                          {k.n}
+                        </div>
+                        <div className="text-[12px] mt-1.5" style={{ color: 'var(--text-3)' }}>
+                          {k.l}
+                        </div>
+                      </div>
+                      <div
+                        className="h-[2.5px] w-full rounded-full overflow-hidden"
+                        style={{ background: 'var(--bg-subtle)' }}
+                      >
+                        <div
+                          className="h-full rounded-full transition-[width] duration-300"
+                          style={{ width: `${fillPct}%`, background: k.tone }}
+                        />
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* 右缘竖向水深计：完成率 */}
+              <div
+                className="sm:w-[116px] shrink-0 px-4 py-4 flex sm:flex-col items-center justify-between gap-2.5"
+                style={{ borderLeft: '0.5px solid var(--hairline-soft)' }}
+              >
+                <div className="flex items-center gap-2.5">
+                  <div
+                    className="relative w-3 h-[56px] rounded-full overflow-hidden"
+                    style={{
+                      background: 'var(--bg-subtle)',
+                      border: '0.5px solid var(--hairline)',
+                    }}
+                  >
+                    <div
+                      className="absolute inset-x-0 bottom-0 rounded-full transition-[height] duration-300"
+                      style={{
+                        height: `${Math.min(100, Math.max(0, review.personal.completionRate))}%`,
+                        background: 'var(--accent)',
+                      }}
+                    />
+                  </div>
+                  <div className="flex flex-col">
+                    <span
+                      className="text-[22px] font-semibold leading-none ap-din"
+                      style={{ color: 'var(--accent)' }}
+                    >
+                      {review.personal.completionRate}%
+                    </span>
+                    <span className="text-[11px] mt-1" style={{ color: 'var(--text-3)' }}>
+                      {t.revRate}
                     </span>
                   </div>
-                  <div className="text-[12px] font-medium mt-2" style={{ color: 'var(--text-3)' }}>
-                    {k.l}
-                  </div>
-                </button>
-              );
-            })}
+                </div>
+              </div>
+            </div>
+
+            {/* 右：手写 SVG 热力日历（基于完成记录按日聚合，强调色 5 级水深） */}
+            <div className="xl:col-span-5 ap-card px-4 py-3.5 flex flex-col justify-between gap-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[12.5px] font-medium" style={{ color: 'var(--text-2)' }}>
+                  {heatmapHeading}
+                </span>
+                <div className="flex items-center gap-1 text-[10.5px]" style={{ color: 'var(--text-4)' }}>
+                  <span>{lang === 'zh' ? '少' : 'Less'}</span>
+                  {[0, 1, 2, 3, 5].map((lv) => (
+                    <span
+                      key={lv}
+                      className="w-2.5 h-2.5 rounded-[2.5px]"
+                      style={{ background: getHeatCellFill(lv) }}
+                    />
+                  ))}
+                  <span>{lang === 'zh' ? '多' : 'More'}</span>
+                </div>
+              </div>
+
+              {isYearlyHeatmap ? (
+                <div className="w-full overflow-x-auto no-scrollbar">
+                  <svg
+                    viewBox={`0 0 ${Math.ceil(heatmapDays.length / 7) * 10} 70`}
+                    className="w-full h-[74px] block"
+                    role="img"
+                    aria-label={lang === 'zh' ? '年度完成热力日历' : 'Yearly completion heatmap'}
+                  >
+                    {heatmapDays.map((ymd, idx) => {
+                      const col = Math.floor(idx / 7);
+                      const row = idx % 7;
+                      const cnt = dailyDoneCountMap.get(ymd) ?? 0;
+                      const isTodayCell = ymd === today;
+                      return (
+                        <rect
+                          key={ymd}
+                          x={col * 10 + 1}
+                          y={row * 10 + 1}
+                          width={7.5}
+                          height={7.5}
+                          rx={1.8}
+                          style={{
+                            fill: getHeatCellFill(cnt),
+                            stroke: isTodayCell ? 'var(--text-1)' : 'none',
+                            strokeWidth: isTodayCell ? 0.9 : 0,
+                          }}
+                        >
+                          <title>{`${ymd}: ${cnt}`}</title>
+                        </rect>
+                      );
+                    })}
+                  </svg>
+                </div>
+              ) : (
+                <div className="grid grid-cols-7 gap-1.5">
+                  {heatmapDays.map((ymd) => {
+                    const cnt = dailyDoneCountMap.get(ymd) ?? 0;
+                    const isTodayCell = ymd === today;
+                    const dayNum = ymd.slice(8, 10);
+                    return (
+                      <div
+                        key={ymd}
+                        title={`${ymd}: ${cnt}`}
+                        className="h-7 rounded-[6px] flex items-center justify-center text-[10.5px] ap-din"
+                        style={{
+                          background: getHeatCellFill(cnt),
+                          color: cnt >= 3 ? 'var(--accent-ink)' : 'var(--text-2)',
+                          border: isTodayCell
+                            ? '1.5px solid var(--accent)'
+                            : '0.5px solid var(--hairline-soft)',
+                        }}
+                      >
+                        {dayNum}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
           </div>
         </section>
 
-        {/* Section 2: Concrete Itemized Details (Completed Tasks, Created Tasks, Knowledge Docs, Notes) */}
+        {/* Section 2: Concrete Itemized Details (宽屏双栏) */}
         <section className="space-y-4">
-          <h2
-            className="text-[11px] font-semibold uppercase tracking-[0.06em]"
-            style={{ color: 'var(--text-3)' }}
-          >
+          <h2 className="text-[15px] font-semibold" style={{ color: 'var(--text-1)' }}>
             {t.reviewDetailsSec}
           </h2>
 
@@ -880,10 +1051,7 @@ export function ReviewView() {
 
         {/* Section 3: Pipeline & Distribution Analytics */}
         <section className="space-y-3.5">
-          <h2
-            className="text-[11px] font-semibold uppercase tracking-[0.06em]"
-            style={{ color: 'var(--text-3)' }}
-          >
+          <h2 className="text-[15px] font-semibold" style={{ color: 'var(--text-1)' }}>
             {t.reviewFlowSec}
           </h2>
 
@@ -906,7 +1074,7 @@ export function ReviewView() {
                 <span className="text-[12.5px] font-medium" style={{ color: 'var(--text-2)' }}>
                   {k.l}
                 </span>
-                <span className="text-[20px] font-semibold" style={{ color: k.color }}>
+                <span className="text-[22px] font-semibold ap-din" style={{ color: k.color }}>
                   {k.n}
                 </span>
               </div>
@@ -914,7 +1082,7 @@ export function ReviewView() {
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {/* Priority Distribution */}
+            {/* Priority Distribution（细条 + DIN 数值） */}
             <div className="ap-card p-5 space-y-3.5">
               <div>
                 <h3 className="text-[14.5px] font-semibold">{t.revPrioDist}</h3>
@@ -928,29 +1096,29 @@ export function ReviewView() {
                   const pct = Math.round((cnt / prioMax) * 100);
                   return (
                     <div key={p} className="flex items-center gap-3 text-[12.5px]">
-                      <span className="w-[92px] shrink-0" style={{ color: 'var(--text-2)' }}>
+                      <span className="w-[96px] shrink-0 ap-din" style={{ color: 'var(--text-2)' }}>
                         P{p} · {prioNames[p].slice(0, 4)}
                       </span>
                       <div
-                        className="flex-1 h-2 rounded-full overflow-hidden"
+                        className="flex-1 h-[4px] rounded-full overflow-hidden"
                         style={{ background: 'var(--bg-subtle)' }}
                       >
                         <div
-                          className="h-full rounded-full ap-ease ap-progress-bar"
+                          className="h-full rounded-full ap-ease"
                           style={{
                             width: `${cnt ? Math.max(pct, 4) : 0}%`,
                             background: PRIO_COLORS[p].color,
                           }}
                         />
                       </div>
-                      <span className="w-8 text-right font-semibold">{cnt}</span>
+                      <span className="w-8 text-right font-semibold ap-din">{cnt}</span>
                     </div>
                   );
                 })}
               </div>
             </div>
 
-            {/* Effort by Project */}
+            {/* Effort by Project（细条 + DIN 数值） */}
             <div className="ap-card p-5 space-y-3.5">
               <h3 className="text-[14.5px] font-semibold">{t.revEffortByProj}</h3>
               {review.personal.effortByProject.length === 0 ? (
@@ -970,24 +1138,24 @@ export function ReviewView() {
                           style={{ color: 'var(--text-2)' }}
                         >
                           <span
-                            className="w-2 h-2 rounded-full shrink-0"
+                            className="w-2 h-2 rounded-[2px] shrink-0"
                             style={{ background: colorMeta ? colorMeta.dot : 'var(--text-4)' }}
                           />
                           <span className="truncate">{e.name || t.noProject}</span>
                         </span>
                         <div
-                          className="flex-1 h-2 rounded-full overflow-hidden"
+                          className="flex-1 h-[4px] rounded-full overflow-hidden"
                           style={{ background: 'var(--bg-subtle)' }}
                         >
                           <div
-                            className="h-full rounded-full ap-ease ap-progress-bar"
+                            className="h-full rounded-full ap-ease"
                             style={{
                               width: `${Math.max(pct, 6)}%`,
                               background: colorMeta ? colorMeta.dot : 'var(--text-4)',
                             }}
                           />
                         </div>
-                        <span className="w-16 text-right font-semibold shrink-0">
+                        <span className="w-16 text-right font-semibold ap-din shrink-0">
                           {e.count}
                           <span
                             className="ml-1 font-normal text-[11px]"
@@ -1008,10 +1176,7 @@ export function ReviewView() {
         {/* Section 4: Current Blockers & Pending Confirmations */}
         <section className="space-y-3.5">
           <div className="flex items-center justify-between">
-            <h2
-              className="text-[11px] font-semibold uppercase tracking-[0.06em]"
-              style={{ color: 'var(--text-3)' }}
-            >
+            <h2 className="text-[15px] font-semibold" style={{ color: 'var(--text-1)' }}>
               {t.reviewBlockersSec}
             </h2>
             <span

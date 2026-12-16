@@ -560,7 +560,8 @@ mod macos_sticky_panel {
                 NSWindowCollectionBehavior::CanJoinAllSpaces
                     | NSWindowCollectionBehavior::FullScreenAuxiliary
                     | NSWindowCollectionBehavior::Stationary
-                    | NSWindowCollectionBehavior::IgnoresCycle,
+                    | NSWindowCollectionBehavior::IgnoresCycle
+                    | NSWindowCollectionBehavior::from_bits_retain(1 << 18),
             );
         } else {
             panel.set_floating_panel(false);

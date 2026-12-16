@@ -35,7 +35,6 @@ import {
   Quote,
   Scissors,
   Sigma,
-  Sparkles,
   Strikethrough,
   Table2,
   Trash2,
@@ -261,7 +260,7 @@ export function DocContextMenu({ pos, lang, actions, onClose }: DocContextMenuPr
       {actions.inTable && (
         <>
           <div
-            className="px-2 pt-0.5 pb-0.5 text-[10px] font-semibold uppercase tracking-[0.04em]"
+            className="px-2 pt-0.5 pb-0.5 text-[11px] font-medium"
             style={{ color: 'var(--text-4)' }}
           >
             {zh ? '表格操作' : 'Table'}
@@ -492,7 +491,7 @@ export function DocContextMenu({ pos, lang, actions, onClose }: DocContextMenuPr
         className={rowCls}
         style={{ color: 'var(--text-1)' }}
       >
-        <Sparkles className="w-3.5 h-3.5 opacity-70" />
+        <FileText className="w-3.5 h-3.5 opacity-70" />
         <span className="flex-1">{zh ? '复制为富文本' : 'Copy as Rich Text'}</span>
       </button>
       <button
@@ -519,7 +518,7 @@ export function DocContextMenu({ pos, lang, actions, onClose }: DocContextMenuPr
 
       {/* 快捷段落与块插入微按钮条 */}
       <div
-        className="px-2 pt-0.5 pb-0.5 text-[10px] font-semibold uppercase tracking-[0.04em]"
+        className="px-2 pt-0.5 pb-0.5 text-[11px] font-medium"
         style={{ color: 'var(--text-4)' }}
       >
         {zh ? '段落与插入' : 'Paragraph & Insert'}

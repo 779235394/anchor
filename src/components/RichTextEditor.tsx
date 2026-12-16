@@ -57,6 +57,11 @@ import {
   ingestLocalPathsToAttachments,
   interceptSmartPaste,
 } from './AttachmentPanel';
+import {
+  EditorToolbarBtn,
+  ToolbarTooltipPortal,
+  useToolbarTooltip,
+} from './EditorToolbarTooltip';
 import { stepCurrentHeadingLevel } from './docEditor/docEditorPlugins';
 import {
   isBlockedNonTyporaEditorShortcut,
@@ -86,6 +91,12 @@ interface RichTextEditorProps {
   autoFocus?: boolean;
   variant?: 'plain' | 'input';
   showToolbar?: boolean;
+  /** 允许把常驻工具条默认收起为轻量 Aa 开关按钮（遵循 D5 会话级展开规范） */
+  toolbarCollapsible?: boolean;
+  /** 外部受控的工具条展开状态（搭配 toolbarCollapsible 使用） */
+  toolbarOpen?: boolean;
+  /** 外部受控工具条展开切换回调 */
+  onToolbarOpenChange?: (open: boolean) => void;
   /** 受控回调防抖毫秒数（默认 `0` 即时回调；高频持久化编辑器传 `150` 降低级联重渲染，失焦/提交/卸载/退出前强制同步刷盘） */
   debounceMs?: number;
   /** Copy/cut strictly as verbatim `text/plain` without `text/html` or double-newline inflation. */
@@ -379,7 +390,7 @@ function PermanentRichToolbar({
           <button
             type="submit"
             className="w-5 h-5 rounded-[5px] inline-flex items-center justify-center"
-            style={{ background: 'var(--accent)', color: '#fff' }}
+            style={{ background: 'var(--accent)', color: 'var(--accent-ink)' }}
             title={t.confirm}
           >
             <Check className="w-3 h-3" />
@@ -416,6 +427,15 @@ function SelectionBubbleContent({
 }) {
   useEditorToolbarTick(editor);
   const activeLinkHref = editor.getAttributes('link').href as string | undefined;
+  const bubbleTooltip = useToolbarTooltip('top');
+
+  /** 生成轻量富文本划词气泡按钮统一样式 */
+  const bubbleBtnCls = (active: boolean) =>
+    `w-[30px] h-[30px] rounded-[7px] inline-flex items-center justify-center ap-ease ${
+      active
+        ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+        : 'text-[var(--text-2)] hover:bg-[var(--bg-subtle-hover)] hover:text-[var(--text-1)]'
+    }`;
 
   /** 提交或清除当前选中文本的超链接地址（经安全协议清洗） */
   const applyLink = (e?: React.FormEvent) => {
@@ -461,139 +481,159 @@ function SelectionBubbleContent({
     setEditingLink(true);
   };
 
-  return createPortal(
-    <div
-      className="fixed z-50 -translate-x-1/2 flex items-center gap-0.5 px-1.5 py-1 rounded-[10px] ap-glass-float ap-toast-enter"
-      style={{
-        top: bubblePos.top,
-        left: bubblePos.left,
-      }}
-      onMouseDown={(e) => {
-        // Keep TipTap text selection alive unless clicking inside link URL input
-        if ((e.target as HTMLElement).tagName !== 'INPUT') {
-          e.preventDefault();
-        }
-      }}
-    >
-      {editingLink ? (
-        <form
-          onSubmit={applyLink}
-          onKeyDown={(e) => {
-            if (isImeComposing(e)) return;
-            // 在表单级拦截 Escape（覆盖聚焦输入框或 Tab 切至提交按钮），防止冒泡关闭外层抽屉或浮窗
-            if (e.key === 'Escape') {
+  return (
+    <>
+      {createPortal(
+        <div
+          className="fixed z-50 -translate-x-1/2 flex items-center gap-0.5 px-2 py-1.5 rounded-[12px] ap-lg ap-lg-thick ap-toast-enter"
+          style={{
+            top: bubblePos.top,
+            left: bubblePos.left,
+          }}
+          onMouseDown={(e) => {
+            // Keep TipTap text selection alive unless clicking inside link URL input
+            if ((e.target as HTMLElement).tagName !== 'INPUT') {
               e.preventDefault();
-              e.stopPropagation();
-              setEditingLink(false);
-              editor.commands.focus();
             }
           }}
-          onBlur={(e) => {
-            // 监听表单级失焦（覆盖 Tab 切至提交按钮后再点外部空白），避免链接气泡悬空滞留
-            const nextFocus = e.relatedTarget as Node | null;
-            if (nextFocus && e.currentTarget.contains(nextFocus)) {
-              return;
-            }
-            setEditingLink(false);
-            if (!editor.isFocused) {
-              onHide();
-            }
-          }}
-          className="flex items-center gap-1 px-1"
         >
-          <input
-            type="text"
-            autoFocus
-            value={linkDraft}
-            onChange={(e) => setLinkDraft(e.target.value)}
-            placeholder={t.richLinkPh}
-            className="bg-transparent border-0 outline-none text-[12px] w-[190px]"
-            style={{ color: 'var(--text-1)' }}
-          />
-          <button
-            type="submit"
-            className="w-6 h-6 rounded-[6px] inline-flex items-center justify-center"
-            style={{ background: 'var(--accent)', color: '#fff' }}
-            title={t.confirm}
-          >
-            <Check className="w-3.5 h-3.5" />
-          </button>
-        </form>
-      ) : (
-        <>
-          <ToolbarBtn
-            active={editor.isActive('bold')}
-            title={withShortcutTitle(t.richBold, 'bold')}
-            onClick={() => editor.chain().focus().toggleBold().run()}
-          >
-            <Bold className="w-3.5 h-3.5" />
-          </ToolbarBtn>
-          <ToolbarBtn
-            active={editor.isActive('italic')}
-            title={withShortcutTitle(t.richItalic, 'italic')}
-            onClick={() => editor.chain().focus().toggleItalic().run()}
-          >
-            <Italic className="w-3.5 h-3.5" />
-          </ToolbarBtn>
-          <ToolbarBtn
-            active={editor.isActive('highlight')}
-            title={withShortcutTitle(t.richHighlight, 'highlight')}
-            onClick={() => editor.chain().focus().toggleHighlight().run()}
-          >
-            <Highlighter className="w-3.5 h-3.5" />
-          </ToolbarBtn>
-          <ToolbarBtn
-            active={editor.isActive('code')}
-            title={withShortcutTitle(t.richCode, 'code')}
-            onClick={() => editor.chain().focus().toggleCode().run()}
-          >
-            <Code className="w-3.5 h-3.5" />
-          </ToolbarBtn>
-          <span className="w-[1px] h-4 mx-0.5" style={{ background: 'var(--hairline)' }} />
-          <ToolbarBtn
-            active={editor.isActive('link')}
-            title={withShortcutTitle(t.richLink, 'link')}
-            onClick={openLinkPrompt}
-          >
-            <Link2 className="w-3.5 h-3.5" />
-          </ToolbarBtn>
-          {activeLinkHref && (
+          {editingLink ? (
+            <form
+              onSubmit={applyLink}
+              onKeyDown={(e) => {
+                if (isImeComposing(e)) return;
+                // 在表单级拦截 Escape（覆盖聚焦输入框或 Tab 切至提交按钮），防止冒泡关闭外层抽屉或浮窗
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setEditingLink(false);
+                  editor.commands.focus();
+                }
+              }}
+              onBlur={(e) => {
+                // 监听表单级失焦（覆盖 Tab 切至提交按钮后再点外部空白），避免链接气泡悬空滞留
+                const nextFocus = e.relatedTarget as Node | null;
+                if (nextFocus && e.currentTarget.contains(nextFocus)) {
+                  return;
+                }
+                setEditingLink(false);
+                if (!editor.isFocused) {
+                  onHide();
+                }
+              }}
+              className="flex items-center gap-1 px-1"
+            >
+              <input
+                type="text"
+                autoFocus
+                value={linkDraft}
+                onChange={(e) => setLinkDraft(e.target.value)}
+                placeholder={t.richLinkPh}
+                className="bg-transparent border-0 outline-none text-[12.5px] w-[196px]"
+                style={{ color: 'var(--text-1)' }}
+              />
+              <button
+                type="submit"
+                className="w-7 h-7 rounded-[7px] inline-flex items-center justify-center"
+                style={{ background: 'var(--accent)', color: 'var(--accent-ink)' }}
+                aria-label={t.confirm}
+              >
+                <Check className="w-4 h-4" />
+              </button>
+            </form>
+          ) : (
             <>
-              <ToolbarBtn
-                active={false}
-                title={t.attOpen}
-                onClick={() => void storageApi.openExternalUrl(activeLinkHref)}
+              <EditorToolbarBtn
+                label={t.richBold}
+                shortcutAction="bold"
+                tooltip={bubbleTooltip}
+                className={bubbleBtnCls(editor.isActive('bold'))}
+                onClick={() => editor.chain().focus().toggleBold().run()}
               >
-                <ExternalLink className="w-3.5 h-3.5" />
-              </ToolbarBtn>
-              <ToolbarBtn
-                active={false}
-                title={t.delete}
-                onClick={() => editor.chain().focus().extendMarkRange('link').unsetLink().run()}
+                <Bold className="w-4 h-4" />
+              </EditorToolbarBtn>
+              <EditorToolbarBtn
+                label={t.richItalic}
+                shortcutAction="italic"
+                tooltip={bubbleTooltip}
+                className={bubbleBtnCls(editor.isActive('italic'))}
+                onClick={() => editor.chain().focus().toggleItalic().run()}
               >
-                <Unlink className="w-3.5 h-3.5" />
-              </ToolbarBtn>
+                <Italic className="w-4 h-4" />
+              </EditorToolbarBtn>
+              <EditorToolbarBtn
+                label={t.richHighlight}
+                tooltip={bubbleTooltip}
+                className={bubbleBtnCls(editor.isActive('highlight'))}
+                onClick={() => editor.chain().focus().toggleHighlight().run()}
+              >
+                <Highlighter className="w-4 h-4" />
+              </EditorToolbarBtn>
+              <EditorToolbarBtn
+                label={t.richCode}
+                shortcutAction="code"
+                tooltip={bubbleTooltip}
+                className={bubbleBtnCls(editor.isActive('code'))}
+                onClick={() => editor.chain().focus().toggleCode().run()}
+              >
+                <Code className="w-4 h-4" />
+              </EditorToolbarBtn>
+              <span className="w-[1px] h-4 mx-1" style={{ background: 'var(--hairline)' }} />
+              <EditorToolbarBtn
+                label={t.richLink}
+                shortcutAction="link"
+                tooltip={bubbleTooltip}
+                className={bubbleBtnCls(editor.isActive('link'))}
+                onClick={openLinkPrompt}
+              >
+                <Link2 className="w-4 h-4" />
+              </EditorToolbarBtn>
+              {activeLinkHref && (
+                <>
+                  <EditorToolbarBtn
+                    label={t.attOpen}
+                    tooltip={bubbleTooltip}
+                    className={bubbleBtnCls(false)}
+                    onClick={() => void storageApi.openExternalUrl(activeLinkHref)}
+                  >
+                    <ExternalLink className="w-4 h-4" />
+                  </EditorToolbarBtn>
+                  <EditorToolbarBtn
+                    label={t.delete}
+                    tooltip={bubbleTooltip}
+                    className={bubbleBtnCls(false)}
+                    onClick={() => editor.chain().focus().extendMarkRange('link').unsetLink().run()}
+                  >
+                    <Unlink className="w-4 h-4" />
+                  </EditorToolbarBtn>
+                </>
+              )}
+              <span className="w-[1px] h-4 mx-1" style={{ background: 'var(--hairline)' }} />
+              <EditorToolbarBtn
+                label={t.richChecklist}
+                shortcutAction="taskList"
+                tooltip={bubbleTooltip}
+                className={bubbleBtnCls(editor.isActive('taskList'))}
+                onClick={() => editor.chain().focus().toggleTaskList().run()}
+              >
+                <CheckSquare className="w-4 h-4" />
+              </EditorToolbarBtn>
+              <EditorToolbarBtn
+                label={t.richBullet}
+                shortcutAction="bulletList"
+                tooltip={bubbleTooltip}
+                className={bubbleBtnCls(editor.isActive('bulletList'))}
+                onClick={() => editor.chain().focus().toggleBulletList().run()}
+              >
+                <List className="w-4 h-4" />
+              </EditorToolbarBtn>
             </>
           )}
-          <span className="w-[1px] h-4 mx-0.5" style={{ background: 'var(--hairline)' }} />
-          <ToolbarBtn
-            active={editor.isActive('taskList')}
-            title={withShortcutTitle(t.richChecklist, 'taskList')}
-            onClick={() => editor.chain().focus().toggleTaskList().run()}
-          >
-            <CheckSquare className="w-3.5 h-3.5" />
-          </ToolbarBtn>
-          <ToolbarBtn
-            active={editor.isActive('bulletList')}
-            title={withShortcutTitle(t.richBullet, 'bulletList')}
-            onClick={() => editor.chain().focus().toggleBulletList().run()}
-          >
-            <List className="w-3.5 h-3.5" />
-          </ToolbarBtn>
-        </>
+        </div>,
+        document.body,
       )}
-    </div>,
-    document.body,
+      <ToolbarTooltipPortal tip={bubbleTooltip.tip} />
+    </>
   );
 }
 
@@ -761,6 +801,9 @@ export function RichTextEditor({
   autoFocus = false,
   variant = 'plain',
   showToolbar = false,
+  toolbarCollapsible = false,
+  toolbarOpen,
+  onToolbarOpenChange,
   debounceMs = 0,
   plainTextCopy = false,
   className = '',
@@ -770,6 +813,21 @@ export function RichTextEditor({
   const pushToast = useWorkbenchStore((s) => s.pushToast);
   const t = getDict(lang);
   const hookId = useId();
+
+  const [internalToolbarOpen, setInternalToolbarOpen] = useState(false);
+  const resolvedToolbarOpen =
+    toolbarOpen !== undefined ? toolbarOpen : internalToolbarOpen;
+  const effectiveShowToolbar = showToolbar && (!toolbarCollapsible || resolvedToolbarOpen);
+
+  /** 切换可折叠富文本工具条展开状态 */
+  const toggleCollapsibleToolbar = () => {
+    const next = !resolvedToolbarOpen;
+    if (onToolbarOpenChange) {
+      onToolbarOpenChange(next);
+    } else {
+      setInternalToolbarOpen(next);
+    }
+  };
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const editorInstanceRef = useRef<ReturnType<typeof useEditor>>(null);
@@ -788,6 +846,7 @@ export function RichTextEditor({
   const debounceMsRef = useRef(debounceMs);
   const plainTextCopyRef = useRef(plainTextCopy);
   const dictRef = useRef(t);
+  const placeholderRef = useRef(placeholder);
 
   onChangeRef.current = onChange;
   onSubmitRef.current = onSubmit;
@@ -796,6 +855,7 @@ export function RichTextEditor({
   debounceMsRef.current = debounceMs;
   plainTextCopyRef.current = plainTextCopy;
   dictRef.current = t;
+  placeholderRef.current = placeholder;
 
   const [dragOver, setDragOver] = useState(false);
   const [openLinkSignal, setOpenLinkSignal] = useState(0);
@@ -895,10 +955,10 @@ export function RichTextEditor({
         },
       }).configure({ nested: true }),
       Placeholder.configure({
-        placeholder,
+        placeholder: () => placeholderRef.current,
       }),
     ],
-    [composerKeymap, submitOnEnter, placeholder],
+    [composerKeymap, submitOnEnter],
   );
 
   const editor = useEditor({
@@ -1031,6 +1091,12 @@ export function RichTextEditor({
     }
   }, [autoFocus, editor]);
 
+  // 外部动态切换 placeholder（如待办快建收起/展开态）时轻量刷新占位装饰，不进入撤销栈
+  useEffect(() => {
+    if (!editor || editor.isDestroyed) return;
+    editor.view.dispatch(editor.state.tr.setMeta('addToHistory', false));
+  }, [editor, placeholder]);
+
   // Keep controlled Markdown value synced when switched/cleared externally
   useEffect(() => {
     if (!editor) return;
@@ -1149,8 +1215,26 @@ export function RichTextEditor({
         }
       }}
     >
+      {/* 可折叠格式工具条触发器（默认收起为轻量 Aa 按钮，点击后本会话保持展开） */}
+      {showToolbar && toolbarCollapsible && editor && (
+        <div className="flex items-center justify-end pb-1">
+          <button
+            type="button"
+            onClick={toggleCollapsibleToolbar}
+            title={lang === 'zh' ? '切换格式工具条' : 'Toggle formatting toolbar'}
+            className="h-[24px] px-2 rounded-[6px] text-[11.5px] font-semibold ap-ease hover:bg-[var(--hover)]"
+            style={{
+              background: resolvedToolbarOpen ? 'var(--accent-soft)' : 'transparent',
+              color: resolvedToolbarOpen ? 'var(--accent)' : 'var(--text-3)',
+            }}
+          >
+            Aa
+          </button>
+        </div>
+      )}
+
       {/* Permanent Compact Rich-Text Formatting Toolbar */}
-      {showToolbar && editor && (
+      {effectiveShowToolbar && editor && (
         <PermanentRichToolbar
           editor={editor}
           variant={variant}
@@ -1210,7 +1294,7 @@ export function RichTextEditor({
       {editor && (
         <SelectionBubbleToolbar
           editor={editor}
-          openLinkSignal={showToolbar ? 0 : openLinkSignal}
+          openLinkSignal={effectiveShowToolbar ? 0 : openLinkSignal}
           t={t}
           pushToast={pushToast}
         />

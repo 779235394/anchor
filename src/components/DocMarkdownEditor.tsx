@@ -1,5 +1,10 @@
 import { useEffect, useMemo, useRef, useState, type MutableRefObject } from 'react';
 import { createPortal } from 'react-dom';
+import {
+  EditorToolbarBtn,
+  ToolbarTooltipPortal,
+  useToolbarTooltip,
+} from '@/components/EditorToolbarTooltip';
 import { Extension } from '@tiptap/core';
 import { AllSelection, TextSelection } from '@tiptap/pm/state';
 import { EditorContent, useEditor } from '@tiptap/react';
@@ -235,6 +240,8 @@ interface DocMarkdownEditorProps {
   wideWidth?: boolean;
   /** 紧凑左右内边距（用于双栏/三栏并排对照时释放更多正文有效宽度） */
   compactPadding?: boolean;
+  /** 是否展示常驻格式工具条（按 D4 修订默认展开，由知识库顶栏 Aa 会话态控制收起/展开） */
+  showFormatBar?: boolean;
   /** 编辑器工具条右侧轻量 `</>` 源码切换按钮回调 */
   onToggleSourceMode?: () => void;
   /** 隐藏保活标记（同篇切换源码子态时设为 false，避免隐藏期间刷写节点并保留完整撤销栈） */
@@ -267,6 +274,7 @@ export function DocMarkdownEditor({
   focusParagraphMode = false,
   wideWidth = false,
   compactPadding = false,
+  showFormatBar = true,
   onToggleSourceMode,
   isVisible = true,
   onLocalizeExternalImage,
@@ -3114,16 +3122,19 @@ export function DocMarkdownEditor({
     fileInputRef.current?.click();
   };
 
+  const toolbarTooltip = useToolbarTooltip();
+
   const btnCls = (active: boolean) =>
-    `h-6 min-w-6 px-1.5 rounded-[5px] inline-flex items-center justify-center ap-ease ${
+    `h-[30px] min-w-[28px] px-1.5 rounded-[7px] inline-flex items-center justify-center ap-ease cursor-pointer ${
       active
         ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
-        : 'text-[var(--text-3)] hover:bg-[var(--bg-subtle-hover)] hover:text-[var(--text-1)]'
+        : 'text-[var(--text-2)] hover:bg-[var(--bg-subtle-hover)] hover:text-[var(--text-1)]'
     }`;
 
   const inTable = !!editor?.isActive('table');
-  const maxWidthClass = wideWidth ? 'max-w-none' : 'max-w-[780px] mx-auto';
-  const isCompactToolbar = compactPadding || toolbarWidth < 620;
+  const maxWidthClass = wideWidth ? 'max-w-none' : 'max-w-[760px] mx-auto';
+  // 分屏双栏与单栏编辑默认均展示完整格式工具栏；仅在三栏等极窄宽度 (< 460px) 下自动折叠至更多菜单
+  const isCompactToolbar = toolbarWidth > 0 && toolbarWidth < 460;
 
   let activeHeadingLabel = zh ? '正文' : 'Text';
   if (editor?.isActive('heading', { level: 1 })) {
@@ -3151,23 +3162,22 @@ export function DocMarkdownEditor({
 
   return (
     <div className="flex flex-col h-full min-h-0">
-      {/* 严格单行自适应格式化工具条（左侧可横滑绝不挤压，右侧 </> 源码开关常驻防裁切） */}
-      {editor && (
+      {/* 会话级轻量格式化工具条（默认展开，点击顶栏 Aa 可按需收起） */}
+      {editor && showFormatBar && (
         <div
           ref={toolbarRef}
-          className="px-3 py-1.5 flex items-center gap-1 flex-nowrap shrink-0 select-none overflow-hidden"
+          className="h-[42px] px-3.5 flex items-center gap-1 flex-nowrap shrink-0 select-none overflow-hidden"
           style={{
-            background: 'color-mix(in srgb, var(--bg-subtle) 65%, var(--bg-card))',
-            borderBottom: '1px solid var(--hairline-soft)',
+            background: 'color-mix(in srgb, var(--bg-subtle) 48%, transparent)',
+            borderBottom: '0.5px solid var(--hairline-soft)',
           }}
         >
           <div className="flex-1 min-w-0 flex items-center gap-0.5 flex-nowrap overflow-x-auto no-scrollbar [&>*]:shrink-0">
           {isCompactToolbar ? (
-            <button
-              type="button"
-              data-toolbar-trigger="heading"
-              title={zh ? '切换标题层级' : 'Heading level'}
-              onMouseDown={(e) => e.preventDefault()}
+            <EditorToolbarBtn
+              label={zh ? '切换标题层级' : 'Heading level'}
+              tooltip={toolbarTooltip}
+              dataTrigger="heading"
               onClick={(e) => {
                 if (headingMenuPos) {
                   setHeadingMenuPos(null);
@@ -3177,152 +3187,150 @@ export function DocMarkdownEditor({
                 setMoreFormatPos(null);
                 setHeadingMenuPos({ top: rect.bottom + 6, left: rect.left });
               }}
-              className={`h-6 px-1.5 rounded-[5px] inline-flex items-center gap-0.5 text-[11px] font-semibold shrink-0 ap-ease ${
+              className={`h-[30px] px-2 rounded-[7px] inline-flex items-center gap-1 text-[12px] font-semibold shrink-0 ap-ease cursor-pointer ${
                 hasActiveHeading || headingMenuPos
                   ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
-                  : 'text-[var(--text-3)] hover:bg-[var(--bg-subtle-hover)] hover:text-[var(--text-1)]'
+                  : 'text-[var(--text-2)] hover:bg-[var(--bg-subtle-hover)] hover:text-[var(--text-1)]'
               }`}
             >
               <span>{activeHeadingLabel}</span>
-              <ChevronDown className="w-3 h-3 opacity-75" />
-            </button>
+              <ChevronDown className="w-3.5 h-3.5 opacity-75" />
+            </EditorToolbarBtn>
           ) : (
             <>
-              <button
-                type="button"
-                title={withShortcutTitle(zh ? '一级标题 (H1)' : 'Heading 1', 'heading1')}
-                onMouseDown={(e) => e.preventDefault()}
+              <EditorToolbarBtn
+                label={zh ? '一级标题' : 'Heading 1'}
+                shortcutAction="heading1"
+                tooltip={toolbarTooltip}
                 onClick={() => runFormattingCommand((c) => c.toggleHeading({ level: 1 }))}
                 className={btnCls(editor.isActive('heading', { level: 1 }))}
               >
-                <Heading1 className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                title={withShortcutTitle(t.richHeading2, 'heading2')}
-                onMouseDown={(e) => e.preventDefault()}
+                <Heading1 className="w-4 h-4" />
+              </EditorToolbarBtn>
+              <EditorToolbarBtn
+                label={t.richHeading2}
+                shortcutAction="heading2"
+                tooltip={toolbarTooltip}
                 onClick={() => runFormattingCommand((c) => c.toggleHeading({ level: 2 }))}
                 className={btnCls(editor.isActive('heading', { level: 2 }))}
               >
-                <Heading2 className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                title={withShortcutTitle(t.richHeading3, 'heading3')}
-                onMouseDown={(e) => e.preventDefault()}
+                <Heading2 className="w-4 h-4" />
+              </EditorToolbarBtn>
+              <EditorToolbarBtn
+                label={t.richHeading3}
+                shortcutAction="heading3"
+                tooltip={toolbarTooltip}
                 onClick={() => runFormattingCommand((c) => c.toggleHeading({ level: 3 }))}
                 className={btnCls(editor.isActive('heading', { level: 3 }))}
               >
-                <Heading3 className="w-3.5 h-3.5" />
-              </button>
+                <Heading3 className="w-4 h-4" />
+              </EditorToolbarBtn>
             </>
           )}
 
-          <span className="w-px h-3.5 mx-1 shrink-0" style={{ background: 'var(--hairline)' }} />
+          <span className="w-px h-4 mx-1.5 shrink-0" style={{ background: 'var(--hairline)' }} />
 
-          <button
-            type="button"
-            title={withShortcutTitle(t.richBold, 'bold')}
-            onMouseDown={(e) => e.preventDefault()}
+          <EditorToolbarBtn
+            label={t.richBold}
+            shortcutAction="bold"
+            tooltip={toolbarTooltip}
             onClick={() => runFormattingCommand((c) => c.toggleBold())}
             className={btnCls(editor.isActive('bold'))}
           >
-            <Bold className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            title={withShortcutTitle(t.richItalic, 'italic')}
-            onMouseDown={(e) => e.preventDefault()}
+            <Bold className="w-4 h-4" />
+          </EditorToolbarBtn>
+          <EditorToolbarBtn
+            label={t.richItalic}
+            shortcutAction="italic"
+            tooltip={toolbarTooltip}
             onClick={() => runFormattingCommand((c) => c.toggleItalic())}
             className={btnCls(editor.isActive('italic'))}
           >
-            <Italic className="w-3.5 h-3.5" />
-          </button>
+            <Italic className="w-4 h-4" />
+          </EditorToolbarBtn>
           {!isCompactToolbar && (
             <>
-              <button
-                type="button"
-                title={withShortcutTitle(zh ? '下划线' : 'Underline', 'underline')}
-                onMouseDown={(e) => e.preventDefault()}
+              <EditorToolbarBtn
+                label={zh ? '下划线' : 'Underline'}
+                shortcutAction="underline"
+                tooltip={toolbarTooltip}
                 onClick={() => runFormattingCommand((c) => c.toggleUnderline())}
                 className={btnCls(editor.isActive('underline'))}
               >
-                <UnderlineIcon className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                title={withShortcutTitle(t.richStrike, 'strike')}
-                onMouseDown={(e) => e.preventDefault()}
+                <UnderlineIcon className="w-4 h-4" />
+              </EditorToolbarBtn>
+              <EditorToolbarBtn
+                label={t.richStrike}
+                shortcutAction="strike"
+                tooltip={toolbarTooltip}
                 onClick={() => runFormattingCommand((c) => c.toggleStrike())}
                 className={btnCls(editor.isActive('strike'))}
               >
-                <Strikethrough className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                title={t.richHighlight}
-                onMouseDown={(e) => e.preventDefault()}
+                <Strikethrough className="w-4 h-4" />
+              </EditorToolbarBtn>
+              <EditorToolbarBtn
+                label={t.richHighlight}
+                tooltip={toolbarTooltip}
                 onClick={() => runFormattingCommand((c) => c.toggleHighlight())}
                 className={btnCls(editor.isActive('highlight'))}
               >
-                <Highlighter className="w-3.5 h-3.5" />
-              </button>
+                <Highlighter className="w-4 h-4" />
+              </EditorToolbarBtn>
             </>
           )}
-          <button
-            type="button"
-            title={withShortcutTitle(t.richCode, 'code')}
-            onMouseDown={(e) => e.preventDefault()}
+          <EditorToolbarBtn
+            label={t.richCode}
+            shortcutAction="code"
+            tooltip={toolbarTooltip}
             onClick={() => runFormattingCommand((c) => c.toggleCode())}
             className={btnCls(editor.isActive('code'))}
           >
-            <Code className="w-3.5 h-3.5" />
-          </button>
+            <Code className="w-4 h-4" />
+          </EditorToolbarBtn>
 
-          <span className="w-px h-3.5 mx-1 shrink-0" style={{ background: 'var(--hairline)' }} />
+          <span className="w-px h-4 mx-1.5 shrink-0" style={{ background: 'var(--hairline)' }} />
 
-          <button
-            type="button"
-            title={withShortcutTitle(t.richChecklist, 'taskList')}
-            onMouseDown={(e) => e.preventDefault()}
+          <EditorToolbarBtn
+            label={t.richChecklist}
+            shortcutAction="taskList"
+            tooltip={toolbarTooltip}
             onClick={() => runFormattingCommand((c) => c.toggleTaskList())}
             className={btnCls(editor.isActive('taskList'))}
           >
-            <CheckSquare className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            title={withShortcutTitle(t.richBullet, 'bulletList')}
-            onMouseDown={(e) => e.preventDefault()}
+            <CheckSquare className="w-4 h-4" />
+          </EditorToolbarBtn>
+          <EditorToolbarBtn
+            label={t.richBullet}
+            shortcutAction="bulletList"
+            tooltip={toolbarTooltip}
             onClick={() => runFormattingCommand((c) => c.toggleBulletList())}
             className={btnCls(editor.isActive('bulletList'))}
           >
-            <List className="w-3.5 h-3.5" />
-          </button>
+            <List className="w-4 h-4" />
+          </EditorToolbarBtn>
           {!isCompactToolbar && (
             <>
-              <button
-                type="button"
-                title={withShortcutTitle(t.richOrdered, 'orderedList')}
-                onMouseDown={(e) => e.preventDefault()}
+              <EditorToolbarBtn
+                label={t.richOrdered}
+                shortcutAction="orderedList"
+                tooltip={toolbarTooltip}
                 onClick={() => runFormattingCommand((c) => c.toggleOrderedList())}
                 className={btnCls(editor.isActive('orderedList'))}
               >
-                <ListOrdered className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                title={withShortcutTitle(t.richQuote, 'blockquote')}
-                onMouseDown={(e) => e.preventDefault()}
+                <ListOrdered className="w-4 h-4" />
+              </EditorToolbarBtn>
+              <EditorToolbarBtn
+                label={t.richQuote}
+                shortcutAction="blockquote"
+                tooltip={toolbarTooltip}
                 onClick={() => runFormattingCommand((c) => c.toggleBlockquote())}
                 className={btnCls(editor.isActive('blockquote'))}
               >
-                <Quote className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                title={zh ? '高亮提示块' : 'Insert Callout'}
-                onMouseDown={(e) => e.preventDefault()}
+                <Quote className="w-4 h-4" />
+              </EditorToolbarBtn>
+              <EditorToolbarBtn
+                label={zh ? '高亮提示块' : 'Insert Callout'}
+                tooltip={toolbarTooltip}
                 onClick={() => {
                   if (virtualAllSelectedRef.current) exitVirtualAllSelect();
                   editor
@@ -3337,24 +3345,24 @@ export function DocMarkdownEditor({
                 }}
                 className={btnCls(editor.isActive('callout'))}
               >
-                <Info className="w-3.5 h-3.5" />
-              </button>
+                <Info className="w-4 h-4" />
+              </EditorToolbarBtn>
 
-              <span className="w-px h-3.5 mx-1 shrink-0" style={{ background: 'var(--hairline)' }} />
+              <span className="w-px h-4 mx-1.5 shrink-0" style={{ background: 'var(--hairline)' }} />
 
-              <button
-                type="button"
-                title={withShortcutTitle(t.kbInsertCodeBlock, 'codeBlock')}
-                onMouseDown={(e) => e.preventDefault()}
+              <EditorToolbarBtn
+                label={t.kbInsertCodeBlock}
+                shortcutAction="codeBlock"
+                tooltip={toolbarTooltip}
                 onClick={() => runFormattingCommand((c) => c.toggleCodeBlock())}
                 className={btnCls(editor.isActive('codeBlock'))}
               >
-                <Code2 className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                title={withShortcutTitle(zh ? '插入数学公式块' : 'Insert Math Block', 'mathBlock')}
-                onMouseDown={(e) => e.preventDefault()}
+                <Code2 className="w-4 h-4" />
+              </EditorToolbarBtn>
+              <EditorToolbarBtn
+                label={zh ? '插入数学公式块' : 'Insert Math Block'}
+                shortcutAction="mathBlock"
+                tooltip={toolbarTooltip}
                 onClick={() => {
                   if (virtualAllSelectedRef.current) exitVirtualAllSelect();
                   editor
@@ -3365,13 +3373,13 @@ export function DocMarkdownEditor({
                 }}
                 className={btnCls(editor.isActive('mathBlock'))}
               >
-                <Sigma className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                data-toolbar-trigger="table"
-                title={withShortcutTitle(t.kbInsertTable, 'table')}
-                onMouseDown={(e) => e.preventDefault()}
+                <Sigma className="w-4 h-4" />
+              </EditorToolbarBtn>
+              <EditorToolbarBtn
+                label={t.kbInsertTable}
+                shortcutAction="table"
+                tooltip={toolbarTooltip}
+                dataTrigger="table"
                 onClick={(e) => {
                   if (tableGridAnchor) {
                     setTableGridAnchor(null);
@@ -3384,27 +3392,26 @@ export function DocMarkdownEditor({
                 }}
                 className={btnCls(inTable || Boolean(tableGridAnchor))}
               >
-                <Table2 className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                title={t.kbInsertHr}
-                onMouseDown={(e) => e.preventDefault()}
+                <Table2 className="w-4 h-4" />
+              </EditorToolbarBtn>
+              <EditorToolbarBtn
+                label={t.kbInsertHr}
+                tooltip={toolbarTooltip}
                 onClick={() => {
                   if (virtualAllSelectedRef.current) exitVirtualAllSelect();
                   editor.chain().focus().setHorizontalRule().run();
                 }}
                 className={btnCls(false)}
               >
-                <Minus className="w-3.5 h-3.5" />
-              </button>
+                <Minus className="w-4 h-4" />
+              </EditorToolbarBtn>
             </>
           )}
-          <button
-            type="button"
-            data-toolbar-trigger="link"
-            title={withShortcutTitle(t.richLink, 'link')}
-            onMouseDown={(e) => e.preventDefault()}
+          <EditorToolbarBtn
+            label={t.richLink}
+            shortcutAction="link"
+            tooltip={toolbarTooltip}
+            dataTrigger="link"
             onClick={() => {
               if (linkPopover) {
                 setLinkPopover(null);
@@ -3415,24 +3422,23 @@ export function DocMarkdownEditor({
             }}
             className={btnCls(editor.isActive('link') || Boolean(linkPopover))}
           >
-            <Link2 className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            title={withShortcutTitle(t.kbInsertImage, 'image')}
-            onMouseDown={(e) => e.preventDefault()}
+            <Link2 className="w-4 h-4" />
+          </EditorToolbarBtn>
+          <EditorToolbarBtn
+            label={t.kbInsertImage}
+            shortcutAction="image"
+            tooltip={toolbarTooltip}
             onClick={() => void handlePickImage()}
             className={btnCls(false)}
           >
-            <ImagePlus className="w-3.5 h-3.5" />
-          </button>
+            <ImagePlus className="w-4 h-4" />
+          </EditorToolbarBtn>
 
           {isCompactToolbar && (
-            <button
-              type="button"
-              data-toolbar-trigger="more"
-              title={zh ? '更多格式与插入块' : 'More formats & blocks'}
-              onMouseDown={(e) => e.preventDefault()}
+            <EditorToolbarBtn
+              label={zh ? '更多格式与插入块' : 'More formats & blocks'}
+              tooltip={toolbarTooltip}
+              dataTrigger="more"
               onClick={(e) => {
                 if (moreFormatPos) {
                   setMoreFormatPos(null);
@@ -3444,35 +3450,36 @@ export function DocMarkdownEditor({
               }}
               className={btnCls(Boolean(moreFormatPos) || hasOverflowFormatActive)}
             >
-              <MoreHorizontal className="w-3.5 h-3.5" />
-            </button>
+              <MoreHorizontal className="w-4 h-4" />
+            </EditorToolbarBtn>
           )}
           </div>
 
-          <div className="flex items-center gap-2 shrink-0 pl-1">
+          <div className="flex items-center gap-2 shrink-0 pl-1.5">
             {!isCompactToolbar && (
-              <span className="text-[11px] hidden xl:inline" style={{ color: 'var(--text-4)' }}>
+              <span className="text-[11.5px] hidden xl:inline" style={{ color: 'var(--text-4)' }}>
                 {zh ? '键入 / 唤起快捷指令' : 'Press / for commands'}
               </span>
             )}
             {onToggleSourceMode && (
-              <button
-                type="button"
-                title={withShortcutTitle(zh ? '切换 Markdown 源码模式' : 'Switch to Markdown source', 'toggleSource')}
-                onMouseDown={(e) => e.preventDefault()}
+              <EditorToolbarBtn
+                label={zh ? '切换 Markdown 源码模式' : 'Switch to Markdown source'}
+                shortcutAction="toggleSource"
+                tooltip={toolbarTooltip}
                 onClick={onToggleSourceMode}
-                className="h-6 px-2 rounded-[6px] inline-flex items-center gap-1 text-[11px] font-mono font-medium hover:bg-[var(--bg-subtle-hover)] ap-ease shrink-0"
+                className="h-[28px] px-2.5 rounded-[7px] inline-flex items-center gap-1 text-[11.5px] font-mono font-medium hover:bg-[var(--bg-subtle-hover)] ap-ease shrink-0 cursor-pointer"
                 style={{
-                  color: 'var(--text-3)',
+                  color: 'var(--text-2)',
                   border: '1px solid var(--hairline-soft)',
                   background: 'var(--bg-card)',
                 }}
               >
                 <span>&lt;/&gt;</span>
                 {!isCompactToolbar && <span>{t.kbSwitchToSource}</span>}
-              </button>
+              </EditorToolbarBtn>
             )}
           </div>
+          <ToolbarTooltipPortal tip={toolbarTooltip.tip} />
         </div>
       )}
 

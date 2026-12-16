@@ -97,8 +97,8 @@ function resolveWindowRoute(): WindowRoute {
 }
 
 /**
- * 主工作台启动宿主：在主窗口冷启动首帧即并行挂载「星盘引力融合」开场动画，
- * 同时响应设置页「预览开场」一键重播，且严格隔离于所有轻量悬浮副窗之外。
+ * 主工作台启动宿主：在主窗口冷启动首帧即并行挂载「抛锚」开场动画，
+ * 同时响应设置页「预览重播」一键重播，且严格隔离于所有轻量悬浮副窗之外。
  */
 function MainWindowBootHost() {
   const [splashState, setSplashState] = useState<{
@@ -133,8 +133,7 @@ function MainWindowBootHost() {
             data-tauri-drag-region="deep"
             className="h-full w-full"
             style={{
-              backgroundColor: 'var(--bg-canvas)',
-              backgroundImage: 'var(--bg-canvas-glow)',
+              backgroundColor: 'transparent',
             }}
           />
         }
@@ -196,11 +195,11 @@ if (route.kind === 'main') {
   }
 }
 
-// Synchronously mark transparent overlay/floating windows BEFORE React mounts so `#root` never
-// paints an opaque Obsidian/Porcelain canvas frame behind transparent NSPanel / WebView2 windows.
+// 在 React 挂载前同步标记全部透明浮窗根节点，避免首帧闪出不透明画布色块
 if (
   typeof document !== 'undefined' &&
-  (route.kind === 'clipboard-clothesline' ||
+  (route.kind === 'quick-capture' ||
+    route.kind === 'clipboard-clothesline' ||
     route.kind === 'screenshot-overlay' ||
     route.kind === 'screenshot-pin' ||
     route.kind === 'sticky')

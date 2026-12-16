@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useShallow } from 'zustand/react/shallow';
 import {
   BookOpen,
@@ -188,7 +189,7 @@ export function CommandPalette() {
     }
   };
 
-  return (
+  return createPortal(
     <div
       className="fixed inset-0 z-50 flex items-start justify-center pt-[12vh] px-4"
       style={{ background: 'var(--backdrop-mask)' }}
@@ -197,7 +198,8 @@ export function CommandPalette() {
       <div
         role="dialog"
         aria-modal="true"
-        className="w-full max-w-[580px] rounded-[16px] overflow-hidden ap-glass-modal"
+        className="w-full max-w-[620px] rounded-[20px] overflow-hidden ap-lg ap-lg-thick ap-palette-enter"
+        style={{ boxShadow: 'var(--shadow-modal)' }}
         onClick={(e) => e.stopPropagation()}
         onKeyDown={(e) => {
           if (composingRef.current || isImeComposing(e)) return;
@@ -219,12 +221,12 @@ export function CommandPalette() {
           }
         }}
       >
-        {/* Spotlight Input */}
+        {/* Spotlight Input（60px 高输入框，19px 字号，DIN 键帽） */}
         <div
-          className="flex items-center gap-3 px-4 py-3.5"
-          style={{ borderBottom: '1px solid var(--hairline)' }}
+          className="h-[60px] flex items-center gap-3 px-5"
+          style={{ borderBottom: '0.5px solid var(--hairline)' }}
         >
-          <Search className="w-4 h-4 shrink-0" style={{ color: 'var(--text-3)' }} />
+          <Search className="w-[18px] h-[18px] shrink-0" style={{ color: 'var(--text-3)' }} />
           <input
             ref={inputRef}
             type="text"
@@ -237,16 +239,16 @@ export function CommandPalette() {
               composingRef.current = false;
             }}
             placeholder={t.searchPlaceholder}
-            className="flex-1 bg-transparent border-0 outline-none text-[14.5px]"
+            className="flex-1 bg-transparent border-0 outline-none text-[19px]"
             style={{ color: 'var(--text-1)' }}
           />
-          <kbd className="ap-kbd text-[11px] px-1.5 py-0.5 font-medium">
+          <kbd className="ap-kbd ap-din text-[11px] px-1.5 py-0.5 font-medium">
             ESC
           </kbd>
         </div>
 
         {/* Results */}
-        <div className="max-h-[400px] overflow-y-auto p-2">
+        <div className="max-h-[420px] overflow-y-auto p-2.5">
           {!query.trim() ? (
             <div className="py-10 text-center text-[13px]" style={{ color: 'var(--text-3)' }}>
               {t.searchHint}
@@ -271,12 +273,9 @@ export function CommandPalette() {
                       if (cursor !== idx) setCursor(idx);
                     }}
                     onClick={() => activate(hit)}
-                    className="w-full px-3 py-2.5 rounded-[10px] flex items-center gap-3 text-left ap-ease"
+                    className="w-full px-3 py-2.5 rounded-[12px] flex items-center gap-3 text-left ap-ease"
                     style={{
-                      background: active ? 'var(--accent-soft)' : 'transparent',
-                      boxShadow: active
-                        ? 'inset 0 0 0 1px color-mix(in srgb, var(--accent) 26%, transparent)'
-                        : 'none',
+                      background: active ? 'var(--sel)' : 'transparent',
                     }}
                   >
                     {kindIcon(hit.kind)}
@@ -306,7 +305,7 @@ export function CommandPalette() {
                       )}
                     </div>
                     <span
-                      className="text-[11px] font-medium px-2 py-0.5 rounded-full shrink-0"
+                      className="text-[11px] font-medium px-2 py-0.5 rounded-full shrink-0 ap-din"
                       style={{
                         background: active ? 'var(--bg-card)' : 'var(--bg-subtle)',
                         color: 'var(--text-3)',
@@ -321,6 +320,7 @@ export function CommandPalette() {
           )}
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

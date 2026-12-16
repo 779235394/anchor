@@ -28,7 +28,6 @@ import {
   Network,
   Quote,
   Sigma,
-  Sparkles,
   Table2,
   Workflow,
 } from 'lucide-react';
@@ -278,10 +277,10 @@ export function buildSlashMenuItems(options?: SlashMenuBuildOptions): SlashMenuI
       keywords: ['callout', 'important', 'zy', 'zhongyao', '重要'],
       categories: ['blocks'],
       aggregateFamily: 'callout',
-      variantDotColor: 'var(--callout-purple)',
+      variantDotColor: 'var(--accent)',
       variantShortZh: '重要',
       variantShortEn: 'Imp',
-      icon: <Flame className="w-3.5 h-3.5" style={{ color: 'var(--callout-purple)' }} />,
+      icon: <Flame className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />,
       run: (ed) =>
         ed
           .chain()
@@ -688,7 +687,7 @@ export function buildSlashMenuItems(options?: SlashMenuBuildOptions): SlashMenuI
           shortcutHint: '_templates',
           keywords: ['template', 'tpl', 'custom', 'mb', 'moban', '模板', cleanName.toLowerCase()],
           categories: ['utility'],
-          icon: <Sparkles className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />,
+          icon: <FileText className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />,
           run: () => onInsertCustomTemplate(tplEntry),
         });
       }

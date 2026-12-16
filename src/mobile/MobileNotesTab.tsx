@@ -34,6 +34,7 @@ import {
   attachmentRelPathToMobileUrl,
 } from '@/domain/mobileSync';
 import { buildTaskFieldsFromContent } from '@/domain/taskContent';
+import { shiftDate } from '@/domain/date';
 import { useProgressiveList } from '@/hooks/useProgressiveList';
 import { formatMobileApiError, mobileApi } from './api';
 import type { MobileConfirmOptions } from './MobileConfirmDialog';
@@ -65,14 +66,33 @@ interface MobileNotesTabProps {
   backHandlerRef?: MutableRefObject<(() => void) | null>;
 }
 
-/** 格式化灵感创建时间（月-日 时:分） */
-function formatNoteTime(ts: number): string {
+/** 格式化灵感创建时间（时:分，用于按天分组后的单条时间） */
+function formatNoteClock(ts: number): string {
   const d = new Date(ts);
-  const m = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
   const hh = String(d.getHours()).padStart(2, '0');
   const mm = String(d.getMinutes()).padStart(2, '0');
-  return `${m}-${day} ${hh}:${mm}`;
+  return `${hh}:${mm}`;
+}
+
+/** 提取灵感本地 YYYY-MM-DD 日期键，用于按天时间流分组 */
+function noteLocalDateKey(ts: number): string {
+  const d = new Date(ts);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+/** 生成按天分组的小节标题（今天 / 昨天 / 日期串） */
+function formatDaySectionLabel(dayKey: string, today: string, zh: boolean): string {
+  const yesterday = shiftDate(today, -1);
+  if (dayKey === today) {
+    return zh ? `今天 · ${dayKey.slice(5)}` : `Today · ${dayKey.slice(5)}`;
+  }
+  if (dayKey === yesterday) {
+    return zh ? `昨天 · ${dayKey.slice(5)}` : `Yesterday · ${dayKey.slice(5)}`;
+  }
+  return dayKey;
 }
 
 /** 解析移动端灵感编辑器标题 */
@@ -213,10 +233,10 @@ const MobileNoteCard = memo(function MobileNoteCard({
         </div>
       )}
 
-      <div className="flex items-center justify-between gap-2 pt-1">
-        <div className="flex flex-wrap items-center gap-1 min-w-0">
-          <span className="text-[11px]" style={{ color: 'var(--text-3)' }}>
-            {formatNoteTime(note.createdAt)}
+      <div className="flex items-center justify-between gap-2 pt-1.5" style={{ borderTop: '0.5px solid var(--hairline-soft)' }}>
+        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+          <span className="text-[11.5px] ap-din" style={{ color: 'var(--text-3)' }}>
+            {formatNoteClock(note.createdAt)}
           </span>
           {(note.tags || []).map((tg) => (
             <span
@@ -228,19 +248,19 @@ const MobileNoteCard = memo(function MobileNoteCard({
             </span>
           ))}
         </div>
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex items-center gap-2.5 shrink-0">
           <button
             type="button"
             onClick={(e) => {
               e.stopPropagation();
               onConvertToTask(note);
             }}
-            className="px-2 py-1 rounded-[8px] text-[11px] font-medium inline-flex items-center gap-1"
-            style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+            className="py-1 text-[11.5px] font-medium inline-flex items-center gap-1"
+            style={{ color: 'var(--accent)' }}
             title={zh ? '转为今日待办' : 'Convert to Today Task'}
           >
-            <CheckSquare className="w-3 h-3" />
-            {zh ? '转待办' : 'To Task'}
+            <CheckSquare className="w-3.5 h-3.5" />
+            {zh ? '转为待办' : 'To Task'}
           </button>
           <button
             type="button"
@@ -248,12 +268,12 @@ const MobileNoteCard = memo(function MobileNoteCard({
               e.stopPropagation();
               onConsolidate(note);
             }}
-            className="px-2 py-1 rounded-[8px] text-[11px] font-medium inline-flex items-center gap-1"
-            style={{ background: 'var(--bg-subtle)', color: 'var(--text-2)' }}
-            title={zh ? '沉淀到知识库' : 'Save to Docs'}
+            className="py-1 text-[11.5px] font-medium inline-flex items-center gap-1"
+            style={{ color: 'var(--text-2)' }}
+            title={zh ? '存为文档' : 'Save as Doc'}
           >
-            <BookMarked className="w-3 h-3" />
-            {zh ? '存知识库' : 'To Doc'}
+            <BookMarked className="w-3.5 h-3.5" />
+            {zh ? '存为文档' : 'Save as Doc'}
           </button>
         </div>
       </div>
@@ -334,6 +354,21 @@ export function MobileNotesTab({
     step: 60,
     resetKey: `${selectedTag}:${query}`,
   });
+
+  // 按天分组，用于单列时间流小节标题渲染
+  const groupedVisibleNotes = useMemo(() => {
+    const groups: Array<{ dayKey: string; items: Note[] }> = [];
+    for (const note of visibleNotes) {
+      const key = noteLocalDateKey(note.createdAt);
+      const last = groups[groups.length - 1];
+      if (last && last.dayKey === key) {
+        last.items.push(note);
+      } else {
+        groups.push({ dayKey: key, items: [note] });
+      }
+    }
+    return groups;
+  }, [visibleNotes]);
 
   const openNew = () => {
     const initTags = selectedTag ? `#${selectedTag}` : '';
@@ -536,7 +571,7 @@ export function MobileNotesTab({
       try {
         await mobileApi.writeDocFile({ relPath, content: md });
         await onRefreshDocsTree();
-        onToast(zh ? `已沉淀至知识库：${relPath}` : `Saved to Docs: ${relPath}`, 'ok');
+        onToast(zh ? `已存为文档：${relPath}` : `Saved as doc: ${relPath}`, 'ok');
         onOpenDocInKnowledge(relPath);
       } catch (err) {
         onToast(formatMobileApiError(err, lang), 'err');
@@ -597,7 +632,7 @@ export function MobileNotesTab({
               className="px-2.5 py-1 rounded-full text-[12px] font-medium shrink-0"
               style={{
                 background: selectedTag === '' ? 'var(--accent)' : 'var(--bg-subtle)',
-                color: selectedTag === '' ? '#ffffff' : 'var(--text-2)',
+                color: selectedTag === '' ? 'var(--accent-ink)' : 'var(--text-2)',
               }}
             >
               {zh ? '全部' : 'All'}
@@ -612,7 +647,7 @@ export function MobileNotesTab({
                   className="px-2.5 py-1 rounded-full text-[12px] font-medium shrink-0"
                   style={{
                     background: active ? 'var(--accent)' : 'var(--bg-subtle)',
-                    color: active ? '#ffffff' : 'var(--text-2)',
+                    color: active ? 'var(--accent-ink)' : 'var(--text-2)',
                   }}
                 >
                   #{tg}
@@ -623,24 +658,39 @@ export function MobileNotesTab({
         )}
       </div>
 
-      {/* Cards Stream */}
-      <div className="flex-1 overflow-y-auto m-scroll px-4 pb-24 space-y-2.5">
+      {/* Cards Stream（按天分组单列时间流） */}
+      <div className="flex-1 overflow-y-auto m-scroll px-4 pb-28 space-y-4">
         {filteredNotes.length === 0 ? (
           <div className="py-16 text-center text-[13.5px]" style={{ color: 'var(--text-3)' }}>
-            {zh ? '暂无灵感记录，点右下角 + 随时记一笔' : 'No notes yet — tap + to capture a thought'}
+            {zh ? '暂无灵感记录。点右下角 + 记一条' : 'No notes yet. Tap + to add one'}
           </div>
         ) : (
           <>
-            {visibleNotes.map((note) => (
-              <MobileNoteCard
-                key={note.id}
-                note={note}
-                zh={zh}
-                onEdit={openEdit}
-                onPreviewImage={onPreviewImage}
-                onConsolidate={handleCardConsolidate}
-                onConvertToTask={handleCardConvertToTask}
-              />
+            {groupedVisibleNotes.map((group) => (
+              <section key={group.dayKey} className="space-y-2.5">
+                <div className="flex items-center gap-2 pt-0.5">
+                  <span className="text-[12px] font-semibold ap-din shrink-0" style={{ color: 'var(--text-3)' }}>
+                    {formatDaySectionLabel(group.dayKey, today, zh)}
+                  </span>
+                  <span className="flex-1 h-px" style={{ background: 'var(--hairline-soft)' }} />
+                  <span className="text-[11px] ap-din shrink-0" style={{ color: 'var(--text-4)' }}>
+                    {group.items.length}
+                  </span>
+                </div>
+                <div className="space-y-2.5">
+                  {group.items.map((note) => (
+                    <MobileNoteCard
+                      key={note.id}
+                      note={note}
+                      zh={zh}
+                      onEdit={openEdit}
+                      onPreviewImage={onPreviewImage}
+                      onConsolidate={handleCardConsolidate}
+                      onConvertToTask={handleCardConvertToTask}
+                    />
+                  ))}
+                </div>
+              </section>
             ))}
 
             {hasMoreNotes && (
@@ -648,7 +698,7 @@ export function MobileNotesTab({
                 <button
                   type="button"
                   onClick={showAllNotes}
-                  className="px-3 py-1.5 rounded-full text-[12px] font-medium"
+                  className="px-3 py-1.5 rounded-full text-[12px] font-medium ap-din"
                   style={{ background: 'var(--bg-subtle)', color: 'var(--text-2)' }}
                 >
                   {zh
@@ -667,7 +717,7 @@ export function MobileNotesTab({
         onClick={openNew}
         className="ap-btn-primary fixed right-5 m-fab-bottom z-30 w-13 h-13 rounded-full inline-flex items-center justify-center"
         style={{
-          boxShadow: '0 6px 20px color-mix(in srgb, var(--accent) 40%, transparent)',
+          boxShadow: 'var(--shadow-md)',
         }}
         aria-label={zh ? '新建灵感' : 'New note'}
       >
@@ -684,7 +734,7 @@ export function MobileNotesTab({
           <div
             role="dialog"
             aria-modal="true"
-            className="w-full max-h-[90vh] rounded-t-[20px] flex flex-col overflow-hidden ap-glass-modal"
+            className="w-full max-h-[90vh] rounded-t-[20px] flex flex-col overflow-hidden ap-lg ap-lg-thick"
             style={{ borderBottom: 'none', borderLeft: 'none', borderRight: 'none' }}
             onClick={(e) => e.stopPropagation()}
           >

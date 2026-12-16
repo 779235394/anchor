@@ -8,6 +8,11 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  EditorToolbarBtn,
+  ToolbarTooltipPortal,
+  useToolbarTooltip,
+} from '@/components/EditorToolbarTooltip';
+import {
   Compartment,
   EditorSelection,
   EditorState,
@@ -53,7 +58,6 @@ import {
   Bold,
   CheckSquare,
   ChevronDown,
-  ChevronUp,
   Code,
   Code2,
   Eraser,
@@ -104,7 +108,6 @@ import {
   isModPressed,
   normalizePhysicalCode,
   resolveDocEditorShortcut,
-  withShortcutTitle,
 } from './docEditor/docShortcuts';
 import { DocTableGridPicker } from './docEditor/DocTableGridPicker';
 import {
@@ -157,6 +160,8 @@ export interface DocCodeMirrorHandle {
   unfoldAllSections: () => void;
   /** 一键折叠源码编辑器内所有可折叠区块 */
   foldAllSections: () => void;
+  /** 查询指定 1-based 源码行在视口内的垂直中心 Y 坐标（供分屏黄铜航线连接） */
+  getLineViewportY: (lineNum: number) => number | null;
 }
 
 interface DocCodeMirrorEditorProps {
@@ -172,16 +177,16 @@ interface DocCodeMirrorEditorProps {
   onImageStored?: (mdSrc: string, dataUrl: string) => void;
   onScrollSync?: (ratio: number, topLine: number) => void;
   onSelectionTextChange?: (selectedText: string) => void;
+  /** 光标行列变更回调（1-based，供知识库底部状态栏与分屏黄铜航线实时联动） */
+  onCursorChange?: (pos: { line: number; col: number }) => void;
   onFindMatchCountChange?: (count: number) => void;
   findQuery?: CodeMirrorFindQuery | null;
   showLineNumbers?: boolean;
   typewriterMode?: boolean;
   wideWidth?: boolean;
   compactPadding?: boolean;
-  /** 可选顶部轻提示条左侧标签（如「Markdown 源码」） */
-  headerLabel?: string;
-  /** 可选一键切换回可视化所见即所得编辑器的按钮回调 */
-  onSwitchToVisual?: () => void;
+  /** 是否展开源码快捷格式工具栏（由顶栏 Aa 按钮会话态联动控制，默认展开） */
+  showFormatBar?: boolean;
   /** 隐藏保活标记：为 false 时暂停外部 value 派发，恢复可见时补同步并重新测量布局 */
   isVisible?: boolean;
   /** EditorView 挂载就绪回调（供首次懒加载后消费挂起的滚动比例恢复） */
@@ -292,25 +297,25 @@ const findHighlightField = StateField.define<DecorationSet>({
   provide: (f) => EditorView.decorations.from(f),
 });
 
-/** 对齐 Anchor 白瓷与曜石双主题的 CodeMirror Markdown 语法配色方案 */
+/** 知识库 Markdown 源码双主题语法配色（跟随浅色海图白 / 深色深海石墨语义变量，淡化标记符突出正文） */
 const anchorMarkdownHighlight = HighlightStyle.define([
-  { tag: tags.heading1, color: 'var(--text-1)', fontWeight: '700', fontSize: '1.22em' },
-  { tag: tags.heading2, color: 'var(--text-1)', fontWeight: '700', fontSize: '1.12em' },
-  { tag: tags.heading3, color: 'var(--text-1)', fontWeight: '650', fontSize: '1.05em' },
-  { tag: [tags.heading4, tags.heading5, tags.heading6], color: 'var(--text-1)', fontWeight: '600' },
-  { tag: tags.strong, fontWeight: '700', color: 'var(--text-1)' },
-  { tag: tags.emphasis, fontStyle: 'italic', color: 'var(--text-1)' },
-  { tag: tags.strikethrough, textDecoration: 'line-through', color: 'var(--text-3)' },
-  { tag: tags.quote, color: 'var(--text-2)', fontStyle: 'italic' },
-  { tag: tags.monospace, color: 'var(--code-function)' },
+  { tag: tags.heading1, color: 'var(--src-heading)', fontWeight: '700', fontSize: '1.2em' },
+  { tag: tags.heading2, color: 'var(--src-heading)', fontWeight: '700', fontSize: '1.12em' },
+  { tag: tags.heading3, color: 'var(--src-heading)', fontWeight: '650', fontSize: '1.05em' },
+  { tag: [tags.heading4, tags.heading5, tags.heading6], color: 'var(--src-fg)', fontWeight: '600' },
+  { tag: tags.strong, fontWeight: '700', color: 'var(--src-heading)' },
+  { tag: tags.emphasis, fontStyle: 'italic', color: 'var(--src-fg)' },
+  { tag: tags.strikethrough, textDecoration: 'line-through', color: 'var(--src-muted)' },
+  { tag: tags.quote, color: 'var(--src-muted)', fontStyle: 'italic' },
+  { tag: tags.monospace, color: 'var(--src-code)' },
   { tag: tags.link, color: 'var(--accent)', textDecoration: 'underline' },
-  { tag: tags.url, color: 'var(--code-type)' },
-  { tag: tags.processingInstruction, color: 'var(--text-4)' },
-  { tag: tags.meta, color: 'var(--code-comment)' },
-  { tag: tags.keyword, color: 'var(--code-keyword)' },
-  { tag: tags.string, color: 'var(--code-string)' },
-  { tag: tags.number, color: 'var(--code-number)' },
-  { tag: tags.comment, color: 'var(--code-comment)', fontStyle: 'italic' },
+  { tag: tags.url, color: 'var(--src-url)' },
+  { tag: [tags.processingInstruction, tags.punctuation, tags.contentSeparator], color: 'var(--src-punct)' },
+  { tag: tags.meta, color: 'var(--src-punct)' },
+  { tag: tags.keyword, color: 'var(--src-keyword)' },
+  { tag: tags.string, color: 'var(--src-string)' },
+  { tag: tags.number, color: 'var(--src-number)' },
+  { tag: tags.comment, color: 'var(--src-comment)', fontStyle: 'italic' },
   { tag: tags.list, color: 'var(--accent)' },
 ]);
 
@@ -330,14 +335,14 @@ const DocCodeMirrorEditor = forwardRef<DocCodeMirrorHandle, DocCodeMirrorEditorP
       onImageStored,
       onScrollSync,
       onSelectionTextChange,
+      onCursorChange,
       onFindMatchCountChange,
       findQuery,
       showLineNumbers = true,
       typewriterMode = false,
       wideWidth = false,
       compactPadding = false,
-      headerLabel,
-      onSwitchToVisual,
+      showFormatBar = true,
       isVisible = true,
       onReady,
     },
@@ -345,10 +350,6 @@ const DocCodeMirrorEditor = forwardRef<DocCodeMirrorHandle, DocCodeMirrorEditorP
   ) {
     const pushToast = useWorkbenchStore((s) => s.pushToast);
     const lang = useWorkbenchStore((s) => s.config.lang);
-    const toolbarCollapsed = useWorkbenchStore(
-      (s) => s.viewState.knowledge.sourceToolbarCollapsed,
-    );
-    const patchViewState = useWorkbenchStore((s) => s.patchViewState);
     const zh = lang !== 'en';
 
     const hostRef = useRef<HTMLDivElement | null>(null);
@@ -511,6 +512,7 @@ const DocCodeMirrorEditor = forwardRef<DocCodeMirrorHandle, DocCodeMirrorEditorP
     const onImageStoredRef = useRef(onImageStored);
     const onScrollSyncRef = useRef(onScrollSync);
     const onSelectionTextChangeRef = useRef(onSelectionTextChange);
+    const onCursorChangeRef = useRef(onCursorChange);
     const onFindMatchCountChangeRef = useRef(onFindMatchCountChange);
     const onReadyRef = useRef(onReady);
     const typewriterRef = useRef(typewriterMode);
@@ -532,6 +534,7 @@ const DocCodeMirrorEditor = forwardRef<DocCodeMirrorHandle, DocCodeMirrorEditorP
     onImageStoredRef.current = onImageStored;
     onScrollSyncRef.current = onScrollSync;
     onSelectionTextChangeRef.current = onSelectionTextChange;
+    onCursorChangeRef.current = onCursorChange;
     onFindMatchCountChangeRef.current = onFindMatchCountChange;
     onReadyRef.current = onReady;
     typewriterRef.current = typewriterMode;
@@ -612,29 +615,37 @@ const DocCodeMirrorEditor = forwardRef<DocCodeMirrorHandle, DocCodeMirrorEditorP
         '&': {
           height: '100%',
           backgroundColor: 'transparent',
-          color: 'var(--text-1)',
+          color: 'var(--src-fg)',
           fontSize: '13.5px',
         },
         '.cm-scroller': {
           overflow: 'auto',
           fontFamily:
             'ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "PingFang SC", monospace',
-          lineHeight: '1.72',
+          lineHeight: '1.76',
         },
         '.cm-gutters': {
           backgroundColor: 'transparent',
-          color: 'var(--text-4)',
-          borderRight: '1px solid var(--hairline-soft)',
+          color: 'var(--src-gutter)',
+          borderRight: 'none',
+          paddingLeft: '8px',
           paddingRight: '4px',
+          fontFamily: 'var(--font-din)',
+          fontSize: '11.5px',
+          fontVariantNumeric: 'tabular-nums',
           userSelect: 'none',
+        },
+        '.cm-lineNumbers .cm-gutterElement': {
+          minWidth: '28px',
+          paddingRight: '6px',
         },
         '.cm-activeLineGutter': {
           backgroundColor: 'transparent',
-          color: 'var(--text-2)',
+          color: 'var(--accent)',
           fontWeight: '600',
         },
         '.cm-activeLine': {
-          backgroundColor: 'color-mix(in srgb, var(--accent) 5%, transparent)',
+          backgroundColor: 'color-mix(in srgb, var(--accent) 10%, transparent)',
         },
         '.cm-cursor': {
           borderLeftColor: 'var(--accent)',
@@ -649,7 +660,7 @@ const DocCodeMirrorEditor = forwardRef<DocCodeMirrorHandle, DocCodeMirrorEditorP
         '.cm-foldPlaceholder': {
           backgroundColor: 'var(--bg-subtle)',
           border: '1px solid var(--hairline)',
-          color: 'var(--text-3)',
+          color: 'var(--text-2)',
           borderRadius: '4px',
           padding: '0 4px',
         },
@@ -737,6 +748,14 @@ const DocCodeMirrorEditor = forwardRef<DocCodeMirrorHandle, DocCodeMirrorEditorP
               lastEmittedRef.current = nextDoc;
               onChangeRef.current(nextDoc);
               detectCmWikilinkRef.current(update.view);
+            }
+            if (update.selectionSet || update.docChanged) {
+              const sel = update.state.selection.main;
+              const lineObj = update.state.doc.lineAt(sel.head);
+              onCursorChangeRef.current?.({
+                line: lineObj.number,
+                col: sel.head - lineObj.from + 1,
+              });
             }
             if (update.selectionSet) {
               const sel = update.state.selection.main;
@@ -953,6 +972,12 @@ const DocCodeMirrorEditor = forwardRef<DocCodeMirrorHandle, DocCodeMirrorEditorP
       const view = new EditorView({ state, parent: host });
       viewRef.current = view;
       lastEmittedRef.current = value;
+      const initSel = view.state.selection.main;
+      const initLine = view.state.doc.lineAt(initSel.head);
+      onCursorChangeRef.current?.({
+        line: initLine.number,
+        col: initSel.head - initLine.from + 1,
+      });
       onReadyRef.current?.();
 
       return () => {
@@ -1223,6 +1248,15 @@ const DocCodeMirrorEditor = forwardRef<DocCodeMirrorHandle, DocCodeMirrorEditorP
           if (!view) return;
           foldAll(view);
         },
+        getLineViewportY: (lineNum: number) => {
+          const view = viewRef.current;
+          if (!view || view.state.doc.lines === 0) return null;
+          const clamped = Math.min(view.state.doc.lines, Math.max(1, lineNum));
+          const line = view.state.doc.line(clamped);
+          const coords = view.coordsAtPos(line.from);
+          if (!coords) return null;
+          return (coords.top + coords.bottom) / 2;
+        },
       }),
       [],
     );
@@ -1269,42 +1303,10 @@ const DocCodeMirrorEditor = forwardRef<DocCodeMirrorHandle, DocCodeMirrorEditorP
       view.focus();
     };
 
-    const toggleSourceToolbarCollapsed = () => {
-      setHeadingMenuAnchor(null);
-      patchViewState('knowledge', { sourceToolbarCollapsed: !toolbarCollapsed });
-    };
-
-    // 标题下拉打开时监听外部点击与 Esc 关闭
-    useEffect(() => {
-      if (!headingMenuAnchor) return;
-      const onPointerDown = (ev: PointerEvent) => {
-        const target = ev.target as HTMLElement | null;
-        if (headingMenuRef.current && target && headingMenuRef.current.contains(target)) return;
-        if (target?.closest('[data-source-heading-trigger="1"]')) return;
-        setHeadingMenuAnchor(null);
-      };
-      const onKeyDown = (ev: KeyboardEvent) => {
-        if (ev.key === 'Escape') {
-          ev.preventDefault();
-          ev.stopPropagation();
-          setHeadingMenuAnchor(null);
-        }
-      };
-      document.addEventListener('pointerdown', onPointerDown, true);
-      window.addEventListener('keydown', onKeyDown, true);
-      return () => {
-        document.removeEventListener('pointerdown', onPointerDown, true);
-        window.removeEventListener('keydown', onKeyDown, true);
-      };
-    }, [headingMenuAnchor]);
+    const toolbarTooltip = useToolbarTooltip();
 
     const srcBtnCls =
-      'h-6 min-w-6 px-1.5 rounded-[5px] inline-flex items-center justify-center text-[var(--text-3)] hover:bg-[var(--bg-subtle-hover)] hover:text-[var(--text-1)] ap-ease shrink-0';
-
-    let toggleToolbarTitle = zh ? '收起源码格式工具栏' : 'Collapse source formatting toolbar';
-    if (toolbarCollapsed) {
-      toggleToolbarTitle = zh ? '展开源码格式工具栏' : 'Expand source formatting toolbar';
-    }
+      'h-[30px] min-w-[30px] px-1.5 rounded-[7px] inline-flex items-center justify-center text-[var(--text-2)] hover:bg-[var(--bg-subtle-hover)] hover:text-[var(--text-1)] ap-ease shrink-0 cursor-pointer';
 
     /** 源码态剪贴板辅助：将选中区域或全文按指定格式写入系统剪贴板 */
     const copySourceSelectionAs = (mode: 'md' | 'plain' | 'rich') => {
@@ -1336,249 +1338,249 @@ const DocCodeMirrorEditor = forwardRef<DocCodeMirrorHandle, DocCodeMirrorEditorP
       });
     };
 
+    // 标题下拉打开时监听外部点击与 Esc 关闭
+    useEffect(() => {
+      if (!headingMenuAnchor) return;
+      const onPointerDown = (ev: PointerEvent) => {
+        const target = ev.target as HTMLElement | null;
+        if (headingMenuRef.current && target && headingMenuRef.current.contains(target)) return;
+        if (target?.closest('[data-source-heading-trigger="1"]')) return;
+        setHeadingMenuAnchor(null);
+      };
+      const onKeyDown = (ev: KeyboardEvent) => {
+        if (ev.key === 'Escape') {
+          ev.preventDefault();
+          ev.stopPropagation();
+          setHeadingMenuAnchor(null);
+        }
+      };
+      document.addEventListener('pointerdown', onPointerDown, true);
+      window.addEventListener('keydown', onKeyDown, true);
+      return () => {
+        document.removeEventListener('pointerdown', onPointerDown, true);
+        window.removeEventListener('keydown', onKeyDown, true);
+      };
+    }, [headingMenuAnchor]);
+
     const cmHasSelection = Boolean(viewRef.current && !viewRef.current.state.selection.main.empty);
 
     return (
-      <div className="w-full h-full min-h-0 flex flex-col overflow-hidden">
-        {(headerLabel || onSwitchToVisual) && (
+      <div
+        className="w-full h-full min-h-0 flex flex-col overflow-hidden"
+        style={{ background: 'transparent' }}
+      >
+        {showFormatBar && (
           <div
-            className="h-[34px] px-2.5 flex items-center justify-between gap-2 shrink-0 select-none overflow-hidden"
+            className="h-[42px] px-3.5 flex items-center gap-1 shrink-0 select-none overflow-hidden"
             style={{
-              background: 'color-mix(in srgb, var(--bg-subtle) 65%, var(--bg-card))',
-              borderBottom: '1px solid var(--hairline-soft)',
+              background: 'var(--src-bar-bg)',
+              borderBottom: '0.5px solid var(--hairline-soft)',
             }}
           >
-            {toolbarCollapsed ? (
-              <span className="text-[11.5px] font-mono font-medium truncate" style={{ color: 'var(--text-3)' }}>
-                {headerLabel || (zh ? 'Markdown 源码' : 'Markdown Source')}
-              </span>
-            ) : (
-              <div className="flex-1 min-w-0 flex items-center gap-0.5 flex-nowrap overflow-x-auto no-scrollbar">
-                <button
-                  type="button"
-                  data-source-heading-trigger="1"
-                  title={zh ? '标题层级 (H1–H6 / 正文)' : 'Heading Level (H1–H6 / Paragraph)'}
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={(e) => {
-                    if (headingMenuAnchor) {
-                      setHeadingMenuAnchor(null);
-                      return;
-                    }
-                    const rect = e.currentTarget.getBoundingClientRect();
-                    setHeadingMenuAnchor({ top: rect.bottom + 6, left: rect.left });
-                  }}
-                  className="h-6 px-1.5 rounded-[5px] inline-flex items-center gap-0.5 text-[var(--text-3)] hover:bg-[var(--bg-subtle-hover)] hover:text-[var(--text-1)] ap-ease shrink-0"
-                  style={{
-                    background: headingMenuAnchor ? 'var(--accent-soft)' : 'transparent',
-                    color: headingMenuAnchor ? 'var(--accent)' : undefined,
-                  }}
-                >
-                  <Heading className="w-3.5 h-3.5" />
-                  <ChevronDown className="w-2.5 h-2.5 opacity-75" />
-                </button>
-
-                <span className="w-px h-3.5 mx-1 shrink-0" style={{ background: 'var(--hairline)' }} />
-
-                <button
-                  type="button"
-                  title={withShortcutTitle(zh ? '加粗' : 'Bold', 'bold')}
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => runSourceTool((v) => toggleCmInlineWrap(v, '**'))}
-                  className={srcBtnCls}
-                >
-                  <Bold className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  title={withShortcutTitle(zh ? '斜体' : 'Italic', 'italic')}
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => runSourceTool((v) => toggleCmInlineWrap(v, '*'))}
-                  className={srcBtnCls}
-                >
-                  <Italic className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  title={withShortcutTitle(zh ? '下划线' : 'Underline', 'underline')}
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => runSourceTool((v) => toggleCmInlineWrap(v, '<u>', '</u>'))}
-                  className={srcBtnCls}
-                >
-                  <UnderlineIcon className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  title={withShortcutTitle(zh ? '删除线' : 'Strikethrough', 'strike')}
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => runSourceTool((v) => toggleCmInlineWrap(v, '~~'))}
-                  className={srcBtnCls}
-                >
-                  <Strikethrough className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  title={zh ? '高亮' : 'Highlight'}
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => runSourceTool((v) => toggleCmInlineWrap(v, '=='))}
-                  className={srcBtnCls}
-                >
-                  <Highlighter className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  title={withShortcutTitle(zh ? '行内代码' : 'Inline Code', 'code')}
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => runSourceTool((v) => toggleCmInlineWrap(v, '`'))}
-                  className={srcBtnCls}
-                >
-                  <Code className="w-3.5 h-3.5" />
-                </button>
-
-                <span className="w-px h-3.5 mx-1 shrink-0" style={{ background: 'var(--hairline)' }} />
-
-                <button
-                  type="button"
-                  title={withShortcutTitle(zh ? '任务清单' : 'Task List', 'taskList')}
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => runSourceTool((v) => toggleCmLinePrefix(v, 'task'))}
-                  className={srcBtnCls}
-                >
-                  <CheckSquare className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  title={withShortcutTitle(zh ? '无序列表' : 'Bullet List', 'bulletList')}
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => runSourceTool((v) => toggleCmLinePrefix(v, 'bullet'))}
-                  className={srcBtnCls}
-                >
-                  <List className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  title={withShortcutTitle(zh ? '有序列表' : 'Numbered List', 'orderedList')}
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => runSourceTool((v) => toggleCmLinePrefix(v, 'ordered'))}
-                  className={srcBtnCls}
-                >
-                  <ListOrdered className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  title={withShortcutTitle(zh ? '引用块' : 'Blockquote', 'blockquote')}
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => runSourceTool((v) => toggleCmLinePrefix(v, 'quote'))}
-                  className={srcBtnCls}
-                >
-                  <Quote className="w-3.5 h-3.5" />
-                </button>
-
-                <span className="w-px h-3.5 mx-1 shrink-0" style={{ background: 'var(--hairline)' }} />
-
-                <button
-                  type="button"
-                  title={withShortcutTitle(zh ? '代码块' : 'Code Block', 'codeBlock')}
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => runSourceTool((v) => toggleCmCodeBlock(v))}
-                  className={srcBtnCls}
-                >
-                  <Code2 className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  title={withShortcutTitle(zh ? '数学公式块' : 'Math Block', 'mathBlock')}
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => runSourceTool((v) => insertCmMathBlock(v))}
-                  className={srcBtnCls}
-                >
-                  <Sigma className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  data-toolbar-trigger="table"
-                  title={withShortcutTitle(zh ? '插入表格（自选尺寸）' : 'Insert Table', 'table')}
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={(e) => {
-                    if (tableGridAnchor) {
-                      setTableGridAnchor(null);
-                      return;
-                    }
-                    const rect = e.currentTarget.getBoundingClientRect();
-                    setTableGridAnchor({ top: rect.bottom + 6, left: rect.left });
-                  }}
-                  className={srcBtnCls}
-                >
-                  <Table2 className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  title={zh ? '分割线' : 'Horizontal Rule'}
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => runSourceTool((v) => insertCmHorizontalRule(v))}
-                  className={srcBtnCls}
-                >
-                  <Minus className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  title={withShortcutTitle(zh ? '插入链接' : 'Insert Link', 'link')}
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => runSourceTool((v) => insertCmLinkTemplate(v, zh))}
-                  className={srcBtnCls}
-                >
-                  <Link2 className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  title={withShortcutTitle(zh ? '插入图片' : 'Insert Image', 'image')}
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => void handlePickSourceImage()}
-                  className={srcBtnCls}
-                >
-                  <ImagePlus className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  title={withShortcutTitle(zh ? '清除格式' : 'Clear Formatting', 'clearFormat')}
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => runSourceTool((v) => clearCmFormatting(v))}
-                  className={srcBtnCls}
-                >
-                  <Eraser className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            )}
-
-            <div className="flex items-center gap-1 shrink-0">
+            <div className="flex-1 min-w-0 flex items-center gap-0.5 flex-nowrap overflow-x-auto no-scrollbar">
               <button
                 type="button"
-                title={toggleToolbarTitle}
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={toggleSourceToolbarCollapsed}
+                data-source-heading-trigger="1"
+                aria-label={zh ? '标题层级 (H1–H6 / 正文)' : 'Heading Level (H1–H6 / Paragraph)'}
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  toolbarTooltip.hideNow();
+                }}
+                onMouseEnter={(e) =>
+                  toolbarTooltip.show(
+                    e.currentTarget,
+                    zh ? '标题层级' : 'Heading Level',
+                  )
+                }
+                onMouseLeave={toolbarTooltip.hide}
+                onClick={(e) => {
+                  toolbarTooltip.hideNow();
+                  if (headingMenuAnchor) {
+                    setHeadingMenuAnchor(null);
+                    return;
+                  }
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  setHeadingMenuAnchor({ top: rect.bottom + 6, left: rect.left });
+                }}
+                className="h-[30px] px-2 rounded-[7px] inline-flex items-center gap-0.5 text-[var(--text-2)] hover:bg-[var(--bg-subtle-hover)] hover:text-[var(--text-1)] ap-ease shrink-0 cursor-pointer"
+                style={{
+                  background: headingMenuAnchor ? 'var(--accent-soft)' : 'transparent',
+                  color: headingMenuAnchor ? 'var(--accent)' : undefined,
+                }}
+              >
+                <Heading className="w-4 h-4" />
+                <ChevronDown className="w-3 h-3 opacity-75" />
+              </button>
+
+              <span className="w-px h-4 mx-1.5 shrink-0" style={{ background: 'var(--hairline-soft)' }} />
+
+              <EditorToolbarBtn
+                label={zh ? '加粗' : 'Bold'}
+                shortcutAction="bold"
+                tooltip={toolbarTooltip}
+                onClick={() => runSourceTool((v) => toggleCmInlineWrap(v, '**'))}
                 className={srcBtnCls}
               >
-                {toolbarCollapsed ? (
-                  <ChevronDown className="w-3.5 h-3.5" />
-                ) : (
-                  <ChevronUp className="w-3.5 h-3.5" />
-                )}
-              </button>
-              {onSwitchToVisual && (
-                <button
-                  type="button"
-                  title={withShortcutTitle(zh ? '切换回可视化编辑' : 'Switch to visual editor', 'toggleSource')}
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={onSwitchToVisual}
-                  className="h-6 px-2 rounded-[6px] inline-flex items-center gap-1 text-[11px] font-medium hover:bg-[var(--bg-subtle-hover)] ap-ease shrink-0"
-                  style={{
-                    color: 'var(--accent)',
-                    background: 'var(--accent-soft)',
-                  }}
-                >
-                  <span>{zh ? '可视化编辑' : 'Visual Editor'}</span>
-                </button>
-              )}
+                <Bold className="w-4 h-4" />
+              </EditorToolbarBtn>
+              <EditorToolbarBtn
+                label={zh ? '斜体' : 'Italic'}
+                shortcutAction="italic"
+                tooltip={toolbarTooltip}
+                onClick={() => runSourceTool((v) => toggleCmInlineWrap(v, '*'))}
+                className={srcBtnCls}
+              >
+                <Italic className="w-4 h-4" />
+              </EditorToolbarBtn>
+              <EditorToolbarBtn
+                label={zh ? '下划线' : 'Underline'}
+                shortcutAction="underline"
+                tooltip={toolbarTooltip}
+                onClick={() => runSourceTool((v) => toggleCmInlineWrap(v, '<u>', '</u>'))}
+                className={srcBtnCls}
+              >
+                <UnderlineIcon className="w-4 h-4" />
+              </EditorToolbarBtn>
+              <EditorToolbarBtn
+                label={zh ? '删除线' : 'Strikethrough'}
+                shortcutAction="strike"
+                tooltip={toolbarTooltip}
+                onClick={() => runSourceTool((v) => toggleCmInlineWrap(v, '~~'))}
+                className={srcBtnCls}
+              >
+                <Strikethrough className="w-4 h-4" />
+              </EditorToolbarBtn>
+              <EditorToolbarBtn
+                label={zh ? '高亮' : 'Highlight'}
+                tooltip={toolbarTooltip}
+                onClick={() => runSourceTool((v) => toggleCmInlineWrap(v, '=='))}
+                className={srcBtnCls}
+              >
+                <Highlighter className="w-4 h-4" />
+              </EditorToolbarBtn>
+              <EditorToolbarBtn
+                label={zh ? '行内代码' : 'Inline Code'}
+                shortcutAction="code"
+                tooltip={toolbarTooltip}
+                onClick={() => runSourceTool((v) => toggleCmInlineWrap(v, '`'))}
+                className={srcBtnCls}
+              >
+                <Code className="w-4 h-4" />
+              </EditorToolbarBtn>
+
+              <span className="w-px h-4 mx-1.5 shrink-0" style={{ background: 'var(--hairline-soft)' }} />
+
+              <EditorToolbarBtn
+                label={zh ? '任务清单' : 'Task List'}
+                shortcutAction="taskList"
+                tooltip={toolbarTooltip}
+                onClick={() => runSourceTool((v) => toggleCmLinePrefix(v, 'task'))}
+                className={srcBtnCls}
+              >
+                <CheckSquare className="w-4 h-4" />
+              </EditorToolbarBtn>
+              <EditorToolbarBtn
+                label={zh ? '无序列表' : 'Bullet List'}
+                shortcutAction="bulletList"
+                tooltip={toolbarTooltip}
+                onClick={() => runSourceTool((v) => toggleCmLinePrefix(v, 'bullet'))}
+                className={srcBtnCls}
+              >
+                <List className="w-4 h-4" />
+              </EditorToolbarBtn>
+              <EditorToolbarBtn
+                label={zh ? '有序列表' : 'Numbered List'}
+                shortcutAction="orderedList"
+                tooltip={toolbarTooltip}
+                onClick={() => runSourceTool((v) => toggleCmLinePrefix(v, 'ordered'))}
+                className={srcBtnCls}
+              >
+                <ListOrdered className="w-4 h-4" />
+              </EditorToolbarBtn>
+              <EditorToolbarBtn
+                label={zh ? '引用块' : 'Blockquote'}
+                shortcutAction="blockquote"
+                tooltip={toolbarTooltip}
+                onClick={() => runSourceTool((v) => toggleCmLinePrefix(v, 'quote'))}
+                className={srcBtnCls}
+              >
+                <Quote className="w-4 h-4" />
+              </EditorToolbarBtn>
+
+              <span className="w-px h-4 mx-1.5 shrink-0" style={{ background: 'var(--hairline-soft)' }} />
+
+              <EditorToolbarBtn
+                label={zh ? '代码块' : 'Code Block'}
+                shortcutAction="codeBlock"
+                tooltip={toolbarTooltip}
+                onClick={() => runSourceTool((v) => toggleCmCodeBlock(v))}
+                className={srcBtnCls}
+              >
+                <Code2 className="w-4 h-4" />
+              </EditorToolbarBtn>
+              <EditorToolbarBtn
+                label={zh ? '数学公式块' : 'Math Block'}
+                shortcutAction="mathBlock"
+                tooltip={toolbarTooltip}
+                onClick={() => runSourceTool((v) => insertCmMathBlock(v))}
+                className={srcBtnCls}
+              >
+                <Sigma className="w-4 h-4" />
+              </EditorToolbarBtn>
+              <EditorToolbarBtn
+                label={zh ? '插入表格' : 'Insert Table'}
+                shortcutAction="table"
+                tooltip={toolbarTooltip}
+                dataTrigger="table"
+                onClick={(e) => {
+                  if (tableGridAnchor) {
+                    setTableGridAnchor(null);
+                    return;
+                  }
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  setTableGridAnchor({ top: rect.bottom + 6, left: rect.left });
+                }}
+                className={srcBtnCls}
+              >
+                <Table2 className="w-4 h-4" />
+              </EditorToolbarBtn>
+              <EditorToolbarBtn
+                label={zh ? '分割线' : 'Horizontal Rule'}
+                tooltip={toolbarTooltip}
+                onClick={() => runSourceTool((v) => insertCmHorizontalRule(v))}
+                className={srcBtnCls}
+              >
+                <Minus className="w-4 h-4" />
+              </EditorToolbarBtn>
+              <EditorToolbarBtn
+                label={zh ? '插入链接' : 'Insert Link'}
+                shortcutAction="link"
+                tooltip={toolbarTooltip}
+                onClick={() => runSourceTool((v) => insertCmLinkTemplate(v, zh))}
+                className={srcBtnCls}
+              >
+                <Link2 className="w-4 h-4" />
+              </EditorToolbarBtn>
+              <EditorToolbarBtn
+                label={zh ? '插入图片' : 'Insert Image'}
+                shortcutAction="image"
+                tooltip={toolbarTooltip}
+                onClick={() => void handlePickSourceImage()}
+                className={srcBtnCls}
+              >
+                <ImagePlus className="w-4 h-4" />
+              </EditorToolbarBtn>
+              <EditorToolbarBtn
+                label={zh ? '清除格式' : 'Clear Formatting'}
+                shortcutAction="clearFormat"
+                tooltip={toolbarTooltip}
+                onClick={() => runSourceTool((v) => clearCmFormatting(v))}
+                className={srcBtnCls}
+              >
+                <Eraser className="w-4 h-4" />
+              </EditorToolbarBtn>
             </div>
+            <ToolbarTooltipPortal tip={toolbarTooltip.tip} />
           </div>
         )}
         <input

@@ -11,7 +11,6 @@ import {
   X,
 } from 'lucide-react';
 import {
-  TASK_STATUS_ORDER,
   type Attachment,
   type Lang,
   type Priority,
@@ -26,6 +25,7 @@ import {
 import { buildTaskFieldsFromContent, getTaskEditorContent } from '@/domain/taskContent';
 import { getProjectColorMeta } from '@/domain/projectColor';
 import { shiftDate } from '@/domain/date';
+import { StatusRoute } from '@/components/StatusRoute';
 import { formatMobileApiError, mobileApi } from './api';
 import type { MobileConfirmOptions } from './MobileConfirmDialog';
 
@@ -53,13 +53,6 @@ interface MobileTaskEditorProps {
   requestConfirm: (options: MobileConfirmOptions) => Promise<boolean>;
   backHandlerRef?: MutableRefObject<(() => void) | null>;
 }
-
-const STATUS_LABELS: Record<TaskStatus, { zh: string; en: string }> = {
-  todo: { zh: '待办', en: 'To Do' },
-  doing: { zh: '进行中', en: 'Doing' },
-  confirm: { zh: '待确认', en: 'Confirm' },
-  done: { zh: '已完成', en: 'Done' },
-};
 
 const PRIO_COLORS: Record<Priority, string> = {
   1: 'var(--status-red)',
@@ -247,7 +240,7 @@ export function MobileTaskEditor({
       <div
         role="dialog"
         aria-modal="true"
-        className="w-full max-h-[92vh] rounded-t-[20px] flex flex-col overflow-hidden ap-glass-modal"
+        className="w-full max-h-[92vh] rounded-t-[20px] flex flex-col overflow-hidden ap-lg ap-lg-thick"
         style={{ borderBottom: 'none', borderLeft: 'none', borderRight: 'none' }}
         onClick={(e) => e.stopPropagation()}
       >
@@ -299,29 +292,16 @@ export function MobileTaskEditor({
             }}
           />
 
-          {/* Status */}
+          {/* Status（航海「航线状态条」） */}
           <div className="space-y-1.5">
             <div className="text-[12px] font-medium" style={{ color: 'var(--text-3)' }}>
               {zh ? '任务状态' : 'Status'}
             </div>
-            <div className="grid grid-cols-4 gap-1.5">
-              {TASK_STATUS_ORDER.map((st) => {
-                const active = status === st;
-                return (
-                  <button
-                    key={st}
-                    type="button"
-                    onClick={() => setStatus(st)}
-                    className="py-2 rounded-[10px] text-[12.5px] font-medium"
-                    style={{
-                      background: active ? 'var(--accent)' : 'var(--bg-subtle)',
-                      color: active ? '#ffffff' : 'var(--text-2)',
-                    }}
-                  >
-                    {zh ? STATUS_LABELS[st].zh : STATUS_LABELS[st].en}
-                  </button>
-                );
-              })}
+            <div
+              className="px-3 pt-2 pb-1 rounded-[12px]"
+              style={{ background: 'var(--bg-subtle)', border: '0.5px solid var(--hairline-soft)' }}
+            >
+              <StatusRoute status={status} lang={lang} onChange={setStatus} />
             </div>
           </div>
 
@@ -338,7 +318,7 @@ export function MobileTaskEditor({
                     key={p}
                     type="button"
                     onClick={() => setPrio(p)}
-                    className="py-2 rounded-[10px] text-[12.5px] font-semibold inline-flex items-center justify-center gap-1.5"
+                    className="min-h-[40px] py-2 rounded-[10px] text-[12.5px] font-semibold ap-din inline-flex items-center justify-center gap-1.5"
                     style={{
                       background: active ? 'var(--accent-soft)' : 'var(--bg-subtle)',
                       color: active ? PRIO_COLORS[p] : 'var(--text-2)',
@@ -368,7 +348,7 @@ export function MobileTaskEditor({
                 className="px-3 py-1.5 rounded-full text-[12.5px] font-medium"
                 style={{
                   background: projectId === '' ? 'var(--accent)' : 'var(--bg-subtle)',
-                  color: projectId === '' ? '#ffffff' : 'var(--text-2)',
+                  color: projectId === '' ? 'var(--accent-ink)' : 'var(--text-2)',
                 }}
               >
                 {zh ? '未分类' : 'None'}

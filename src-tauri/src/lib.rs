@@ -84,7 +84,14 @@ use storage::{
     try_import_local_path, AppConfig, OrphanCleanupResult, SaveResult, SelfWriteTracker,
     SnapshotInfo, StoredAttachmentMeta, SwitchStorageModeResult, WorkspaceBundle,
 };
-use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+#[cfg(target_os = "macos")]
+use tauri::{
+    window::{Effect, EffectState, EffectsBuilder},
+    TitleBarStyle,
+};
+#[cfg(target_os = "windows")]
+use tauri::window::{Effect, EffectsBuilder};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_autostart::MacosLauncher;
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
@@ -342,7 +349,7 @@ fn save_app_config_cmd(
         let mut guard = state.config.lock().unwrap();
         let prev = read_shortcuts_spec(&guard);
         let changed = guard.theme != config.theme
-            || guard.accent != config.accent
+            || guard.ui_accent != config.ui_accent
             || guard.lang != config.lang;
         *guard = config.clone();
         (prev, changed)
@@ -364,7 +371,7 @@ fn save_app_config_cmd(
         "clipboard://prefs-changed",
         serde_json::json!({
             "theme": config.theme,
-            "accent": config.accent,
+            "uiAccent": config.ui_accent,
             "lang": config.lang,
             "screenshotTranslateTargetLang": config.screenshot_translate_target_lang,
         }),
@@ -650,6 +657,60 @@ async fn toggle_quick_capture_cmd(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 fn hide_quick_capture_cmd(app: AppHandle) -> Result<(), String> {
     hide_quick_capture_window(&app)
+}
+
+/// macOS 显示器插拔 / 合盖切换 / 分辨率变更后 300ms 防抖重建处于闲置隐藏态的预热 NSPanel（F-046）
+#[cfg(target_os = "macos")]
+pub(crate) fn on_macos_screen_parameters_changed(app: &AppHandle) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SCREEN_CHANGE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let seq = SCREEN_CHANGE_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+    let app_c = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        if SCREEN_CHANGE_SEQ.load(Ordering::Acquire) != seq {
+            return;
+        }
+        let (qc_on, clip_on, ss_on) = app_c
+            .try_state::<AppRuntime>()
+            .and_then(|rt| {
+                rt.config
+                    .lock()
+                    .ok()
+                    .map(|c| (c.quick_capture_enabled, c.clipboard_enabled, c.screenshot_enabled))
+            })
+            .unwrap_or((false, false, false));
+
+        hotkey_diag::log_event(
+            "SCREEN_PARAMS_REBUILD",
+            &format!("seq={seq} qc={qc_on} clip={clip_on} ss={ss_on}"),
+        );
+
+        // 1. 截图遮罩面板（活跃会话期间自动延迟至收起后重建）
+        screenshot::handle_macos_screen_change_for_overlay(&app_c, ss_on);
+
+        // 2. 快捷记录与剪贴板晾衣绳闲置面板（可见时 destroy_* 内部自动跳过，绝不打断正在使用的用户）
+        if qc_on {
+            destroy_quick_capture_window(&app_c, |_| true);
+        }
+        if clip_on {
+            destroy_clothesline_window(&app_c, |_| true);
+        }
+        if qc_on || clip_on {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let app_bg = app_c.clone();
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                if qc_on && !is_feature_still_disabled(&app_bg, |c| c.quick_capture_enabled) {
+                    let _ = ensure_quick_capture_window(&app_bg);
+                }
+                if clip_on && !is_feature_still_disabled(&app_bg, |c| c.clipboard_enabled) {
+                    let _ = ensure_clothesline_window(&app_bg);
+                }
+            })
+            .await;
+        }
+    });
 }
 
 /// 根据配置开关延后 1.5 秒在后台按需预热已启用的隐藏浮窗；建窗前后实时核查开关，避免建窗期间关闭造成残留
@@ -2850,6 +2911,88 @@ fn revoke_mobile_session_cmd(
     mobile.revoke_session(session_id.as_deref(), revoke_all.unwrap_or(false))
 }
 
+/// 生成主窗口首帧初始化脚本，在 HTML/CSS 解析前注入材质模式（native / solid）
+fn main_window_vibrancy_script(mode: &str) -> String {
+    format!(
+        "(function(){{window.__ANCHOR_VIBRANCY__='{mode}';var r=document.documentElement;if(r){{r.dataset.vibrancy='{mode}';}}}})();"
+    )
+}
+
+/// 通过 ntdll::RtlGetVersion 读取真实 Windows Build 号，识别 Windows 11（Build >= 22000）以决定是否启用 Mica 原生材质
+#[cfg(target_os = "windows")]
+fn is_windows_11_or_later() -> bool {
+    #[repr(C)]
+    struct RtlOsVersionInfoW {
+        dw_os_version_info_size: u32,
+        dw_major_version: u32,
+        dw_minor_version: u32,
+        dw_build_number: u32,
+        dw_platform_id: u32,
+        sz_csd_version: [u16; 128],
+    }
+
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn RtlGetVersion(lp_version_information: *mut RtlOsVersionInfoW) -> i32;
+    }
+
+    let mut info = RtlOsVersionInfoW {
+        dw_os_version_info_size: std::mem::size_of::<RtlOsVersionInfoW>() as u32,
+        dw_major_version: 0,
+        dw_minor_version: 0,
+        dw_build_number: 0,
+        dw_platform_id: 0,
+        sz_csd_version: [0; 128],
+    };
+    let status = unsafe { RtlGetVersion(&mut info) };
+    status == 0 && info.dw_build_number >= 22000
+}
+
+/// 按当前操作系统能力动态创建主窗口并挂载原生液态玻璃材质（macOS Sidebar / Win11 Mica / Win10 实色）
+fn create_main_window(app: &AppHandle) -> tauri::Result<()> {
+    let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+        .title("Anchor")
+        .inner_size(1460.0, 900.0)
+        .min_inner_size(1420.0, 780.0)
+        .center();
+
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        .transparent(true)
+        .title_bar_style(TitleBarStyle::Overlay)
+        .hidden_title(true)
+        .effects(
+            EffectsBuilder::new()
+                .effect(Effect::Sidebar)
+                .state(EffectState::FollowsWindowActiveState)
+                .build(),
+        )
+        .initialization_script(&main_window_vibrancy_script("native"));
+
+    #[cfg(target_os = "windows")]
+    let builder = if is_windows_11_or_later() {
+        builder
+            .transparent(true)
+            .decorations(true)
+            .effects(EffectsBuilder::new().effect(Effect::Mica).build())
+            .initialization_script(&main_window_vibrancy_script("native"))
+    } else {
+        builder
+            .transparent(false)
+            .decorations(true)
+            .initialization_script(&main_window_vibrancy_script("solid"))
+    };
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let builder = builder
+        .transparent(false)
+        .decorations(true)
+        .initialization_script(&main_window_vibrancy_script("solid"));
+
+    builder.build()?;
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default()
@@ -2950,7 +3093,7 @@ pub fn run() {
                     let cfg = rt.config.lock().unwrap();
                     MobileUiPrefs {
                         lang: cfg.lang.clone(),
-                        accent: cfg.accent.clone(),
+                        ui_accent: cfg.ui_accent.clone(),
                         theme: cfg.theme.clone(),
                     }
                 }),
@@ -2984,13 +3127,16 @@ pub fn run() {
             );
             app.manage(mobile_state);
 
+            // 所有全局 Runtime 状态注册就绪后再按平台能力动态创建主窗口并挂载原生材质
+            create_main_window(app.handle())?;
+
             if let Ok(tray_state) = setup_tray(app.handle()) {
                 app.manage(tray_state);
             }
 
             // [DEBUG-hk91] 初始化轻量快捷键诊断日志并安装 macOS 系统生命周期观察者
             hotkey_diag::init(&base_cache_dir, &initial_shortcuts);
-            hotkey_diag::install_macos_observers();
+            hotkey_diag::install_macos_observers(app.handle().clone());
 
             // 启动后延迟 1.5s 按配置开关条件预热隐藏浮窗（未开启功能不占用 WebView 内存），
             // 同步启动剪贴板后台监听并注册 4 组全局快捷键

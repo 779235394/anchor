@@ -52,8 +52,18 @@ export function MobileScheduleTab({
   const [compactWeek, setCompactWeek] = useState(false);
   const [showUnscheduled, setShowUnscheduled] = useState(false);
   const [busyTaskIds, setBusyTaskIds] = useState<Record<string, boolean>>({});
+  const [sonarSeqMap, setSonarSeqMap] = useState<Record<string, number>>({});
   const busyTaskRef = useRef<Set<string>>(new Set());
+  const sonarTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
   const prevTodayRef = useRef(today);
+
+  useEffect(() => {
+    return () => {
+      for (const timer of Object.values(sonarTimersRef.current)) {
+        clearTimeout(timer);
+      }
+    };
+  }, []);
 
   // 跨午夜时若选中日停留在昨天，自动前移至新的今天
   useEffect(() => {
@@ -134,11 +144,24 @@ export function MobileScheduleTab({
 
   const handleToggle = async (t: Task) => {
     if (busyTaskRef.current.has(t.id)) return;
+    const nextDone = !(t.done || t.status === 'done');
+    if (nextDone) {
+      setSonarSeqMap((prev) => ({ ...prev, [t.id]: (prev[t.id] || 0) + 1 }));
+      if (sonarTimersRef.current[t.id]) clearTimeout(sonarTimersRef.current[t.id]);
+      sonarTimersRef.current[t.id] = setTimeout(() => {
+        setSonarSeqMap((prev) => {
+          const next = { ...prev };
+          delete next[t.id];
+          return next;
+        });
+        delete sonarTimersRef.current[t.id];
+      }, 950);
+    }
     busyTaskRef.current.add(t.id);
     setBusyTaskIds((prev) => ({ ...prev, [t.id]: true }));
     try {
       const saved = await mobileApi.updateTask(t.id, {
-        done: !(t.done || t.status === 'done'),
+        done: nextDone,
       });
       onTaskUpdated(saved);
     } catch (err) {
@@ -219,7 +242,7 @@ export function MobileScheduleTab({
             >
               <ChevronLeft className="w-4 h-4" />
             </button>
-            <span className="text-[14.5px] font-semibold px-1" style={{ color: 'var(--text-1)' }}>
+            <span className="text-[14.5px] font-semibold px-1 ap-din" style={{ color: 'var(--text-1)' }}>
               {monthTitle}
             </span>
             <button
@@ -269,7 +292,7 @@ export function MobileScheduleTab({
           ))}
         </div>
 
-        {/* Day cells */}
+        {/* Day cells（月格 DIN，今天黄铜圆，去发光阴影） */}
         <div className="space-y-1">
           {gridCells.map((week, rIdx) => (
             <div key={rIdx} className="grid grid-cols-7 gap-0.5">
@@ -278,6 +301,25 @@ export function MobileScheduleTab({
                 const isSelected = ymd === selectedYmd;
                 const isToday = ymd === today;
                 const count = dateTaskDots.get(ymd) || 0;
+
+                let cellBg = 'transparent';
+                let cellBorder = '1px solid transparent';
+                if (isSelected) {
+                  cellBg = 'var(--sel)';
+                  cellBorder = '1px solid var(--accent)';
+                }
+
+                let dayBadgeBg = 'transparent';
+                let dayBadgeColor = inMonth ? 'var(--text-1)' : 'var(--text-4)';
+                if (isToday) {
+                  dayBadgeBg = 'var(--accent)';
+                  dayBadgeColor = 'var(--accent-ink)';
+                } else if (isSelected) {
+                  dayBadgeColor = 'var(--accent)';
+                }
+
+                const dotBg = count > 0 ? 'var(--accent)' : 'transparent';
+
                 return (
                   <button
                     key={ymd}
@@ -285,29 +327,25 @@ export function MobileScheduleTab({
                     onClick={() => setSelectedYmd(ymd)}
                     className="py-1 rounded-[10px] flex flex-col items-center justify-center relative"
                     style={{
-                      background: isSelected
-                        ? 'var(--accent)'
-                        : isToday
-                          ? 'var(--accent-soft)'
-                          : 'transparent',
-                      color: isSelected
-                        ? '#ffffff'
-                        : isToday
-                          ? 'var(--accent)'
-                          : inMonth
-                            ? 'var(--text-1)'
-                            : 'var(--text-4)',
-                      boxShadow: isSelected
-                        ? '0 2px 10px color-mix(in srgb, var(--accent) 42%, transparent)'
-                        : 'none',
+                      background: cellBg,
+                      border: cellBorder,
                     }}
                   >
-                    <span className="text-[13px] font-semibold leading-none">{dayNum}</span>
+                    <span
+                      className="ap-din w-6 h-6 rounded-full inline-flex items-center justify-center text-[13px] font-semibold leading-none"
+                      style={{
+                        background: dayBadgeBg,
+                        color: dayBadgeColor,
+                      }}
+                    >
+                      {dayNum}
+                    </span>
                     {lunarShort && (
                       <span
                         className="text-[9.5px] leading-tight mt-0.5 truncate max-w-full"
                         style={{
-                          opacity: isSelected ? 0.9 : 0.65,
+                          color: isToday || isSelected ? 'var(--accent)' : 'var(--text-3)',
+                          opacity: inMonth ? 0.8 : 0.45,
                         }}
                       >
                         {lunarShort}
@@ -315,14 +353,7 @@ export function MobileScheduleTab({
                     )}
                     <span
                       className="w-1.5 h-1.5 rounded-full mt-0.5"
-                      style={{
-                        background:
-                          count > 0
-                            ? isSelected
-                              ? '#ffffff'
-                              : 'var(--accent)'
-                            : 'transparent',
-                      }}
+                      style={{ background: dotBg }}
                     />
                   </button>
                 );
@@ -333,10 +364,10 @@ export function MobileScheduleTab({
       </div>
 
       {/* Selected Day Agenda */}
-      <div className="flex-1 overflow-y-auto m-scroll px-4 py-3 pb-24 space-y-3">
+      <div className="flex-1 overflow-y-auto m-scroll px-4 py-3 pb-28 space-y-3">
         <div className="flex items-center justify-between gap-2">
           <div>
-            <div className="text-[14.5px] font-semibold" style={{ color: 'var(--text-1)' }}>
+            <div className="text-[14.5px] font-semibold ap-din" style={{ color: 'var(--text-1)' }}>
               {selectedYmd} · {weekdayLabel(selectedYmd, lang)}
             </div>
             {lunarInfo && (
@@ -370,17 +401,32 @@ export function MobileScheduleTab({
           <div className="space-y-2">
             {dayTasks.map((t) => {
               const done = t.done || t.status === 'done';
+              const sonarSeq = sonarSeqMap[t.id] || 0;
               const proj = t.projectId ? projectMap.get(t.projectId) : undefined;
               const meta = proj ? getProjectColorMeta(proj) : null;
               const timeStr = formatTimeRange(t.startTime, t.endTime);
               const range = getTaskDateRange(t);
               const isSpan = !!range && range.start < range.end;
+              const stripeColor = meta ? meta.dot : 'var(--accent)';
+              const cardBg = meta
+                ? `color-mix(in srgb, ${meta.dot} 8%, var(--surface))`
+                : 'var(--surface)';
+
               return (
                 <div
                   key={t.id}
                   onClick={() => onEditTask(t)}
-                  className="ap-card px-3 py-2.5 flex items-start gap-2.5"
+                  className="relative rounded-[12px] pl-3.5 pr-3 py-2.5 flex items-start gap-2.5 overflow-hidden"
+                  style={{
+                    background: cardBg,
+                    border: '0.5px solid var(--line)',
+                  }}
                 >
+                  <span
+                    aria-hidden="true"
+                    className="absolute left-0 top-0 bottom-0 w-[3px]"
+                    style={{ background: stripeColor }}
+                  />
                   <button
                     type="button"
                     disabled={!!busyTaskIds[t.id]}
@@ -392,13 +438,20 @@ export function MobileScheduleTab({
                     aria-label={zh ? '切换任务完成状态' : 'Toggle task completion'}
                   >
                     <span
-                      className="w-5 h-5 rounded-full inline-flex items-center justify-center"
+                      className="relative w-5 h-5 rounded-full inline-flex items-center justify-center"
                       style={{
-                        background: done ? 'var(--accent)' : 'transparent',
-                        border: done ? '2px solid var(--accent)' : '2px solid var(--text-3)',
+                        background: done ? 'var(--status-green)' : 'transparent',
+                        border: done ? '1.6px solid var(--status-green)' : '1.6px solid var(--text-3)',
                         color: '#ffffff',
                       }}
                     >
+                      {sonarSeq > 0 && (
+                        <span key={sonarSeq} aria-hidden="true" className="pointer-events-none">
+                          <span className="ap-sonar-ring" />
+                          <span className="ap-sonar-ring ap-sonar-ring-2" />
+                          <span className="ap-sonar-ring ap-sonar-ring-3" />
+                        </span>
+                      )}
                       {done && <Check className="w-3 h-3" strokeWidth={2.8} />}
                     </span>
                   </button>
@@ -412,7 +465,7 @@ export function MobileScheduleTab({
                     <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px]">
                       {timeStr ? (
                         <span
-                          className="px-1.5 py-0.5 rounded-[6px] inline-flex items-center gap-1 font-medium"
+                          className="px-1.5 py-0.5 rounded-[6px] inline-flex items-center gap-1 font-medium ap-din"
                           style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
                         >
                           <Clock className="w-3 h-3" />
@@ -428,7 +481,7 @@ export function MobileScheduleTab({
                       )}
                       {isSpan && range && (
                         <span
-                          className="px-1.5 py-0.5 rounded-[6px]"
+                          className="px-1.5 py-0.5 rounded-[6px] ap-din"
                           style={{ background: 'var(--bg-subtle)', color: 'var(--text-2)' }}
                         >
                           {range.start.slice(5)} → {range.end.slice(5)}

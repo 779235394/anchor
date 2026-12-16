@@ -2,10 +2,11 @@ import { useEffect, useState } from 'react';
 import type { AccentKey, Lang, ThemeMode } from '@/i18n/copy';
 
 const THEME_KEY = 'anchor_site_theme';
-const ACCENT_KEY = 'anchor_site_accent';
+const ACCENT_KEY = 'anchor_site_accent_v2';
+const LEGACY_ACCENT_KEY = 'anchor_site_accent';
 const LANG_KEY = 'anchor_site_lang';
 
-const VALID_ACCENTS: AccentKey[] = ['blue', 'indigo', 'teal', 'graphite'];
+const VALID_ACCENTS: AccentKey[] = ['brass', 'blue', 'chart', 'green', 'graphite'];
 
 function getInitialTheme(): ThemeMode {
   try {
@@ -17,14 +18,16 @@ function getInitialTheme(): ThemeMode {
   return 'dark';
 }
 
+/** 读取官网 v2 强调色偏好并清理旧版缓存键，默认使用黄铜 */
 function getInitialAccent(): AccentKey {
   try {
+    localStorage.removeItem(LEGACY_ACCENT_KEY);
     const saved = localStorage.getItem(ACCENT_KEY) as AccentKey | null;
     if (saved && VALID_ACCENTS.includes(saved)) return saved;
   } catch {
     // Ignore
   }
-  return 'blue';
+  return 'brass';
 }
 
 function getInitialLang(): Lang {
@@ -52,7 +55,7 @@ export function useSitePrefs() {
     root.lang = lang === 'zh' ? 'zh-CN' : 'en';
     const meta = document.querySelector('meta[name="theme-color"]');
     if (meta) {
-      meta.setAttribute('content', theme === 'light' ? '#E6ECF5' : '#080A10');
+      meta.setAttribute('content', theme === 'light' ? '#E9F0F1' : '#12181C');
     }
     try {
       localStorage.setItem(THEME_KEY, theme);

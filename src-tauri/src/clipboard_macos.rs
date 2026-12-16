@@ -6,7 +6,8 @@ use objc2::AnyThread;
 use objc2_app_kit::{
     NSApplicationActivationOptions, NSBitmapImageFileType, NSBitmapImageRep, NSPasteboard,
     NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF, NSRunningApplication,
-    NSScreen, NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
+    NSScreen, NSWindowAnimationBehavior, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSWorkspace,
 };
 use objc2_foundation::{NSData, NSDictionary, NSString};
 use std::collections::HashSet;
@@ -387,13 +388,18 @@ fn apply_clothesline_panel_style(panel: &PanelHandle<tauri::Wry>) {
     panel.set_released_when_closed(false);
     panel.set_transparent(true);
     panel.set_has_shadow(false);
+    // 禁用 AppKit 默认窗口显隐缩放/淡入动画，避免与前端入场动画叠加产生呼出闪动
+    panel
+        .as_panel()
+        .setAnimationBehavior(NSWindowAnimationBehavior::None);
     let _ = panel.add_style_mask(NSWindowStyleMask::NonactivatingPanel);
     panel.set_level(PanelLevel::Status.value());
     panel.set_collection_behavior(
         NSWindowCollectionBehavior::CanJoinAllSpaces
             | NSWindowCollectionBehavior::FullScreenAuxiliary
             | NSWindowCollectionBehavior::Stationary
-            | NSWindowCollectionBehavior::IgnoresCycle,
+            | NSWindowCollectionBehavior::IgnoresCycle
+            | NSWindowCollectionBehavior::from_bits_retain(1 << 18),
     );
 }
 
@@ -425,7 +431,15 @@ fn position_panel_top_of_cursor_screen(panel: &PanelHandle<tauri::Wry>) {
             NSPoint::new(vis.origin.x, vis.origin.y + vis.size.height - h),
             NSSize::new(vis.size.width, h),
         );
-        ns_panel.setFrame_display(rect, true);
+        // 仅在目标几何矩形真实变化时才更新 frame，避免同屏重复呼出触发无意义同步重绘闪动
+        let cur = ns_panel.frame();
+        let changed = (cur.origin.x - rect.origin.x).abs() > 0.5
+            || (cur.origin.y - rect.origin.y).abs() > 0.5
+            || (cur.size.width - rect.size.width).abs() > 0.5
+            || (cur.size.height - rect.size.height).abs() > 0.5;
+        if changed {
+            ns_panel.setFrame_display(rect, true);
+        }
     }
 }
 
@@ -436,6 +450,8 @@ fn ensure_panel_on_main(app: &AppHandle, win: &WebviewWindow) -> Option<PanelHan
     match win.to_panel::<ClipboardPanel>() {
         Ok(panel) => {
             apply_clothesline_panel_style(&panel);
+            // 隐藏预热转换完成后即按当前屏宽就位，消除首次呼出 1280px 撑宽至全屏宽的跳动
+            position_panel_top_of_cursor_screen(&panel);
             Some(panel)
         }
         Err(err) => {
@@ -506,6 +522,9 @@ pub fn toggle_clothesline_window(
         };
         if panel.is_visible() {
             crate::hotkey_diag::log_event("ACTION_CB_PANEL", "action=hide was_vis=true"); // [DEBUG-hk91]
+            panel
+                .as_panel()
+                .setAnimationBehavior(NSWindowAnimationBehavior::None);
             panel.hide();
             let _ = app_c.emit_to(CLIPBOARD_WINDOW_LABEL, "clipboard://hidden", ());
             return;
@@ -513,14 +532,14 @@ pub fn toggle_clothesline_window(
         on_before_show();
         apply_clothesline_panel_style(&panel);
         position_panel_top_of_cursor_screen(&panel);
-        panel.order_front_regardless();
-        panel.show_and_make_key();
-        crate::hotkey_diag::log_event("ACTION_CB_PANEL", "action=show was_vis=false"); // [DEBUG-hk91]
+        // 先发出显示事件再单次调用 show_and_make_key（其内部已含 orderFrontRegardless 与 makeKeyWindow），消除双次前移与首帧空等
         let _ = app_c.emit_to(
             CLIPBOARD_WINDOW_LABEL,
             "clipboard://shown",
             serde_json::json!({ "paused": paused }),
         );
+        panel.show_and_make_key();
+        crate::hotkey_diag::log_event("ACTION_CB_PANEL", "action=show was_vis=false"); // [DEBUG-hk91]
     });
     Ok(())
 }
@@ -530,6 +549,9 @@ pub fn hide_clothesline_window(app: &AppHandle) -> Result<(), String> {
         let app_c = app.clone();
         let _ = app.run_on_main_thread(move || {
             if let Ok(panel) = app_c.get_webview_panel(CLIPBOARD_WINDOW_LABEL) {
+                panel
+                    .as_panel()
+                    .setAnimationBehavior(NSWindowAnimationBehavior::None);
                 panel.hide();
             } else if let Some(win) = app_c.get_webview_window(CLIPBOARD_WINDOW_LABEL) {
                 let _ = win.hide();

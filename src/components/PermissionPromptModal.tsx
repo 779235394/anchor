@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { relaunch } from '@tauri-apps/plugin-process';
 import { ExternalLink, Loader2, RotateCw, ShieldAlert, X } from 'lucide-react';
 import { clipboardApi } from '@/services/clipboard';
@@ -135,16 +136,17 @@ export const PermissionPromptModal: React.FC = () => {
     openSettingsBtnText = zh ? '打开辅助功能设置' : 'Open Accessibility';
   }
 
-  return (
+  return createPortal(
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-4"
-      style={{ background: 'rgba(15, 23, 42, 0.44)' }}
+      style={{ background: 'var(--backdrop-mask)' }}
       onClick={() => setKind(null)}
     >
       <div
         role="dialog"
         aria-modal="true"
-        className="ap-card w-full max-w-[440px] p-5 space-y-4 shadow-2xl"
+        className="ap-lg ap-lg-thick rounded-[18px] w-full max-w-[440px] p-5 space-y-4"
+        style={{ boxShadow: 'var(--shadow-modal)' }}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-start justify-between gap-3">
@@ -245,6 +247,7 @@ export const PermissionPromptModal: React.FC = () => {
         }}
         onCancel={() => setConfirmScreenReset(false)}
       />
-    </div>
+    </div>,
+    document.body,
   );
 };

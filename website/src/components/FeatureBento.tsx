@@ -29,17 +29,35 @@ interface FeatureBentoProps {
 }
 
 const ACCENT_SWATCHES: Array<{ key: AccentKey; color: string }> = [
-  { key: 'blue', color: '#0A84FF' },
-  { key: 'indigo', color: '#5E5CE6' },
-  { key: 'teal', color: '#14B8A6' },
-  { key: 'graphite', color: '#78787D' },
+  { key: 'brass', color: '#C9A063' },
+  { key: 'blue', color: '#3D8EF0' },
+  { key: 'chart', color: '#6AAFCF' },
+  { key: 'green', color: '#4CC38A' },
+  { key: 'graphite', color: '#B4B6BA' },
 ];
 
+/** 返回截图演示三阶段对应的中文/英文说明文本 */
+function resolveShotStageCopy(stage: 'window' | 'annotate' | 'pin', lang: Lang): string {
+  if (stage === 'window') {
+    return lang === 'zh'
+      ? '零编码冻结当前屏幕并高亮鼠标所在窗口；单击锁定、双击复制，拖动进入自由框选。'
+      : 'Zero-encode RGBA capture highlights the window under your cursor. Click to lock, double-click to copy, or drag to crop.';
+  }
+  if (stage === 'annotate') {
+    return lang === 'zh'
+      ? '支持 8× 像素放大镜按 C 取色、3 档画笔马赛克，以及支持原地二次编辑的高精度文字标注。'
+      : '8× pixel magnifier with C color pick, 3-size brush mosaic, and IME-safe re-editable text annotations.';
+  }
+  return lang === 'zh'
+    ? '贴图悬浮于全屏应用之上且锁定宽高比，支持 25%–400% 滚轮缩放、4 档透明度并自动存入剪贴板历史。'
+    : 'Floats above fullscreen apps with aspect-ratio lock, 25%–400% wheel zoom, 4 opacity presets, and clipboard history sync.';
+}
+
 const SEARCH_CORPUS = [
-  { id: 's1', kindZh: '日程排期', kindEn: 'Schedule', zh: '十二月迭代排期与农历甘特', en: 'December sprint calendar & lunar view' },
-  { id: 's2', kindZh: '知识库', kindEn: 'Docs', zh: 'v1.4 专业级 Markdown 编辑器与双链架构.md', en: 'v1.4 Pro Markdown editor & wikilink spec.md' },
+  { id: 's1', kindZh: '日程排期', kindEn: 'Schedule', zh: '十二月迭代排期与农历视图', en: 'December sprint calendar & lunar view' },
+  { id: 's2', kindZh: '海图室', kindEn: 'Chartroom', zh: 'v1.5 深海液态玻璃设计语言规范.md', en: 'v1.5 Deep Sea Liquid Glass design spec.md' },
   { id: 's3', kindZh: 'PDF', kindEn: 'PDF', zh: '产品架构评审与接口规范手册.pdf', en: 'Architecture review & API specification.pdf' },
-  { id: 's4', kindZh: '待办', kindEn: 'Task', zh: '校准 Git 同步记录级 LWW 合并用例', en: 'Verify Git record-level LWW merge suite' },
+  { id: 's4', kindZh: '待办', kindEn: 'Task', zh: '核查 Git 同步记录级 LWW 合并用例', en: 'Verify Git record-level LWW merge suite' },
 ];
 
 const CLOTHESLINE_DEMO_CARDS = [
@@ -59,12 +77,12 @@ const CLOTHESLINE_DEMO_CARDS = [
   {
     id: 'c2',
     kind: 'color' as const,
-    titleZh: '品牌主色',
-    titleEn: 'Brand Accent',
+    titleZh: '黄铜主色',
+    titleEn: 'Brass Accent',
     subZh: '色值 · 2 分钟前 · Figma',
     subEn: 'Color · 2m ago · Figma',
-    meta: '#0A84FF',
-    banner: '#7C3AED',
+    meta: '#C9A063',
+    banner: '#9A7330',
     favorite: false,
     tilt: 0,
     dropY: 16,
@@ -208,7 +226,7 @@ export function FeatureBento({
             </SpecularCard>
           </motion.div>
 
-          {/* Cell 2 (5 cols): Live 4-Accent Atmosphere Switcher */}
+          {/* Cell 2 (5 cols): Live 5-Accent Switcher */}
           <motion.div
             initial={reduceMotion ? false : { opacity: 0, y: 20 }}
             whileInView={{ opacity: 1, y: 0 }}
@@ -234,7 +252,7 @@ export function FeatureBento({
               </p>
             </div>
 
-            <div className="mt-6 grid grid-cols-2 gap-2.5">
+            <div className="mt-6 flex flex-wrap gap-2">
               {ACCENT_SWATCHES.map((sw) => {
                 const active = accent === sw.key;
                 return (
@@ -242,20 +260,20 @@ export function FeatureBento({
                     key={sw.key}
                     type="button"
                     onClick={() => onSelectAccent(sw.key)}
-                    className="flex items-center gap-2.5 rounded-[12px] border px-3.5 py-3 text-left transition-all"
+                    className="flex items-center gap-2 rounded-[12px] border px-3 py-2.5 text-left transition-all"
                     style={{
                       background: active ? 'var(--accent-soft)' : 'var(--bg-subtle)',
                       borderColor: active ? 'var(--accent)' : 'var(--hairline-soft)',
                     }}
                   >
                     <span
-                      className="h-4 w-4 shrink-0 rounded-full"
+                      className="h-3.5 w-3.5 shrink-0 rounded-full"
                       style={{
                         background: sw.color,
                         boxShadow: active ? `0 0 0 3px color-mix(in srgb, ${sw.color} 32%, transparent)` : 'none',
                       }}
                     />
-                    <span className="text-[13px] font-semibold" style={{ color: 'var(--text-1)' }}>
+                    <span className="text-[12.5px] font-semibold" style={{ color: 'var(--text-1)' }}>
                       {copy.bento.accentNames[sw.key]}
                     </span>
                   </button>
@@ -475,7 +493,7 @@ export function FeatureBento({
                       className="rounded-[9px] px-2 py-1.5 text-[12px] font-semibold transition-all cursor-pointer"
                       style={{
                         background: active ? 'var(--accent)' : 'transparent',
-                        color: active ? '#ffffff' : 'var(--text-2)',
+                        color: active ? 'var(--accent-ink)' : 'var(--text-2)',
                       }}
                     >
                       {lang === 'zh' ? step.zh : step.en}
@@ -509,17 +527,7 @@ export function FeatureBento({
                 </div>
 
                 <p className="text-[12.5px] leading-[1.6]" style={{ color: 'var(--text-1)' }}>
-                  {shotStage === 'window'
-                    ? lang === 'zh'
-                      ? '零编码 RGBA 毫秒冻结屏幕，首帧即高亮鼠标所在 App 窗口；单击锁定、双击秒复制、拖动无缝切换自由框选。'
-                      : 'Zero-encode RGBA capture highlights the App window under your cursor on frame 0. Click to lock, double-click to copy, or drag to crop.'
-                    : shotStage === 'annotate'
-                      ? lang === 'zh'
-                        ? '支持 8× 像素放大镜按 C 取色、3 档画笔涂抹马赛克，以及支持原地二次编辑、与保存成图零跳变对齐的中文文字标注。'
-                        : '8× pixel magnifier with C color pick, 3-size brush mosaic, and IME-safe re-editable text aligned to sub-pixel precision.'
-                      : lang === 'zh'
-                        ? '贴图悬浮于全屏应用之上且原生锁定宽高比绝不拉伸，滚轮 25%–400% 缩放与 4 档透明度，同时自动存入剪贴板随时再贴。'
-                        : 'Floats above fullscreen apps with native aspect-ratio lock, 25%–400% wheel zoom, 4 opacity presets, and automatic clipboard history sync.'}
+                  {resolveShotStageCopy(shotStage, lang)}
                 </p>
 
                 <div className="flex items-center gap-2 font-mono text-[10.5px]" style={{ color: 'var(--text-3)' }}>

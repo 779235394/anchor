@@ -5,8 +5,9 @@ import {
   ChevronDown,
   ChevronRight,
   FastForward,
+  Filter,
   GitBranch,
-  Inbox,
+  MoreHorizontal,
   Plus,
   Trash2,
 } from 'lucide-react';
@@ -18,6 +19,7 @@ import {
   formatDate,
   humanDate,
   monthEnd,
+  parseLocalDate,
   shiftDate,
   weekEnd,
 } from '@/domain/date';
@@ -28,6 +30,8 @@ import { useWorkbenchStore, type TaskSegKey } from '@/store/workbenchStore';
 import { isImeComposing } from '@/hooks/useDialogA11y';
 import { useProgressiveList } from '@/hooks/useProgressiveList';
 import { CircularCheck, PRIO_COLORS } from '@/components/CircularCheck';
+import { GlassSelect } from '@/components/GlassSelect';
+import { PageHeader } from '@/components/PageHeader';
 import { SegmentedControl } from '@/components/SegmentedControl';
 import { EmptyState } from '@/components/EmptyState';
 import { ConfirmDialog } from '@/components/Dialogs';
@@ -40,6 +44,7 @@ import {
   interceptSmartPaste,
 } from '@/components/AttachmentPanel';
 import { RichTextEditor, type RichTextEditorHandle } from '@/components/RichTextEditor';
+import { isMacShortcutPlatform } from '@/components/docEditor/docShortcuts';
 
 type TaskSeg = TaskSegKey;
 
@@ -122,6 +127,7 @@ const TaskQuickAddCard = memo(function TaskQuickAddCard({
   const [quickContent, setQuickContent] = useState('');
   const [quickAttachments, setQuickAttachments] = useState<Attachment[]>([]);
   const [quickDragOver, setQuickDragOver] = useState(false);
+  const [quickExpanded, setQuickExpanded] = useState(false);
   const [quickPrio, setQuickPrio] = useState<Priority>(2);
   const [quickDue, setQuickDue] = useState(defaultDue);
   const [quickProjectId, setQuickProjectId] = useState('');
@@ -129,8 +135,9 @@ const TaskQuickAddCard = memo(function TaskQuickAddCard({
   const quickCardRef = useRef<HTMLDivElement | null>(null);
   const quickNoteRef = useRef<RichTextEditorHandle | null>(null);
 
-  /** 向顶部快速录入草稿追加单条附件 */
+  /** 向顶部快速录入草稿追加单条附件并保持展开 */
   const addDraftAttachment = useCallback((att: Attachment) => {
+    setQuickExpanded(true);
     setQuickAttachments((prev) => [...prev, att]);
   }, []);
 
@@ -171,11 +178,25 @@ const TaskQuickAddCard = memo(function TaskQuickAddCard({
     4: { short: t.prio4Short },
   };
 
+  /** 收起顶部快建卡片（按需清空草稿）并移除内部残留焦点，避免收起态出现光标或误重开 */
+  const collapseComposer = useCallback((clearDraft: boolean) => {
+    if (clearDraft) {
+      setQuickContent('');
+      setQuickAttachments([]);
+    }
+    setQuickExpanded(false);
+    const activeEl = document.activeElement as HTMLElement | null;
+    if (activeEl && quickCardRef.current?.contains(activeEl)) {
+      activeEl.blur();
+    }
+  }, []);
+
   /** 提交顶部快速录入的待办 */
   const submitQuickTask = useCallback(
     (e?: React.FormEvent) => {
       e?.preventDefault();
-      const { title, note } = buildTaskFieldsFromContent(quickContent, quickAttachments, true);
+      const latestContent = quickNoteRef.current?.flush() ?? quickContent;
+      const { title, note } = buildTaskFieldsFromContent(latestContent, quickAttachments, true);
       if (!title && !note && quickAttachments.length === 0) return;
       onSubmitTask({
         title,
@@ -185,16 +206,16 @@ const TaskQuickAddCard = memo(function TaskQuickAddCard({
         projectId: quickProjectId,
         attachments: quickAttachments,
       });
-      setQuickContent('');
-      setQuickAttachments([]);
+      collapseComposer(true);
     },
-    [onSubmitTask, quickAttachments, quickContent, quickDue, quickPrio, quickProjectId],
+    [collapseComposer, onSubmitTask, quickAttachments, quickContent, quickDue, quickPrio, quickProjectId],
   );
 
-  // 响应 Cmd/Ctrl+N 语义新建事件，直接聚焦顶部待办编辑器
+  // 响应 Cmd/Ctrl+N 语义新建事件，直接展开并聚焦顶部待办编辑器
   useEffect(() => {
     const onNewItem = () => {
-      quickNoteRef.current?.focus();
+      setQuickExpanded(true);
+      setTimeout(() => quickNoteRef.current?.focus(), 20);
     };
     window.addEventListener('anchor:new-item', onNewItem);
     return () => window.removeEventListener('anchor:new-item', onNewItem);
@@ -205,9 +226,52 @@ const TaskQuickAddCard = memo(function TaskQuickAddCard({
     setQuickPrio((p) => ((p % 4) + 1) as Priority);
   }, []);
 
+  const hasDraft = Boolean(quickContent.trim() || quickAttachments.length > 0);
+  const isOpen = quickExpanded || hasDraft || quickDragOver;
+
+  // 仅通过真实外部点击（排除卡片内部与 GlassSelect 弹层）在无草稿时收起，彻底替代易误触发的 onBlur
+  useEffect(() => {
+    if (!quickExpanded || hasDraft) return;
+    const handleOutsidePointerDown = (ev: PointerEvent) => {
+      const target = ev.target as HTMLElement | null;
+      if (!target) return;
+      if (quickCardRef.current?.contains(target)) return;
+      if (target.closest('[data-glass-select-portal]')) return;
+      collapseComposer(false);
+    };
+    document.addEventListener('pointerdown', handleOutsidePointerDown, true);
+    return () => {
+      document.removeEventListener('pointerdown', handleOutsidePointerDown, true);
+    };
+  }, [collapseComposer, hasDraft, quickExpanded]);
+
+  const submitShortcutLabel = isMacShortcutPlatform() ? '⌘Enter' : 'Ctrl+Enter';
+  let quickPlaceholder = 'New task…';
+  if (lang === 'zh') {
+    quickPlaceholder = isOpen
+      ? `输入待办标题，回车换行写详情（${submitShortcutLabel} 添加）`
+      : '新建待办…';
+  } else if (isOpen) {
+    quickPlaceholder = `Task title, Enter for details (${submitShortcutLabel} to add)`;
+  }
+
   return (
     <div
       ref={quickCardRef}
+      onFocus={() => setQuickExpanded(true)}
+      onClick={() => {
+        if (!isOpen) {
+          setQuickExpanded(true);
+          window.requestAnimationFrame(() => quickNoteRef.current?.focus());
+        }
+      }}
+      onKeyDown={(e) => {
+        if (isImeComposing(e)) return;
+        if (e.key === 'Escape' && isOpen && !hasDraft) {
+          e.preventDefault();
+          collapseComposer(false);
+        }
+      }}
       onDragOver={(e) => {
         if (Array.from(e.dataTransfer.types).includes('Files')) {
           e.preventDefault();
@@ -242,29 +306,42 @@ const TaskQuickAddCard = memo(function TaskQuickAddCard({
           t.attLargeWarn,
         );
       }}
-      className="ap-card ap-ease overflow-hidden"
+      className={`rounded-[12px] overflow-hidden transition-[border-color,box-shadow] duration-200 ${
+        isOpen ? '' : 'cursor-text'
+      }`}
       style={{
-        borderColor: quickDragOver ? 'var(--accent)' : 'var(--hairline)',
-        boxShadow: quickDragOver
-          ? '0 0 0 3px var(--accent-soft), var(--shadow-card)'
-          : undefined,
+        background: 'var(--surface)',
+        border: `0.5px solid ${
+          isOpen
+            ? 'color-mix(in srgb, var(--accent) 60%, var(--line))'
+            : 'var(--line)'
+        }`,
+        boxShadow: isOpen
+          ? '0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent)'
+          : 'none',
       }}
     >
       <form onSubmit={submitQuickTask}>
-        {/* Unified Single-Box Task Rich Editor (First line auto-derives display title) */}
-        <div className="px-3.5 py-2.5 space-y-2.5">
-          <RichTextEditor
-            editorRef={quickNoteRef}
-            variant="plain"
-            showToolbar
-            value={quickContent}
-            onChange={setQuickContent}
-            placeholder={t.quickTaskNotePh}
-            minHeight={72}
-            maxHeight={190}
-            onSubmit={submitQuickTask}
-            onAddAttachment={addDraftAttachment}
-          />
+        {/* 单行起步的待办快建入口，聚焦时弹簧展开富文本工具条与属性行 */}
+        <div className={isOpen ? 'px-3.5 py-2.5 space-y-2' : 'px-3.5 py-2 flex items-center gap-2.5'}>
+          {!isOpen && (
+            <Plus className="w-4 h-4 shrink-0" style={{ color: 'var(--text-3)' }} />
+          )}
+          <div className="flex-1 min-w-0">
+            <RichTextEditor
+              editorRef={quickNoteRef}
+              variant="plain"
+              showToolbar={isOpen}
+              value={quickContent}
+              onChange={setQuickContent}
+              placeholder={quickPlaceholder}
+              minHeight={isOpen ? 64 : 24}
+              maxHeight={190}
+              submitOnEnter={false}
+              onSubmit={submitQuickTask}
+              onAddAttachment={addDraftAttachment}
+            />
+          </div>
           {quickAttachments.length > 0 && (
             <AttachmentPanel
               compact
@@ -277,65 +354,83 @@ const TaskQuickAddCard = memo(function TaskQuickAddCard({
           )}
         </div>
 
-        {/* Clean Single-Row Controls Toolbar */}
+        {/* 弹簧展开属性与提交行 */}
         <div
-          className="px-3 py-2 flex items-center justify-between gap-2"
+          className="grid"
           style={{
-            background: 'color-mix(in srgb, var(--bg-subtle) 80%, transparent)',
-            borderTop: '1px solid var(--hairline-soft)',
+            gridTemplateRows: isOpen ? '1fr' : '0fr',
+            transition: 'grid-template-rows 360ms var(--spring)',
           }}
         >
-          <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
-            <button
-              type="button"
-              onClick={cyclePrio}
-              title={t.prioLabel}
-              className="px-2 py-1 rounded-[8px] text-[11.5px] font-medium inline-flex items-center gap-1.5 shrink-0 ap-ease"
-              style={{
-                background: PRIO_COLORS[quickPrio].soft,
-                color: PRIO_COLORS[quickPrio].color,
-              }}
+          <div className="overflow-hidden">
+            <div
+              className="px-3.5 py-2 flex items-center justify-between gap-2"
+              style={{ borderTop: '0.5px solid var(--line)' }}
             >
-              <span
-                className="w-2 h-2 rounded-full"
-                style={{ background: PRIO_COLORS[quickPrio].color }}
-              />
-              {prioLabels[quickPrio].short}
-            </button>
+              <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                <button
+                  type="button"
+                  onClick={cyclePrio}
+                  title={t.prioLabel}
+                  className="ap-din h-[26px] px-2.5 rounded-[7px] text-[12px] font-semibold inline-flex items-center gap-1.5 shrink-0 ap-ease"
+                  style={{
+                    background: PRIO_COLORS[quickPrio].soft,
+                    color: PRIO_COLORS[quickPrio].color,
+                  }}
+                >
+                  <span
+                    className="w-[7px] h-[7px] rounded-full"
+                    style={{ background: PRIO_COLORS[quickPrio].color }}
+                  />
+                  {prioLabels[quickPrio].short}
+                </button>
 
-            <select
-              value={quickProjectId}
-              onChange={(e) => setQuickProjectId(e.target.value)}
-              aria-label={t.projectLabel}
-              className="ap-input py-1 pl-2.5 pr-7 text-[12px] max-w-[140px]"
-              style={{ backgroundColor: 'var(--bg-card)' }}
-            >
-              <option value="">{t.taskGroupUncategorized}</option>
-              {activeProjects.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))}
-            </select>
+                <GlassSelect
+                  value={quickProjectId}
+                  onChange={setQuickProjectId}
+                  ariaLabel={t.projectLabel}
+                  size="xs"
+                  menuMinWidth={168}
+                  className="max-w-[148px]"
+                  options={[
+                    { value: '', label: t.taskGroupUncategorized },
+                    ...activeProjects.map((p) => ({
+                      value: p.id,
+                      label: p.name,
+                      dotColor: getProjectColorMeta(p).dot,
+                      dotShape: 'square' as const,
+                    })),
+                  ]}
+                />
 
-            <input
-              type="date"
-              value={quickDue}
-              onChange={(e) => setQuickDue(e.target.value)}
-              aria-label={t.dueDateLabel}
-              className="ap-input py-1 px-2 text-[12px] w-[124px]"
-              style={{ background: 'var(--bg-card)' }}
-            />
+                <input
+                  type="date"
+                  value={quickDue}
+                  onChange={(e) => setQuickDue(e.target.value)}
+                  aria-label={t.dueDateLabel}
+                  className="ap-input ap-din h-[26px] py-0 px-2 text-[12px] w-[124px] rounded-[7px]"
+                />
+              </div>
+
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => collapseComposer(true)}
+                  className="h-[28px] px-2.5 rounded-full text-[12px] font-medium text-[var(--text-2)] hover:text-[var(--text-1)] hover:bg-[var(--bg-subtle-hover)] ap-ease"
+                >
+                  {t.cancel}
+                </button>
+                <button
+                  type="submit"
+                  disabled={!hasDraft}
+                  className="ap-btn ap-btn-primary h-[28px] px-3 rounded-full text-[12px] disabled:opacity-45"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  {t.add}
+                </button>
+              </div>
+            </div>
           </div>
-
-          <button
-            type="submit"
-            disabled={!quickContent.trim() && quickAttachments.length === 0}
-            className="ap-btn ap-btn-primary ap-btn-sm disabled:opacity-45 shrink-0"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            {t.add}
-          </button>
         </div>
       </form>
     </div>
@@ -344,8 +439,9 @@ const TaskQuickAddCard = memo(function TaskQuickAddCard({
 
 interface TaskRowItemProps {
   task: Task;
-  isLast: boolean;
+  isFirst: boolean;
   selected: boolean;
+  collapsing: boolean;
   today: string;
   lang: Lang;
   onSelect: (taskId: string) => void;
@@ -354,40 +450,38 @@ interface TaskRowItemProps {
   onRequestDelete: (taskId: string) => void;
 }
 
-/** 计算待办行标题的展示文字颜色 */
-function resolveTaskTitleColor(done: boolean, overdue: boolean): string {
-  if (done) return 'var(--text-3)';
-  if (overdue) return 'var(--status-red)';
-  return 'var(--text-1)';
+/** 计算已逾期天数（至少为 1 天） */
+function calcOverdueDays(due: string, today: string): number {
+  const diffMs = parseLocalDate(today).getTime() - parseLocalDate(due).getTime();
+  return Math.max(1, Math.round(diffMs / 86_400_000));
 }
 
-/** 计算待办日期胶囊的背景色与前景色 */
-function resolveTaskDateBadgeColors(done: boolean, overdue: boolean): { bg: string; color: string } {
-  if (done) {
-    return { bg: 'var(--bg-subtle)', color: 'var(--text-3)' };
-  }
-  if (overdue) {
-    return { bg: 'var(--status-red-soft)', color: 'var(--status-red)' };
-  }
-  return { bg: 'var(--bg-subtle)', color: 'var(--text-2)' };
-}
-
-/** 格式化待办日期或完成时间文案 */
-function formatTaskDateLabel(task: Task, lang: Lang, today: string): string {
+/** 格式化待办右侧紧凑 DIN 截止日期文案 */
+function formatCompactDueLabel(task: Task, lang: Lang, today: string): string {
   if (task.done && task.doneAt) {
     return formatClock(task.doneAt, lang, today);
   }
-  if (task.startDate && task.due && task.startDate !== task.due) {
-    return `${task.startDate.slice(5).replace('-', '/')} → ${task.due.slice(5).replace('-', '/')}`;
+  if (!task.due) return '';
+  if (task.due === today) {
+    return lang === 'zh' ? '今天' : 'Today';
   }
-  return humanDate(task.due, lang, today);
+  if (task.due === shiftDate(today, 1)) {
+    return lang === 'zh' ? '明天' : 'Tmrw';
+  }
+  return task.due.slice(5).replace('-', '/');
 }
 
-/** 单条待办列表项（记忆化并启用内容可见性裁剪，减少长列表重排与重绘） */
+/**
+ * 单条待办列表行（方案 C 规则）：
+ * - 标题回归一级文字色（不再整行标红）；
+ * - 逾期仅以行首 2px 航标红竖条 + 右侧 DIN 逾期天数（如 22d）+ 琥珀顺延次数（↻18）表达；
+ * - 行间使用 0.5px 缩进细线，悬停与选中仅切换背景色。
+ */
 const TaskRowItem = memo(function TaskRowItem({
   task,
-  isLast,
+  isFirst,
   selected,
+  collapsing,
   today,
   lang,
   onSelect,
@@ -397,25 +491,50 @@ const TaskRowItem = memo(function TaskRowItem({
 }: TaskRowItemProps) {
   const t = getDict(lang);
   const overdue = !task.done && !!task.due && task.due < today;
-  const dateColors = resolveTaskDateBadgeColors(task.done, overdue);
-  const dateLabel = formatTaskDateLabel(task, lang, today);
-  const timeSuffix = !task.done && task.startTime ? ` · ${formatTimeRange(task.startTime, task.endTime)}` : '';
+  const overdueDays = overdue ? calcOverdueDays(task.due, today) : 0;
+  const compactDue = formatCompactDueLabel(task, lang, today);
+  const timeSuffix = !task.done && task.startTime ? ` ${formatTimeRange(task.startTime, task.endTime)}` : '';
 
   return (
     <div
-      onClick={() => onSelect(task.id)}
-      className={`ap-list-item-cv group flex items-start gap-3 px-4 py-3 cursor-pointer ap-ease ${
-        selected ? '' : 'hover:bg-[var(--bg-subtle)]'
-      }`}
+      className="grid"
       style={{
-        background: selected
-          ? 'linear-gradient(90deg, color-mix(in srgb, var(--accent) 12%, transparent) 0%, color-mix(in srgb, var(--accent) 4%, transparent) 100%)'
+        gridTemplateRows: collapsing ? '0fr' : '1fr',
+        opacity: collapsing ? 0 : 1,
+        transition: collapsing
+          ? 'grid-template-rows 380ms var(--ease), opacity 300ms var(--ease)'
           : undefined,
-        boxShadow: selected ? 'inset 3px 0 0 var(--accent)' : 'none',
-        borderBottom: isLast ? 'none' : '1px solid var(--hairline-soft)',
       }}
     >
-      <div className="mt-0.5">
+      <div className={collapsing ? 'overflow-hidden min-h-0' : 'min-h-0'}>
+    <div
+      onClick={() => onSelect(task.id)}
+      className={`${collapsing ? '' : 'ap-list-item-cv '}group relative grid grid-cols-[26px_1fr_auto] items-center gap-2 min-h-[46px] px-3 pl-3.5 py-1.5 rounded-[9px] cursor-default transition-colors duration-150 ${
+        selected ? '' : 'hover:bg-[var(--hover)]'
+      }`}
+      style={{
+        background: selected ? 'var(--sel)' : undefined,
+      }}
+    >
+      {/* 行间 0.5px 细分割线 */}
+      {!isFirst && !selected && (
+        <span
+          aria-hidden="true"
+          className="pointer-events-none absolute top-0 left-[44px] right-[12px] group-hover:opacity-0"
+          style={{ height: '0.5px', background: 'var(--line)' }}
+        />
+      )}
+
+      {/* 逾期行首 2px 航标红竖条 */}
+      {overdue && (
+        <span
+          aria-hidden="true"
+          className="pointer-events-none absolute left-[4px] top-[12px] bottom-[12px] w-[2px] rounded-full"
+          style={{ background: 'var(--status-red)' }}
+        />
+      )}
+
+      <div className="flex items-center justify-center">
         <CircularCheck
           checked={task.done}
           prio={task.prio}
@@ -424,102 +543,98 @@ const TaskRowItem = memo(function TaskRowItem({
         />
       </div>
 
-      <div className="flex-1 min-w-0">
-        <div
-          className="text-[13.5px] font-medium leading-snug break-words"
+      <div className="min-w-0 flex items-center gap-2">
+        <span
+          className="text-[14px] truncate transition-colors duration-200"
           style={{
-            color: resolveTaskTitleColor(task.done, overdue),
+            color: task.done ? 'var(--text-3)' : 'var(--text-1)',
             textDecoration: task.done ? 'line-through' : 'none',
           }}
         >
           {getTaskDisplayTitle(task, lang)}
-        </div>
-
-        <div className="flex flex-wrap items-center gap-1.5 mt-1">
-          {!task.done && (task.status === 'doing' || task.status === 'confirm') && (
-            <span
-              className="ap-pill"
-              style={{
-                background: STATUS_COLORS[task.status].soft,
-                color: STATUS_COLORS[task.status].color,
-              }}
-            >
-              <span
-                className="w-1.5 h-1.5 rounded-full"
-                style={{ background: STATUS_COLORS[task.status].dot }}
-              />
-              {taskStatusLabel(task.status, lang)}
-            </span>
-          )}
-
-          {(task.due || task.doneAt) && (
-            <span
-              className="ap-pill"
-              style={{
-                background: dateColors.bg,
-                color: dateColors.color,
-              }}
-            >
-              {dateLabel}
-              {timeSuffix}
-            </span>
-          )}
-
-          {task.rolls > 0 && !task.done && (
-            <span
-              className="ap-pill"
-              style={{
-                background: 'var(--status-orange-soft)',
-                color: 'var(--status-orange)',
-              }}
-            >
-              {t.rollsBadge(task.rolls)}
-            </span>
-          )}
-
-          {task.carriedDate === today && !task.done && (
-            <span
-              className="ap-pill"
-              style={{
-                background: 'var(--bg-subtle)',
-                color: 'var(--text-3)',
-              }}
-            >
-              {t.carriedBadge}
-            </span>
-          )}
-
-          <AttachmentBadges attachments={task.attachments} />
-        </div>
+        </span>
+        {task.attachments && task.attachments.length > 0 && (
+          <div className="shrink-0">
+            <AttachmentBadges attachments={task.attachments} />
+          </div>
+        )}
       </div>
 
-      <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 ap-ease shrink-0">
-        {!task.done && (
-          <button
-            type="button"
-            title={t.postponeTomorrow}
-            onClick={(e) => {
-              e.stopPropagation();
-              onPostpone(task.id);
-            }}
-            className="w-6 h-6 rounded-[6px] inline-flex items-center justify-center hover:bg-[var(--bg-subtle-hover)]"
+      {/* 右侧克制元信息区（状态点 / 顺延 DIN / 逾期天数 DIN 或截止日 + 悬停快捷操作） */}
+      <div className="flex items-center gap-3 text-[12px] shrink-0">
+        {!task.done && (task.status === 'doing' || task.status === 'confirm') && (
+          <span
+            className="inline-flex items-center gap-1.5"
             style={{ color: 'var(--text-3)' }}
           >
-            <FastForward className="w-3.5 h-3.5" />
-          </button>
+            <i
+              className="w-[6px] h-[6px] rounded-full inline-block"
+              style={{ background: STATUS_COLORS[task.status].dot }}
+            />
+            <span>{taskStatusLabel(task.status, lang)}</span>
+          </span>
         )}
-        <button
-          type="button"
-          title={t.delete}
-          onClick={(e) => {
-            e.stopPropagation();
-            onRequestDelete(task.id);
-          }}
-          className="w-6 h-6 rounded-[6px] inline-flex items-center justify-center hover:bg-[var(--status-red-soft)]"
-          style={{ color: 'var(--text-3)' }}
-        >
-          <Trash2 className="w-3.5 h-3.5" />
-        </button>
+
+        {task.rolls > 0 && !task.done && (
+          <span
+            className="ap-din text-[13px] font-semibold"
+            style={{ color: 'var(--status-orange)' }}
+            title={t.rollsBadge(task.rolls)}
+          >
+            ↻{task.rolls}
+          </span>
+        )}
+
+        {overdue ? (
+          <span
+            className="ap-din text-[15px] font-bold min-w-[32px] text-right"
+            style={{ color: 'var(--status-red)' }}
+            title={humanDate(task.due, lang, today)}
+          >
+            {overdueDays}d
+          </span>
+        ) : (
+          compactDue && (
+            <span
+              className="ap-din text-[13px] font-semibold min-w-[32px] text-right"
+              style={{ color: task.done ? 'var(--text-3)' : 'var(--text-2)' }}
+            >
+              {compactDue}
+              {timeSuffix}
+            </span>
+          )
+        )}
+
+        <div className="hidden group-hover:flex items-center gap-0.5 ml-1">
+          {!task.done && (
+            <button
+              type="button"
+              title={t.postponeTomorrow}
+              onClick={(e) => {
+                e.stopPropagation();
+                onPostpone(task.id);
+              }}
+              className="w-6 h-6 rounded-[6px] inline-flex items-center justify-center hover:bg-[var(--hover)]"
+              style={{ color: 'var(--text-3)' }}
+            >
+              <FastForward className="w-3.5 h-3.5" />
+            </button>
+          )}
+          <button
+            type="button"
+            title={t.delete}
+            onClick={(e) => {
+              e.stopPropagation();
+              onRequestDelete(task.id);
+            }}
+            className="w-6 h-6 rounded-[6px] inline-flex items-center justify-center hover:bg-[var(--status-red-soft)]"
+            style={{ color: 'var(--text-3)' }}
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      </div>
+    </div>
       </div>
     </div>
   );
@@ -617,9 +732,91 @@ export function TasksView() {
 
   const [confirmRollAll, setConfirmRollAll] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [detailMoreOpen, setDetailMoreOpen] = useState(false);
+  /** 待办勾选完成过渡阶段（sonar 声呐与划线 -> collapsing 380ms 行高收起） */
+  const [completingMap, setCompletingMap] = useState<Record<string, 'sonar' | 'collapsing'>>({});
+  const completingTimersRef = useRef<Map<string, number[]>>(new Map());
+
+  /** 清理单条任务的完成动画定时器 */
+  const clearTaskCompletingTimers = useCallback((taskId: string) => {
+    const timers = completingTimersRef.current.get(taskId);
+    if (!timers) return;
+    for (const timerId of timers) {
+      window.clearTimeout(timerId);
+    }
+    completingTimersRef.current.delete(taskId);
+  }, []);
+
+  /** 清理全部任务的完成动画定时器并重置状态 */
+  const clearAllCompletingAnimations = useCallback(() => {
+    for (const timers of completingTimersRef.current.values()) {
+      for (const timerId of timers) {
+        window.clearTimeout(timerId);
+      }
+    }
+    completingTimersRef.current.clear();
+    setCompletingMap((prev) => (Object.keys(prev).length > 0 ? {} : prev));
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      for (const timers of completingTimersRef.current.values()) {
+        for (const timerId of timers) {
+          window.clearTimeout(timerId);
+        }
+      }
+      completingTimersRef.current.clear();
+    };
+  }, []);
 
   const activeTasks = useMemo(() => tasks.filter(isActive), [tasks]);
   const activeProjects = useMemo(() => projects.filter(isActive), [projects]);
+
+  /** 勾选完成时触发声呐波纹 → 划线 → 380ms 平滑行高收起（尊重减弱动效设置） */
+  const handleToggleTaskWithCollapse = useCallback(
+    (taskId: string) => {
+      const target = activeTasks.find((item) => item.id === taskId);
+      const reduceMotion =
+        typeof window !== 'undefined' &&
+        window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+      const shouldAnimateCollapse =
+        Boolean(target && !target.done) &&
+        !reduceMotion &&
+        seg !== 'done' &&
+        seg !== 'all';
+
+      clearTaskCompletingTimers(taskId);
+
+      if (!shouldAnimateCollapse) {
+        setCompletingMap((prev) => {
+          if (!(taskId in prev)) return prev;
+          const next = { ...prev };
+          delete next[taskId];
+          return next;
+        });
+        toggleTask(taskId);
+        return;
+      }
+
+      setCompletingMap((prev) => ({ ...prev, [taskId]: 'sonar' }));
+      toggleTask(taskId);
+
+      const collapseTimer = window.setTimeout(() => {
+        setCompletingMap((prev) => (taskId in prev ? { ...prev, [taskId]: 'collapsing' } : prev));
+      }, 420);
+      const finishTimer = window.setTimeout(() => {
+        completingTimersRef.current.delete(taskId);
+        setCompletingMap((prev) => {
+          if (!(taskId in prev)) return prev;
+          const next = { ...prev };
+          delete next[taskId];
+          return next;
+        });
+      }, 800);
+      completingTimersRef.current.set(taskId, [collapseTimer, finishTimer]);
+    },
+    [activeTasks, clearTaskCompletingTimers, seg, toggleTask],
+  );
 
   const workspaceCompletelyEmpty = useMemo(
     () => activeTasks.length === 0 && activeProjects.length === 0 && !hasAnyActiveNote,
@@ -659,14 +856,19 @@ export function TasksView() {
       list = activeTasks.filter(
         (k) =>
           (!k.done && (!k.due || k.due <= today)) ||
+          Boolean(completingMap[k.id]) ||
           (k.done && k.doneAt && formatDate(new Date(k.doneAt)) === today),
       );
     } else if (seg === 'overdue') {
-      list = activeTasks.filter((k) => !k.done && !!k.due && k.due < today);
+      list = activeTasks.filter((k) => (!k.done || Boolean(completingMap[k.id])) && !!k.due && k.due < today);
     } else if (seg === 'week') {
-      list = activeTasks.filter((k) => !k.done && !!k.due && k.due > today && k.due <= wEnd);
+      list = activeTasks.filter(
+        (k) => (!k.done || Boolean(completingMap[k.id])) && !!k.due && k.due > today && k.due <= wEnd,
+      );
     } else if (seg === 'month') {
-      list = activeTasks.filter((k) => !k.done && !!k.due && k.due > wEnd && k.due <= mEnd);
+      list = activeTasks.filter(
+        (k) => (!k.done || Boolean(completingMap[k.id])) && !!k.due && k.due > wEnd && k.due <= mEnd,
+      );
     } else if (seg === 'done') {
       list = activeTasks.filter((k) => k.done);
     } else {
@@ -681,20 +883,23 @@ export function TasksView() {
 
     return [...list].sort((a, b) => {
       if (seg === 'done') return (b.doneAt || 0) - (a.doneAt || 0);
-      if (a.done !== b.done) return a.done ? 1 : -1;
+      const aDoneForSort = a.done && !completingMap[a.id];
+      const bDoneForSort = b.done && !completingMap[b.id];
+      if (aDoneForSort !== bDoneForSort) return aDoneForSort ? 1 : -1;
       if (a.prio !== b.prio) return a.prio - b.prio;
       return (a.due || '9999-99-99').localeCompare(b.due || '9999-99-99');
     });
-  }, [activeTasks, seg, taskProjectFilter, today, wEnd, mEnd]);
+  }, [activeTasks, completingMap, seg, taskProjectFilter, today, wEnd, mEnd]);
 
-  // 切换筛选条件时清空历史新建免截断标记，避免长期使用无限堆积（自动因新建任务切分段时保留本次标记）
+  // 切换筛选条件时清空历史新建免截断标记与未完成的收起过渡，避免跨分段残留
   useEffect(() => {
+    clearAllCompletingAnimations();
     if (skipNextRecentClearRef.current) {
       skipNextRecentClearRef.current = false;
       return;
     }
     setRecentlyCreatedIds((prev) => (prev.size > 0 ? new Set() : prev));
-  }, [seg, taskProjectFilter]);
+  }, [clearAllCompletingAnimations, seg, taskProjectFilter]);
 
   // 先对全量筛选任务按项目归组，确保任意非空项目分组头与全量统计始终准确存在
   const allProjectGroups = useMemo<ProjectTaskGroup[]>(() => {
@@ -985,47 +1190,20 @@ export function TasksView() {
     ? activeTasks.find((k) => k.id === confirmDeleteId) || null
     : null;
 
-  let selectedStatus: Task['status'] = 'todo';
-  if (selectedTask) {
-    selectedStatus = selectedTask.status || (selectedTask.done ? 'done' : 'todo');
-  }
-  const selectedStatusStyle = STATUS_COLORS[selectedStatus];
-
   return (
     <div className="flex h-full min-w-0 overflow-hidden">
       {/* LEFT PANE: Categorized Tasks Grouped by Project */}
-      <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
-        {/* Sticky Top Header & Category Filters */}
-        <div
-          className="px-6 pb-3.5 space-y-3 shrink-0"
-          style={{ borderBottom: '1px solid var(--hairline-soft)' }}
-        >
-          <div
-            data-tauri-drag-region="deep"
-            className="pt-5 flex flex-wrap items-center justify-between gap-2.5 select-none"
-          >
-            <div>
-              <h1 className="text-[22px] font-semibold tracking-[-0.025em] leading-tight">
-                {t.tasksTitle}
-              </h1>
-              <p className="text-[12.5px] mt-0.5" style={{ color: 'var(--text-2)' }}>
-                {t.tasksSub(counts.todayOpen, counts.overdue)}
-              </p>
-            </div>
-            {counts.overdue > 0 && (
-              <button
-                type="button"
-                onClick={() => setConfirmRollAll(true)}
-                className="ap-btn ap-btn-danger ap-btn-sm"
-              >
-                <FastForward className="w-3.5 h-3.5" />
-                {t.rollAllOverdue} ({counts.overdue})
-              </button>
-            )}
-          </div>
-
-          {/* Task Kind / Category Tabs */}
-          <div className="flex flex-wrap items-center gap-2">
+      <div className="relative flex-1 min-w-0 flex flex-col overflow-hidden">
+        <PageHeader
+          floating
+          title={t.tasksTitle}
+          metrics={[
+            { value: counts.todayOpen },
+            ...(counts.overdue > 0
+              ? [{ value: counts.overdue, label: t.segOverdue, danger: true }]
+              : []),
+          ]}
+          center={
             <SegmentedControl<TaskSeg>
               value={seg}
               onChange={(nextSeg) => {
@@ -1041,68 +1219,59 @@ export function TasksView() {
                 { value: 'done', label: t.segDone, count: counts.done },
               ]}
             />
-          </div>
+          }
+          actions={
+            <>
+              {activeProjects.length > 0 && (
+                <GlassSelect
+                  value={taskProjectFilter}
+                  onChange={(nextVal) => {
+                    filterChangedByUserRef.current = true;
+                    setTaskProjectFilter(nextVal);
+                  }}
+                  ariaLabel={t.projectLabel}
+                  variant="pill"
+                  size="md"
+                  align="right"
+                  menuMinWidth={176}
+                  active={Boolean(taskProjectFilter)}
+                  className="max-w-[126px] 2xl:max-w-[164px]"
+                  leadingIcon={
+                    <Filter className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--text-3)' }} />
+                  }
+                  options={[
+                    { value: '', label: t.projectLabel },
+                    { value: '__none', label: t.taskGroupUncategorized },
+                    ...activeProjects.map((p) => ({
+                      value: p.id,
+                      label: p.name,
+                      dotColor: getProjectColorMeta(p).dot,
+                      dotShape: 'square' as const,
+                    })),
+                  ]}
+                />
+              )}
+              {counts.overdue > 0 && (
+                <button
+                  type="button"
+                  title={t.rollAllOverdue}
+                  onClick={() => setConfirmRollAll(true)}
+                  className="ap-lg h-[36px] px-3 2xl:px-3.5 rounded-full inline-flex items-center gap-1.5 text-[12.5px] font-medium ap-ease hover:opacity-90 shrink-0"
+                  style={{ color: 'var(--status-red)' }}
+                >
+                  <FastForward className="w-3.5 h-3.5 shrink-0" />
+                  <span className="hidden 2xl:inline">{t.rollAllOverdue}</span>
+                  <span className="2xl:hidden">{lang === 'zh' ? '顺延逾期' : 'Postpone'}</span>
+                  <span className="ap-din font-bold">{counts.overdue}</span>
+                </button>
+              )}
+            </>
+          }
+        />
 
-          {/* Project Filter Chips (quick narrowing when many projects exist) */}
-          {activeProjects.length > 0 && (
-            <div className="flex items-center gap-1.5 flex-wrap">
-              <button
-                type="button"
-                onClick={() => {
-                  filterChangedByUserRef.current = true;
-                  setTaskProjectFilter('');
-                }}
-                className="ap-pill ap-ease"
-                style={{
-                  background: !taskProjectFilter ? 'var(--accent)' : 'var(--bg-subtle)',
-                  color: !taskProjectFilter ? '#fff' : 'var(--text-2)',
-                }}
-              >
-                {t.all}
-              </button>
-              {activeProjects.map((p) => {
-                const on = taskProjectFilter === p.id;
-                const c = getProjectColorMeta(p);
-                return (
-                  <button
-                    key={p.id}
-                    type="button"
-                    onClick={() => {
-                      filterChangedByUserRef.current = true;
-                      setTaskProjectFilter(on ? '' : p.id);
-                    }}
-                    className="ap-pill ap-ease"
-                    style={{
-                      background: on ? c.dot : 'var(--bg-subtle)',
-                      color: on ? '#fff' : 'var(--text-2)',
-                    }}
-                  >
-                    <span
-                      className="w-1.5 h-1.5 rounded-full shrink-0"
-                      style={{ background: on ? '#fff' : c.dot }}
-                    />
-                    {p.name}
-                  </button>
-                );
-              })}
-              <button
-                type="button"
-                onClick={() => {
-                  filterChangedByUserRef.current = true;
-                  setTaskProjectFilter(taskProjectFilter === '__none' ? '' : '__none');
-                }}
-                className="ap-pill ap-ease"
-                style={{
-                  background: taskProjectFilter === '__none' ? 'var(--accent)' : 'var(--bg-subtle)',
-                  color: taskProjectFilter === '__none' ? '#fff' : 'var(--text-2)',
-                }}
-              >
-                {t.taskGroupUncategorized}
-              </button>
-            </div>
-          )}
-
-          {/* Clean Two-Row Quick Composer with Optional Expandable Rich Notes & Attachments */}
+        {/* Scrollable Project-Grouped Task List（顶部留白让内容从悬浮玻璃胶囊下方平滑滚过） */}
+        <div className="flex-1 min-h-0 overflow-y-auto px-7 pt-[68px] pb-10 space-y-5">
+          {/* 单行起步的弹簧展开待办快建条 */}
           <TaskQuickAddCard
             lang={lang}
             defaultDue={quickDefaultDue}
@@ -1111,29 +1280,23 @@ export function TasksView() {
             onSubmitTask={handleQuickAddSubmit}
             pushToast={pushToast}
           />
-        </div>
 
-        {/* Scrollable Project-Grouped Task List */}
-        <div className="flex-1 min-h-0 overflow-y-auto px-6 py-4 space-y-3.5">
           {projectGroups.length === 0 ? (
-            <div className="ap-card">
-              <EmptyState
-                icon={<CheckCircle2 className="w-8 h-8" strokeWidth={1.5} />}
-                title={resolveEmptyTasksTitle(seg, t)}
-                action={
-                  workspaceCompletelyEmpty && storageMode === 'git' && !gitStatus?.isRepo ? (
-                    <button
-                      type="button"
-                      onClick={() => setView('settings')}
-                      className="ap-btn ap-btn-sm"
-                    >
-                      <GitBranch className="w-3.5 h-3.5" />
-                      {t.emptyGitHint}
-                    </button>
-                  ) : undefined
-                }
-              />
-            </div>
+            <EmptyState
+              title={resolveEmptyTasksTitle(seg, t)}
+              action={
+                workspaceCompletelyEmpty && storageMode === 'git' && !gitStatus?.isRepo ? (
+                  <button
+                    type="button"
+                    onClick={() => setView('settings')}
+                    className="ap-btn ap-btn-sm rounded-full"
+                  >
+                    <GitBranch className="w-3.5 h-3.5" />
+                    {t.emptyGitHint}
+                  </button>
+                ) : undefined
+              }
+            />
           ) : (
             <>
               {projectGroups.map((group) => {
@@ -1141,63 +1304,42 @@ export function TasksView() {
                 const colorMeta = group.project ? getProjectColorMeta(group.project) : null;
 
                 return (
-                  <section key={group.key} className="ap-card overflow-hidden">
-                    {/* Project Group Header */}
+                  <section key={group.key} className="space-y-0.5">
+                    {/* 吸顶小节标题：项目色方点 + 名称 + DIN 计数 + 延伸细线（无卡片外框/无渐变/无发光） */}
                     <div
-                      className="px-4 py-2.5 flex items-center justify-between gap-2 select-none"
+                      className="sticky top-0 z-[2] h-[34px] flex items-center gap-2 select-none"
                       style={{
-                        background: colorMeta
-                          ? `linear-gradient(90deg, color-mix(in srgb, ${colorMeta.dot} 9%, transparent) 0%, transparent 72%)`
-                          : 'color-mix(in srgb, var(--bg-subtle) 55%, transparent)',
-                        borderBottom: collapsed ? 'none' : '1px solid var(--hairline-soft)',
+                        background: 'color-mix(in srgb, var(--canvas) 88%, transparent)',
+                        WebkitBackdropFilter: 'blur(10px)',
+                        backdropFilter: 'blur(10px)',
                       }}
                     >
                       <button
                         type="button"
                         onClick={() => toggleGroupCollapsed(group.key)}
-                        className="flex items-center gap-2 min-w-0 flex-1 text-left"
+                        className="flex items-center gap-2 min-w-0 text-left"
                       >
                         {collapsed ? (
                           <ChevronRight className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--text-3)' }} />
                         ) : (
                           <ChevronDown className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--text-3)' }} />
                         )}
-                        {colorMeta ? (
-                          <span
-                            className="w-2.5 h-2.5 rounded-full shrink-0"
-                            style={{
-                              background: colorMeta.dot,
-                              boxShadow: `0 0 8px color-mix(in srgb, ${colorMeta.dot} 50%, transparent)`,
-                            }}
-                          />
-                        ) : (
-                          <Inbox className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--text-3)' }} />
-                        )}
-                        <span className="text-[13.5px] font-semibold truncate" style={{ color: 'var(--text-1)' }}>
+                        <span
+                          className="w-[8px] h-[8px] rounded-[2px] shrink-0"
+                          style={{ background: colorMeta ? colorMeta.dot : 'var(--text-3)' }}
+                        />
+                        <span className="text-[13px] font-semibold truncate" style={{ color: 'var(--text-1)' }}>
                           {group.project ? group.project.name : t.taskGroupUncategorized}
                         </span>
                         <span
-                          className="text-[11px] font-medium px-1.5 py-0.5 rounded-full shrink-0"
-                          style={{
-                            background: colorMeta ? colorMeta.soft : 'var(--bg-card)',
-                            color: colorMeta ? colorMeta.dot : 'var(--text-3)',
-                          }}
+                          className="ap-din text-[12.5px] font-semibold shrink-0"
+                          style={{ color: 'var(--text-3)' }}
                         >
-                          {seg === 'done'
-                            ? group.totalCount
-                            : `${group.openCount}/${group.totalCount}`}
+                          {seg === 'done' ? group.totalCount : group.openCount}
                         </span>
-                        {group.tasks.length < group.totalCount && (
-                          <span
-                            className="text-[10.5px] shrink-0"
-                            style={{ color: 'var(--text-3)' }}
-                          >
-                            {lang === 'zh'
-                              ? `已展 ${group.tasks.length}`
-                              : `${group.tasks.length} shown`}
-                          </span>
-                        )}
                       </button>
+
+                      <span className="flex-1" style={{ height: '0.5px', background: 'var(--line)' }} />
 
                       <button
                         type="button"
@@ -1207,22 +1349,21 @@ export function TasksView() {
                           setGroupAddKey(groupAddKey === group.key ? null : group.key);
                           setGroupAddTitle('');
                         }}
-                        className="w-6 h-6 rounded-[6px] inline-flex items-center justify-center hover:bg-[var(--bg-subtle-hover)] shrink-0"
-                        style={{ color: 'var(--text-2)' }}
+                        className="w-6 h-6 rounded-[6px] inline-flex items-center justify-center hover:bg-[var(--hover)] shrink-0"
+                        style={{ color: 'var(--text-3)' }}
                       >
                         <Plus className="w-3.5 h-3.5" />
                       </button>
                     </div>
 
-                    {/* Optional Inline Quick Add Inside Project Group */}
+                    {/* 组内快捷添加输入框 */}
                     {!collapsed && groupAddKey === group.key && (
                       <form
                         onSubmit={(e) => {
                           e.preventDefault();
                           submitGroupQuickTask(group.key);
                         }}
-                        className="px-3.5 py-2 flex items-center gap-2"
-                        style={{ borderBottom: '1px solid var(--hairline-soft)' }}
+                        className="px-2 py-1.5 flex items-center gap-2"
                       >
                         <input
                           type="text"
@@ -1237,32 +1378,33 @@ export function TasksView() {
                             }
                           }}
                           placeholder={t.taskGroupAddPh}
-                          className="ap-input flex-1 py-1 text-[12.5px]"
+                          className="ap-input flex-1 py-1 text-[13px]"
                           autoFocus
                         />
                         <button
                           type="submit"
                           disabled={!groupAddTitle.trim()}
-                          className="ap-btn ap-btn-primary ap-btn-sm disabled:opacity-45"
+                          className="ap-btn ap-btn-primary ap-btn-sm rounded-full disabled:opacity-45"
                         >
                           {t.add}
                         </button>
                       </form>
                     )}
 
-                    {/* Group Tasks */}
+                    {/* 组内待办行 */}
                     {!collapsed && (
                       <div>
                         {group.tasks.map((task, idx) => (
                           <TaskRowItem
                             key={task.id}
                             task={task}
-                            isLast={idx === group.tasks.length - 1}
+                            isFirst={idx === 0}
                             selected={selectedTask?.id === task.id}
+                            collapsing={completingMap[task.id] === 'collapsing'}
                             today={today}
                             lang={lang}
                             onSelect={handleSelectTask}
-                            onToggle={toggleTask}
+                            onToggle={handleToggleTaskWithCollapse}
                             onPostpone={postponeTask}
                             onRequestDelete={handleRequestDelete}
                           />
@@ -1278,7 +1420,7 @@ export function TasksView() {
                   <button
                     type="button"
                     onClick={showAllTasks}
-                    className="ap-btn ap-btn-sm text-[12px]"
+                    className="ap-btn ap-btn-sm rounded-full text-[12px]"
                   >
                     {t.listShowingCount(visibleTasksCount, totalFilteredCount)}
                   </button>
@@ -1289,7 +1431,7 @@ export function TasksView() {
         </div>
       </div>
 
-      {/* RIGHT PANE: Floating Inset Porcelain/Obsidian Task Detail Card */}
+      {/* RIGHT PANE: 方案 C 常驻 G3 厚玻璃详情面板（右侧内缩 8px，圆角 18px，宽 392px） */}
       <aside
         onPaste={(e) => {
           if (!selectedTask || e.defaultPrevented) return;
@@ -1301,62 +1443,86 @@ export function TasksView() {
             t.attLargeWarn,
           );
         }}
-        className="w-[356px] lg:w-[388px] xl:w-[416px] shrink-0 my-2.5 mr-2.5 rounded-[14px] ap-card flex flex-col overflow-hidden"
+        className="w-[336px] 2xl:w-[392px] shrink-0 m-2 rounded-[18px] ap-lg ap-lg-thick flex flex-col overflow-hidden"
       >
         {selectedTask ? (
           <>
-            {/* Permanent Detail Header Bar */}
+            {/* 详情顶部：复选框 + 19px 标题 + 更多菜单（含删除） */}
             <div
               data-tauri-drag-region="deep"
-              className="px-4 py-2.5 flex items-center justify-between gap-2 shrink-0 select-none"
-              style={{ borderBottom: '1px solid var(--hairline-soft)' }}
+              className="px-6 pt-5 pb-3 flex items-start gap-3 shrink-0 select-none"
             >
-              <div className="flex items-center gap-2 min-w-0">
+              <div className="pt-1 shrink-0">
                 <CircularCheck
                   checked={selectedTask.done}
                   prio={selectedTask.prio}
-                  onChange={() => toggleTask(selectedTask.id)}
+                  onChange={() => handleToggleTaskWithCollapse(selectedTask.id)}
                   ariaLabel={t.markDone}
                 />
-                <span
-                  className="ap-pill"
-                  style={{
-                    background: selectedStatusStyle.soft,
-                    color: selectedStatusStyle.color,
-                  }}
-                >
-                  <span
-                    className="w-1.5 h-1.5 rounded-full"
-                    style={{ background: selectedStatusStyle.dot }}
-                  />
-                  {taskStatusLabel(selectedStatus, lang)}
-                </span>
               </div>
-
-              <div className="flex items-center gap-1.5 shrink-0">
-                {!selectedTask.done && (
-                  <button
-                    type="button"
-                    onClick={() => postponeTask(selectedTask.id)}
-                    className="ap-btn ap-btn-sm"
-                  >
-                    <FastForward className="w-3.5 h-3.5" />
-                    {t.postponeTomorrow}
-                  </button>
-                )}
+              <h2
+                className="flex-1 min-w-0 text-[19px] font-semibold leading-[1.35] tracking-[-0.01em] break-words select-text"
+                style={{ color: 'var(--text-1)' }}
+              >
+                {getTaskDisplayTitle(selectedTask, lang)}
+              </h2>
+              <div className="relative shrink-0">
                 <button
                   type="button"
-                  onClick={() => toggleTask(selectedTask.id)}
-                  className="ap-btn ap-btn-primary ap-btn-sm"
+                  onClick={() => setDetailMoreOpen((v) => !v)}
+                  title={lang === 'zh' ? '更多操作' : 'More'}
+                  className="w-7 h-7 rounded-[8px] inline-flex items-center justify-center ap-ease hover:bg-[var(--hover)]"
+                  style={{ color: 'var(--text-3)' }}
                 >
-                  {selectedTask.done ? t.markUndone : t.markDone}
+                  <MoreHorizontal className="w-4 h-4" />
                 </button>
+                {detailMoreOpen && (
+                  <div
+                    className="ap-lg ap-lg-thick absolute right-0 top-8 z-30 min-w-[120px] rounded-[12px] p-1"
+                    onMouseLeave={() => setDetailMoreOpen(false)}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDetailMoreOpen(false);
+                        setConfirmDeleteId(selectedTask.id);
+                      }}
+                      className="w-full h-[32px] px-2.5 rounded-[8px] text-[12.5px] flex items-center gap-2 hover:bg-[var(--status-red-soft)]"
+                      style={{ color: 'var(--status-red)' }}
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      {t.delete}
+                    </button>
+                  </div>
+                )}
               </div>
             </div>
 
-            {/* Full-Height Detail Editor Body */}
-            <div className="flex-1 min-h-0 flex flex-col overflow-y-auto px-4 py-3 gap-2.5">
-              <TaskDetailContent task={selectedTask} />
+            {/* 详情主体（航线状态条 + 属性网格 + 纯净写作区） */}
+            <div className="flex-1 min-h-0 flex flex-col overflow-y-auto px-6 py-2 gap-4">
+              <TaskDetailContent task={selectedTask} showDeleteButton={false} />
+            </div>
+
+            {/* 详情底部：幽灵胶囊「顺延到明天」+ 黄铜主按钮「标记完成」 */}
+            <div className="px-5 py-3.5 shrink-0 flex items-center justify-end gap-2 select-none">
+              {!selectedTask.done && (
+                <button
+                  type="button"
+                  onClick={() => postponeTask(selectedTask.id)}
+                  className="h-[34px] px-3.5 rounded-full text-[13px] font-medium inline-flex items-center gap-1.5 ap-ease hover:bg-[var(--hover)]"
+                  style={{ color: 'var(--text-2)' }}
+                >
+                  <FastForward className="w-3.5 h-3.5" />
+                  {t.postponeTomorrow}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => toggleTask(selectedTask.id)}
+                className="ap-btn ap-btn-primary h-[34px] px-4 rounded-full"
+              >
+                {selectedTask.done ? t.markUndone : t.markDone}
+              </button>
             </div>
           </>
         ) : (
@@ -1364,15 +1530,10 @@ export function TasksView() {
             data-tauri-drag-region="deep"
             className="flex-1 flex flex-col items-center justify-center px-8 text-center select-none"
           >
-            <div
-              className="w-12 h-12 rounded-2xl flex items-center justify-center mb-3"
-              style={{ background: 'var(--bg-subtle)', color: 'var(--text-3)' }}
-            >
-              <CheckCircle2 className="w-6 h-6" strokeWidth={1.6} />
-            </div>
-            <p className="text-[13px] leading-relaxed" style={{ color: 'var(--text-3)' }}>
-              {t.taskDetailEmpty}
-            </p>
+            <EmptyState
+              icon={<CheckCircle2 className="w-6 h-6" strokeWidth={1.6} />}
+              title={t.taskDetailEmpty}
+            />
           </div>
         )}
       </aside>

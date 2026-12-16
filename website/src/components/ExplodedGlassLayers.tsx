@@ -21,48 +21,39 @@ import { SpecularCard } from './SpecularCard';
 
 const LAYERS = [
   {
-    id: 'L4',
-    zhName: 'L4 系统悬浮岛',
-    enName: 'L4 System Islands',
-    zhDesc: '⌥ Space 快捷小窗、多开 6 色便签与 Spotlight，强景深隔离跨全屏置顶',
-    enDesc: '⌥ Space quick capture, 6-tone stickies & Spotlight floating above fullscreen spaces',
-    color: '#0A84FF',
-    zBase: 140,
+    id: 'G3',
+    zhName: 'G3 厚玻璃浮层与磨砂纸面',
+    enName: 'G3 Thick Glass & Frosted Paper',
+    zhDesc: '⌘K 命令面板、快捷记录、弹窗、划词气泡与知识库阅读磨砂纸面，强对比度且清晰分层',
+    enDesc: '⌘K command palette, Quick Capture, modals, selection bubbles, and frosted knowledge paper',
+    color: '#D69838',
+    zBase: 110,
   },
   {
-    id: 'L3',
-    zhName: 'L3 悬浮交互层',
-    enName: 'L3 Floating Overlays',
-    zhDesc: '任务详情悬浮抽屉与划词格式条，blur(28px) 柔焦不挤压看板与日历网格',
-    enDesc: 'Overlay task inspector drawer & bubble toolbar with blur(28px), zero grid shift',
-    color: '#38BDF8',
-    zBase: 105,
+    id: 'G2',
+    zhName: 'G2 滑动镜头控件玻璃',
+    enName: 'G2 Sliding Lens Controls',
+    zhDesc: '分段控件、页头胶囊、工具条与搜索槽，选中项由弹簧滑动镜头承托',
+    enDesc: 'Segmented controls, page header pills, toolbars, and search fields with a spring lens',
+    color: '#56A8B2',
+    zBase: 74,
   },
   {
-    id: 'L2',
-    zhName: 'L2 瓷质 / 曜石卡片层',
-    enName: 'L2 Porcelain / Obsidian Cards',
-    zhDesc: '1px 镜面顶部内高光 + 漫反射柔影，刻意去除卡片模糊保证双端 60fps 滚动',
-    enDesc: '1px specular top rim + soft elevation shadow, engineered for 60fps long-list scrolling',
-    color: '#30D158',
-    zBase: 70,
+    id: 'G1',
+    zhName: 'G1 原生透光窗口玻璃',
+    enName: 'G1 Native Window Glass',
+    zhDesc: '左侧悬浮侧栏与详情区：macOS Sidebar / Win11 Mica 原生透出桌面，Win10 自动降级实色',
+    enDesc: 'Floating sidebar and inspector: native macOS Sidebar / Win11 Mica vibrancy, solid fallback on Win10',
+    color: '#3D98D6',
+    zBase: 36,
   },
   {
-    id: 'L1',
-    zhName: 'L1 磨砂结构容器',
-    enName: 'L1 Frosted Structure',
-    zhDesc: '悬浮侧边栏、四列看板槽与知识库目录树，通透承接冷雾极光基底',
-    enDesc: 'Floating sidebar, Kanban column tracks & docs tree inheriting ambient aurora light',
-    color: '#FF9F0A',
-    zBase: 35,
-  },
-  {
-    id: 'L0',
-    zhName: 'L0 极光氛围画布',
-    enName: 'L0 Aurora Mist Canvas',
-    zhDesc: '深邃玄曜 #080A10 与白瓷冷雾 #E6ECF5，随 4 档强调色柔和联动',
-    enDesc: 'Obsidian #080A10 & Porcelain #E6ECF5 breathing gently with 4 system accents',
-    color: '#64748B',
+    id: 'G0',
+    zhName: 'G0 等深线海图画布',
+    enName: 'G0 Bathymetric Chart Canvas',
+    zhDesc: '海图白 #E9F0F1 与深海石墨 #12181C，叠加 4.5% 静态等深线纹理，长列表与卡片零模糊 60fps',
+    enDesc: 'Chart White #E9F0F1 & Deep Sea Slate #12181C with subtle contour lines and zero-blur 60fps lists',
+    color: '#6C7A83',
     zBase: 0,
   },
 ];
@@ -74,16 +65,16 @@ const WORKSPACE_FILES = [
   "id": "tsk_9f2a",
   "status": "doing",
   "prio": 1,
-  "due": "2026-11-27",
-  "note": "Verify Ed25519 signed installers"
+  "due": "2026-12-16",
+  "note": "Verify Deep Sea Liquid Glass & Ed25519 installers"
 }`,
   },
   {
-    path: 'docs/glass-spec.md',
-    preview: `# Porcelain & Obsidian Glass
+    path: 'docs/chartroom-spec.md',
+    preview: `# Deep Sea Liquid Glass
+- [x] G0–G3 material tiers & bathymetric contour canvas
 - [x] Atomic write: tmp -> sync_all -> rename
-- [x] Portable ../attachments/ relative links
-- [ ] Export A4 vector PDF`,
+- [x] Portable ../attachments/ relative links`,
   },
   {
     path: 'stickies.json',
@@ -102,7 +93,7 @@ export function ExplodedGlassLayers({ copy, lang }: { copy: SiteCopy; lang: Lang
   const draggingRef = useRef(false);
   const reduceMotion = useReducedMotion();
 
-  const [focusedLayer, setFocusedLayer] = useState<string>('L2');
+  const [focusedLayer, setFocusedLayer] = useState<string>('G1');
   const [vaultTab, setVaultTab] = useState<'glass' | 'local' | 'git'>('glass');
   const [comparePos, setComparePos] = useState(50);
   const [selectedFile, setSelectedFile] = useState(0);
@@ -115,12 +106,11 @@ export function ExplodedGlassLayers({ copy, lang }: { copy: SiteCopy; lang: Lang
   });
   const smoothExplode = useSpring(scrollYProgress, { stiffness: 120, damping: 22 });
 
-  const layer4Y = useTransform(smoothExplode, [0, 1], [0, -104]);
-  const layer3Y = useTransform(smoothExplode, [0, 1], [0, -52]);
-  const layer2Y = useTransform(smoothExplode, [0, 1], [0, 0]);
-  const layer1Y = useTransform(smoothExplode, [0, 1], [0, 52]);
-  const layer0Y = useTransform(smoothExplode, [0, 1], [0, 104]);
-  const layerTransforms = [layer4Y, layer3Y, layer2Y, layer1Y, layer0Y];
+  const layer3Y = useTransform(smoothExplode, [0, 1], [0, -84]);
+  const layer2Y = useTransform(smoothExplode, [0, 1], [0, -28]);
+  const layer1Y = useTransform(smoothExplode, [0, 1], [0, 28]);
+  const layer0Y = useTransform(smoothExplode, [0, 1], [0, 84]);
+  const layerTransforms = [layer3Y, layer2Y, layer1Y, layer0Y];
 
   const updateCompareFromX = (clientX: number) => {
     if (!compareBoxRef.current) return;
@@ -148,13 +138,13 @@ export function ExplodedGlassLayers({ copy, lang }: { copy: SiteCopy; lang: Lang
             style={{ color: 'var(--text-1)' }}
           >
             {lang === 'zh'
-              ? '五级玻璃景深拆解，与四条工程底线'
-              : 'Five-layer glass anatomy & engineering foundations'}
+              ? 'G0–G3 液态玻璃四级架构，与工程底线'
+              : 'G0–G3 Liquid Glass architecture & engineering choices'}
           </h2>
           <p className="mt-3.5 text-[15.5px] leading-[1.68]" style={{ color: 'var(--text-2)' }}>
             {lang === 'zh'
-              ? 'macOS 与 Windows 纯 WebView 100% 一致渲染。随滚动展开 L0 至 L4 每一层材质职责，零黑盒、零云端锁定。'
-              : '100% visual parity across macOS and Windows. Watch L0 through L4 separate as you scroll, backed by plain-text ownership.'}
+              ? '原生窗口材质与克制的 CSS 光学玻璃协同工作。随滚动拆解 G0 等深线画布到 G3 厚玻璃浮层的每一级职责，数据始终以纯文本存放在本地。'
+              : 'Native window vibrancy paired with disciplined CSS optical glass. Watch G0 through G3 separate as you scroll, backed by plain-text local storage.'}
           </p>
         </motion.div>
 
@@ -296,9 +286,9 @@ export function ExplodedGlassLayers({ copy, lang }: { copy: SiteCopy; lang: Lang
             <div className="site-segmented relative flex flex-wrap items-center gap-1 text-[13px] font-medium">
               {(
                 [
-                  { id: 'glass', icon: Sparkle, zh: '双态玻璃对比帘', en: 'Obsidian vs Porcelain' },
-                  { id: 'local', icon: FolderOpen, zh: '100% 本地明文目录', en: 'Plain-Text Folder' },
-                  { id: 'git', icon: GitBranch, zh: 'Git LWW 无损自愈', en: 'Git LWW Merge' },
+                  { id: 'glass', icon: Sparkle, zh: '深海石墨 ⇄ 海图白对比', en: 'Deep Sea Slate vs Chart White' },
+                  { id: 'local', icon: FolderOpen, zh: '本地明文目录', en: 'Plain-Text Folder' },
+                  { id: 'git', icon: GitBranch, zh: 'Git LWW 无损合并', en: 'Git LWW Merge' },
                 ] as const
               ).map((tab) => {
                 const Icon = tab.icon;
@@ -417,7 +407,7 @@ export function ExplodedGlassLayers({ copy, lang }: { copy: SiteCopy; lang: Lang
                   >
                     <img
                       src={porcelainSrc}
-                      alt="Anchor Porcelain Glass light studio surface"
+                      alt="Anchor Chart White light surface"
                       draggable={false}
                       className="pointer-events-none absolute inset-0 h-full w-full object-cover"
                     />
@@ -427,7 +417,7 @@ export function ExplodedGlassLayers({ copy, lang }: { copy: SiteCopy; lang: Lang
                     >
                       <img
                         src={obsidianSrc}
-                        alt="Anchor Obsidian Glass dark studio surface"
+                        alt="Anchor Deep Sea Slate dark surface"
                         draggable={false}
                         className="h-full w-full object-cover"
                       />

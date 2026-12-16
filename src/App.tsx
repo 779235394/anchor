@@ -1,7 +1,7 @@
 import { lazy, Suspense, useEffect, useState, type ReactNode } from 'react';
 import { AlertTriangle, X } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
-import type { ViewKey } from '@/domain/types';
+import { isAccentColor, type ViewKey } from '@/domain/types';
 import { flushRegisteredBeforeHooks, useWorkbenchStore } from '@/store/workbenchStore';
 import { Sidebar } from '@/components/Sidebar';
 import { PermissionPromptModal } from '@/components/PermissionPromptModal';
@@ -99,7 +99,7 @@ export function App() {
   const {
     ready,
     theme,
-    accent,
+    uiAccent,
     lang,
     view,
     warnings,
@@ -123,7 +123,7 @@ export function App() {
     useShallow((s) => ({
       ready: s.ready,
       theme: s.config.theme,
-      accent: s.config.accent,
+      uiAccent: s.config.uiAccent,
       lang: s.config.lang,
       view: s.view,
       warnings: s.warnings,
@@ -176,17 +176,57 @@ export function App() {
         resolved = mq.matches ? 'dark' : 'light';
       }
       root.dataset.theme = resolved;
-      root.dataset.accent = accent;
+      root.dataset.accent = uiAccent;
       root.lang = lang === 'en' ? 'en' : 'zh-CN';
     };
 
     apply();
     if (ready && !isWebsiteDemoMode()) {
-      saveBootVisualSnapshot({ theme, accent, lang });
+      saveBootVisualSnapshot({ theme, uiAccent, lang });
     }
     mq.addEventListener('change', apply);
     return () => mq.removeEventListener('change', apply);
-  }, [ready, theme, accent, lang]);
+  }, [ready, theme, uiAccent, lang]);
+
+  // 全局液态玻璃镜面指针跟随（rAF 节流，严格遵循系统减弱动态与减少透明度偏好）
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const motionMq = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const transMq = window.matchMedia('(prefers-reduced-transparency: reduce)');
+    let rafId = 0;
+    let pendingTarget: HTMLElement | null = null;
+    let pendingX = 0;
+    let pendingY = 0;
+
+    const onPointerMove = (e: PointerEvent) => {
+      if (motionMq.matches || transMq.matches) return;
+      const target = e.target as HTMLElement | null;
+      const lgEl = target?.closest('.ap-lg') as HTMLElement | null;
+      if (!lgEl) return;
+      pendingTarget = lgEl;
+      pendingX = e.clientX;
+      pendingY = e.clientY;
+      if (rafId) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        if (!pendingTarget) return;
+        const rect = pendingTarget.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+          const mx = (((pendingX - rect.left) / rect.width) * 100).toFixed(1);
+          const my = (((pendingY - rect.top) / rect.height) * 100).toFixed(1);
+          pendingTarget.style.setProperty('--mx', `${mx}%`);
+          pendingTarget.style.setProperty('--my', `${my}%`);
+        }
+        pendingTarget = null;
+      });
+    };
+
+    window.addEventListener('pointermove', onPointerMove, { passive: true });
+    return () => {
+      window.removeEventListener('pointermove', onPointerMove);
+      if (rafId) cancelAnimationFrame(rafId);
+    };
+  }, []);
 
   // 主工作台首帧提交完成后通知开场动画可以触发中心破界展开，避免揭幕瞬间露出空白壳
   useEffect(() => {
@@ -322,7 +362,7 @@ export function App() {
           type?: string;
           view?: ViewKey;
           theme?: 'dark' | 'light';
-          accent?: 'blue' | 'indigo' | 'teal' | 'graphite';
+          accent?: string;
           lang?: 'zh' | 'en';
           overlay?: 'quick-capture' | 'spotlight' | 'mobile' | 'none';
         };
@@ -339,10 +379,11 @@ export function App() {
             st.setActiveDocPath(demo.getDemoFlagshipDocPath(st.config.lang));
           }
         } else if (msg.type === 'ANCHOR_DEMO_SET_THEME') {
+          const nextAccent = isAccentColor(msg.accent) ? msg.accent : st.config.uiAccent;
           const nextCfg = {
             ...st.config,
             theme: msg.theme ?? st.config.theme,
-            accent: msg.accent ?? st.config.accent,
+            uiAccent: nextAccent,
           };
           demo.saveDemoConfig(nextCfg);
           useWorkbenchStore.setState({ config: nextCfg });
@@ -452,8 +493,7 @@ export function App() {
         data-tauri-drag-region="deep"
         className="h-full w-full flex items-center justify-center select-none"
         style={{
-          backgroundColor: 'var(--bg-canvas)',
-          backgroundImage: 'var(--bg-canvas-glow)',
+          backgroundColor: 'transparent',
         }}
       >
         {showSlowLoadingHint && (
@@ -475,24 +515,20 @@ export function App() {
       id="anchor-app-shell"
       className="h-full w-full flex overflow-hidden"
       style={{
-        backgroundColor: 'var(--bg-canvas)',
-        backgroundImage: 'var(--bg-canvas-glow)',
+        backgroundColor: 'transparent',
       }}
     >
       <Sidebar />
 
-      {/* Right Inset Floating Workspace Shell */}
-      <div className="flex-1 min-w-0 h-full flex flex-col overflow-hidden pr-2.5 pb-2.5">
-        {/* Seamless 10px Top Edge Drag Strip above the floating workspace shell */}
-        <div data-tauri-drag-region="deep" className="h-2.5 shrink-0" />
-
-        {/* Recovery warnings banner if any corrupted JSON fell back to snapshot */}
+      {/* 右侧贴边铺满主画布（深海 / 海图白等深线画布，左侧侧栏透出原生窗口材质） */}
+      <main className="relative flex-1 min-w-0 h-full flex flex-col overflow-hidden ap-contour-bg">
+        {/* 若损坏的分片自动从快照恢复，在顶部提示用户 */}
         {warnings.length > 0 && (
-          <div data-tauri-drag-region="deep" className="pb-2 space-y-2 shrink-0">
+          <div data-tauri-drag-region="deep" className="px-6 pt-3 pb-1 space-y-2 shrink-0 z-30">
             {warnings.map((w, i) => (
               <div
                 key={i}
-                className="px-3.5 py-2.5 rounded-[12px] flex items-center gap-2.5 text-[12.5px]"
+                className="px-3.5 py-2 rounded-[12px] flex items-center gap-2.5 text-[12.5px]"
                 style={{
                   background: 'var(--status-orange-soft)',
                   border: '1px solid color-mix(in srgb, var(--status-orange) 24%, transparent)',
@@ -513,12 +549,12 @@ export function App() {
           </div>
         )}
 
-        <main className="flex-1 min-h-0 overflow-hidden ap-workspace-shell">
+        <div className="flex-1 min-h-0 overflow-hidden">
           <Suspense fallback={<div className="h-full w-full" />}>
             {renderActiveView(view)}
           </Suspense>
-        </main>
-      </div>
+        </div>
+      </main>
 
       {commandPaletteOpen && (
         <Suspense fallback={null}>

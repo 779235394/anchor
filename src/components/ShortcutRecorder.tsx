@@ -156,7 +156,6 @@ export function ShortcutRecorder({
             border: recording
               ? '1.5px solid var(--accent)'
               : '1px solid var(--hairline)',
-            boxShadow: recording ? '0 0 0 3px var(--accent-soft)' : 'none',
           }}
         >
           <Keyboard className="w-4 h-4 shrink-0" />
@@ -167,7 +166,7 @@ export function ShortcutRecorder({
               {caps.map((cap, idx) => (
                 <kbd
                   key={`${cap}-${idx}`}
-                  className="ap-kbd px-2 py-0.5 text-[12px] font-semibold"
+                  className="ap-kbd ap-din px-2 py-0.5 text-[12px] font-semibold"
                   style={{
                     color: 'var(--text-1)',
                   }}

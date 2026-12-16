@@ -188,7 +188,7 @@ export function HeroCinema({ copy, lang, theme, primaryCtaLabel }: HeroCinemaPro
                   <span className="h-2.5 w-2.5 rounded-full bg-[#28c840]" />
                 </div>
                 <span className="min-w-0 truncate font-mono text-[11px]" style={{ color: 'var(--text-3)' }}>
-                  Anchor · Porcelain &amp; Obsidian Workbench
+                  Anchor · Deep Sea Liquid Glass
                 </span>
                 <a
                   href="#showcase"
@@ -205,8 +205,8 @@ export function HeroCinema({ copy, lang, theme, primaryCtaLabel }: HeroCinemaPro
                   src={desktopFrameSrc}
                   alt={
                     lang === 'zh'
-                      ? 'Anchor 真实桌面端白瓷与曜石玻璃主界面'
-                      : 'Anchor real desktop Porcelain and Obsidian Glass workbench'
+                      ? 'Anchor 真实桌面端深海与液态玻璃主界面'
+                      : 'Anchor real desktop Deep Sea Liquid Glass workspace'
                   }
                   className="h-full w-full object-cover object-top transition-opacity duration-300"
                 />

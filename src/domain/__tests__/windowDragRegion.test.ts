@@ -100,11 +100,14 @@ describe('Tauri window top-bar drag regions', () => {
   });
 
   it('provides a top-bar data-tauri-drag-region="deep" across every main view so the full top edge drags when focused', () => {
-    const views = [
+    const pageHeader = readSrc('components/PageHeader.tsx');
+    expect(pageHeader).toContain('data-tauri-drag-region="deep"');
+    expect(pageHeader).toContain('shrink-0');
+
+    const headerViews = [
       'views/TasksView.tsx',
       'views/KanbanView.tsx',
       'views/ScheduleView.tsx',
-      'views/KnowledgeView.tsx',
       'views/NotesView.tsx',
       'views/StickiesView.tsx',
       'views/ProjectsView.tsx',
@@ -112,15 +115,22 @@ describe('Tauri window top-bar drag regions', () => {
       'views/SettingsView.tsx',
     ];
 
-    for (const viewPath of views) {
+    for (const viewPath of headerViews) {
       const src = readSrc(viewPath);
-      expect(src, `${viewPath} must expose data-tauri-drag-region="deep" at its top bar`).toContain(
-        'data-tauri-drag-region="deep"',
+      expect(src, `${viewPath} must mount PageHeader for full-width top dragging`).toContain(
+        '<PageHeader',
       );
     }
+
+    const knowledge = readSrc('views/KnowledgeView.tsx');
+    expect(knowledge).toContain('data-tauri-drag-region="deep"');
   });
 
   it('keeps a non-scrolling top drag header on full-page scrollable views so dragging still works after scrolling', () => {
+    const pageHeader = readSrc('components/PageHeader.tsx');
+    expect(pageHeader).toMatch(/<header[^>]*data-tauri-drag-region="deep"/);
+    expect(pageHeader).toContain('absolute top-0 inset-x-0 z-20 shrink-0');
+
     for (const viewPath of [
       'views/NotesView.tsx',
       'views/StickiesView.tsx',
@@ -130,8 +140,8 @@ describe('Tauri window top-bar drag regions', () => {
       const src = readSrc(viewPath);
       expect(
         src,
-        `${viewPath} must keep a shrink-0 top drag header above its scroll container`,
-      ).toMatch(/<(?:header|div)[^>]*data-tauri-drag-region="deep"[^>]*shrink-0[^>]*>/);
+        `${viewPath} must render a floating PageHeader above its scroll container`,
+      ).toMatch(/<PageHeader[\s\S]{0,120}\bfloating\b/);
     }
   });
 });

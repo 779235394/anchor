@@ -59,7 +59,7 @@ export function invalidateClipboardAssetUrl(relPath: string): void {
 
 export interface ClipboardPrefsEvent {
   theme: ThemeMode;
-  accent: AccentColor;
+  uiAccent: AccentColor;
   lang: Lang;
   screenshotTranslateTargetLang?: TranslationTargetPref | null;
 }

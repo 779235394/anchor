@@ -427,6 +427,36 @@ mod macos_capture {
         ) -> bool;
     }
 
+    extern "C" {
+        static _dispatch_main_q: c_void;
+        fn dispatch_async_f(
+            queue: *const c_void,
+            context: *mut c_void,
+            work: extern "C" fn(*mut c_void),
+        );
+    }
+
+    /// 通过 macOS GCD 主队列（运行于 kCFRunLoopCommonModes）异步投递至主线程，
+    /// 避免原生下拉菜单进入 NSEventTrackingRunLoopMode 时阻塞 Tauri run_on_main_thread 回调。
+    pub fn dispatch_to_main_common_modes<F>(work: F)
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        extern "C" fn trampoline(ctx: *mut c_void) {
+            if ctx.is_null() {
+                return;
+            }
+            let boxed = unsafe { Box::from_raw(ctx as *mut Box<dyn FnOnce() + Send>) };
+            boxed();
+        }
+        let payload: Box<Box<dyn FnOnce() + Send>> = Box::new(Box::new(work));
+        let raw_ctx = Box::into_raw(payload) as *mut c_void;
+        unsafe {
+            let main_q = (&raw const _dispatch_main_q) as *const c_void;
+            dispatch_async_f(main_q, raw_ctx, trampoline);
+        }
+    }
+
     unsafe fn cf_dict_i32(dict: *const c_void, key: &NSString) -> Option<i32> {
         let key_ptr = (key as *const NSString).cast::<c_void>();
         let val = CFDictionaryGetValue(dict, key_ptr);
@@ -625,6 +655,15 @@ mod macos_capture {
         NSRect::new(NSPoint::new(x, appkit_y), NSSize::new(w, h))
     }
 
+    /// 构造跨全屏与 Split View 分屏 Space 的完整集合行为（补齐 macOS 13+ CanJoinAllApplications 位 1 << 18）
+    fn fullscreen_panel_collection_behavior() -> NSWindowCollectionBehavior {
+        NSWindowCollectionBehavior::CanJoinAllSpaces
+            | NSWindowCollectionBehavior::FullScreenAuxiliary
+            | NSWindowCollectionBehavior::Stationary
+            | NSWindowCollectionBehavior::IgnoresCycle
+            | NSWindowCollectionBehavior::from_bits_retain(1 << 18)
+    }
+
     fn apply_overlay_panel_style(panel: &PanelHandle<tauri::Wry>) {
         panel.set_floating_panel(true);
         panel.set_hides_on_deactivate(false);
@@ -642,12 +681,7 @@ mod macos_capture {
         // ScreenSaver level (1000) floats above menu bar, Dock, and native fullscreen Spaces
         // so the user can freely capture any region on the screen.
         panel.set_level(PanelLevel::ScreenSaver.value());
-        panel.set_collection_behavior(
-            NSWindowCollectionBehavior::CanJoinAllSpaces
-                | NSWindowCollectionBehavior::FullScreenAuxiliary
-                | NSWindowCollectionBehavior::Stationary
-                | NSWindowCollectionBehavior::IgnoresCycle,
-        );
+        panel.set_collection_behavior(fullscreen_panel_collection_behavior());
     }
 
     fn set_panel_frame_if_changed(panel: &PanelHandle<tauri::Wry>, rect: NSRect) {
@@ -695,11 +729,20 @@ mod macos_capture {
             Err(_) => win.to_panel::<ScreenshotOverlayPanel>().ok(),
         };
         if let Some(panel) = panel {
+            // F-046 根治：两阶段重刷 collectionBehavior（先剥离 Stationary 再重设完整掩码），
+            // 强制 macOS WindowServer 重新将该 NSPanel 绑定至当前活跃原生全屏 / Split View Space。
+            panel.set_collection_behavior(
+                NSWindowCollectionBehavior::CanJoinAllSpaces
+                    | NSWindowCollectionBehavior::FullScreenAuxiliary
+                    | NSWindowCollectionBehavior::IgnoresCycle
+                    | NSWindowCollectionBehavior::from_bits_retain(1 << 18),
+            );
             apply_overlay_panel_style(&panel);
             if let Some(mtm) = MainThreadMarker::new() {
                 let rect = cg_rect_to_appkit(mtm, x, y, w, h);
                 set_panel_frame_if_changed(&panel, rect);
             }
+            panel.order_front_regardless();
             panel.show_and_make_key();
         } else {
             let _ = win.show();
@@ -731,12 +774,7 @@ mod macos_capture {
             .setAnimationBehavior(NSWindowAnimationBehavior::None);
         let _ = panel.add_style_mask(NSWindowStyleMask::NonactivatingPanel);
         panel.set_level(PanelLevel::Status.value());
-        panel.set_collection_behavior(
-            NSWindowCollectionBehavior::CanJoinAllSpaces
-                | NSWindowCollectionBehavior::FullScreenAuxiliary
-                | NSWindowCollectionBehavior::Stationary
-                | NSWindowCollectionBehavior::IgnoresCycle,
-        );
+        panel.set_collection_behavior(fullscreen_panel_collection_behavior());
     }
 
     pub fn show_pin_on_main(
@@ -1064,6 +1102,56 @@ fn monitor_geometry(mon: &Monitor, phys_w: u32, phys_h: u32) -> ScreenshotMonito
 static SCREENSHOT_OVERLAY_WINDOW_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
     std::sync::OnceLock::new();
 
+/// 记录显示器拓扑变更发生时截图遮罩是否处于活跃状态（待会话收起后安全延迟重建，F-046）
+#[cfg(target_os = "macos")]
+static PENDING_OVERLAY_REBUILD_AFTER_HIDE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// 当 macOS 显示器插拔 / 合盖切屏 / 分辨率变更后，安全销毁处于闲置隐藏态的预热截图面板并按开关重建（F-046）
+#[cfg(target_os = "macos")]
+pub fn handle_macos_screen_change_for_overlay(app: &AppHandle, should_reprewarm: bool) {
+    let has_active_session = app
+        .try_state::<Arc<ScreenshotRuntime>>()
+        .and_then(|rt| rt.active_capture.lock().ok().map(|g| g.is_some()))
+        .unwrap_or(false);
+    if has_active_session {
+        PENDING_OVERLAY_REBUILD_AFTER_HIDE.store(true, std::sync::atomic::Ordering::Release);
+        crate::hotkey_diag::log_event("SCREEN_REBUILD_DEFERRED", "overlay=active_session");
+        return;
+    }
+
+    let app_c = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        use tauri_nspanel::ManagerExt;
+        let visible_now = if let Ok(panel) = app_c.get_webview_panel(SCREENSHOT_OVERLAY_LABEL) {
+            panel.is_visible()
+        } else if let Some(win) = app_c.get_webview_window(SCREENSHOT_OVERLAY_LABEL) {
+            win.is_visible().unwrap_or(false)
+        } else {
+            false
+        };
+        if visible_now {
+            PENDING_OVERLAY_REBUILD_AFTER_HIDE.store(true, std::sync::atomic::Ordering::Release);
+            crate::hotkey_diag::log_event("SCREEN_REBUILD_DEFERRED", "overlay=visible");
+            return;
+        }
+        if app_c.get_webview_window(SCREENSHOT_OVERLAY_LABEL).is_some() {
+            macos_capture::destroy_pin_panel_on_main(&app_c, SCREENSHOT_OVERLAY_LABEL);
+            crate::hotkey_diag::log_event("SCREEN_REBUILD_DESTROYED", "window=screenshot-overlay");
+        }
+        if should_reprewarm {
+            let app_bg = app_c.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                let _ = tauri::async_runtime::spawn_blocking(move || {
+                    let _ = ensure_screenshot_overlay_window(&app_bg);
+                })
+                .await;
+            });
+        }
+    });
+}
+
 /// Pre-warms the hidden fullscreen screenshot overlay window on startup so triggering
 /// screenshot later has zero WebView cold-start flicker or viewport-resize zoom jump.
 pub fn ensure_screenshot_overlay_window(app: &AppHandle) -> Result<tauri::WebviewWindow, String> {
@@ -1158,7 +1246,8 @@ pub fn reveal_screenshot_overlay(app: &AppHandle, session_id: &str) -> Result<()
             session.logical_width,
             session.logical_height,
         );
-        let _ = app.run_on_main_thread(move || {
+        // 通过 GCD 主队列（kCFRunLoopCommonModes）立即揭幕，防止被原生菜单事件追踪循环阻塞
+        macos_capture::dispatch_to_main_common_modes(move || {
             macos_capture::reveal_overlay_on_main(&app_c, &win_c, x, y, w, h);
         });
     }
@@ -1267,7 +1356,7 @@ pub fn start_screenshot_blocking(
             session.logical_width,
             session.logical_height,
         );
-        let _ = app.run_on_main_thread(move || {
+        macos_capture::dispatch_to_main_common_modes(move || {
             macos_capture::prepare_overlay_hidden_on_main(&app_c, &win_c, x, y, w, h);
             let _ = tx.send(());
         });
@@ -1310,7 +1399,7 @@ pub fn hide_screenshot_overlay(app: &AppHandle, clear_capture: bool) {
     #[cfg(target_os = "macos")]
     {
         let app_c = app.clone();
-        let _ = app.run_on_main_thread(move || {
+        macos_capture::dispatch_to_main_common_modes(move || {
             macos_capture::hide_overlay_on_main(&app_c);
         });
     }
@@ -1322,6 +1411,18 @@ pub fn hide_screenshot_overlay(app: &AppHandle, clear_capture: bool) {
     }
     if clear_capture {
         let _ = app.emit_to(SCREENSHOT_OVERLAY_LABEL, "screenshot://cleared", ());
+        #[cfg(target_os = "macos")]
+        if PENDING_OVERLAY_REBUILD_AFTER_HIDE.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            let app_rebuild = app.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                let should_reprewarm = app_rebuild
+                    .try_state::<crate::AppRuntime>()
+                    .and_then(|rt| rt.config.lock().ok().map(|c| c.screenshot_enabled))
+                    .unwrap_or(false);
+                handle_macos_screen_change_for_overlay(&app_rebuild, should_reprewarm);
+            });
+        }
     }
 }
 

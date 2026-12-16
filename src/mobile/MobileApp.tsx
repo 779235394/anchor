@@ -73,7 +73,7 @@ export function MobileApp() {
   const [phase, setPhase] = useState<AuthPhase>('checking');
   const [authError, setAuthError] = useState<string>('');
   const [lang, setLang] = useState<Lang>(() => detectInitialMobileLang());
-  const [accent, setAccent] = useState<AccentColor>('blue');
+  const [accent, setAccent] = useState<AccentColor>('brass');
   const [themePref, setThemePref] = useState<'system' | 'light' | 'dark'>('system');
   const [resolvedTheme, setResolvedTheme] = useState<'light' | 'dark'>(() =>
     typeof window !== 'undefined' && window.matchMedia('(prefers-color-scheme: dark)').matches
@@ -161,8 +161,8 @@ export function MobileApp() {
       langRef.current = prefs.lang;
       zhRef.current = prefs.lang !== 'en';
     }
-    if (prefs.accent) {
-      setAccent(prefs.accent);
+    if (prefs.uiAccent) {
+      setAccent(prefs.uiAccent);
     }
     if (prefs.theme === 'system' || prefs.theme === 'light' || prefs.theme === 'dark') {
       if (lastDesktopThemeRef.current === null || lastDesktopThemeRef.current !== prefs.theme) {
@@ -722,10 +722,9 @@ export function MobileApp() {
   if (phase === 'checking') {
     return (
       <div
-        className="h-full w-full flex flex-col items-center justify-center gap-3 p-6"
+        className="h-full w-full flex flex-col items-center justify-center gap-3 p-6 ap-contour-bg"
         style={{
           backgroundColor: 'var(--bg-canvas)',
-          backgroundImage: 'var(--bg-canvas-glow)',
           color: 'var(--text-2)',
         }}
       >
@@ -738,19 +737,18 @@ export function MobileApp() {
   if (phase === 'unauthenticated') {
     return (
       <div
-        className="h-full w-full flex items-center justify-center p-6"
+        className="h-full w-full flex items-center justify-center p-6 ap-contour-bg"
         style={{
           backgroundColor: 'var(--bg-canvas)',
-          backgroundImage: 'var(--bg-canvas-glow)',
         }}
       >
-        <div className="w-full max-w-[360px] rounded-[16px] p-6 text-center space-y-4 ap-glass-modal">
+        <div className="w-full max-w-[360px] rounded-[18px] p-6 text-center space-y-4 ap-lg ap-lg-thick">
           <div className="flex justify-center">
             <img
               src={`${import.meta.env.BASE_URL}app-icon.png`}
               alt="Anchor"
               className="w-14 h-14 rounded-[14px]"
-              style={{ boxShadow: '0 4px 14px color-mix(in srgb, var(--accent) 26%, transparent)' }}
+              style={{ border: '1px solid var(--hairline-soft)' }}
             />
           </div>
           <div className="space-y-1.5">
@@ -787,18 +785,18 @@ export function MobileApp() {
   ];
 
   const currentTabTitle = tabItems.find((i) => i.key === tab)?.label || 'Anchor';
+  const activeTabIndex = Math.max(0, tabItems.findIndex((i) => i.key === tab));
 
   return (
     <div
-      className="h-full w-full flex flex-col overflow-hidden"
+      className="h-full w-full flex flex-col overflow-hidden relative ap-contour-bg"
       style={{
         backgroundColor: 'var(--bg-canvas)',
-        backgroundImage: 'var(--bg-canvas-glow)',
       }}
     >
-      {/* Top App Header (Frosted Glass Bar) */}
+      {/* Top App Header (G1 Frosted Glass Bar) */}
       <header
-        className="px-4 pb-2.5 flex items-center justify-between gap-2 shrink-0 m-safe-header-top m-glass-bar"
+        className="px-4 pb-2.5 flex items-center justify-between gap-2 shrink-0 m-safe-header-top m-glass-bar relative z-20"
         style={{
           borderBottom: '1px solid var(--hairline-soft)',
         }}
@@ -824,11 +822,11 @@ export function MobileApp() {
           />
         </div>
 
-        <div className="flex items-center gap-1 shrink-0">
+        <div className="flex items-center gap-0.5 shrink-0">
           <button
             type="button"
             onClick={() => setSearchOpen(true)}
-            className="p-2 rounded-[9px]"
+            className="w-10 h-10 rounded-[10px] inline-flex items-center justify-center"
             style={{ color: 'var(--text-2)' }}
             aria-label={zh ? '全局搜索' : 'Global Search'}
           >
@@ -837,7 +835,7 @@ export function MobileApp() {
           <button
             type="button"
             onClick={() => void loadBootstrap(false)}
-            className="p-2 rounded-[9px]"
+            className="w-10 h-10 rounded-[10px] inline-flex items-center justify-center"
             style={{ color: 'var(--text-2)' }}
             aria-label={zh ? '刷新数据' : 'Refresh'}
           >
@@ -846,7 +844,7 @@ export function MobileApp() {
           <button
             type="button"
             onClick={toggleTheme}
-            className="p-2 rounded-[9px]"
+            className="w-10 h-10 rounded-[10px] inline-flex items-center justify-center"
             style={{ color: 'var(--text-2)' }}
             aria-label={zh ? '切换深浅色主题' : 'Toggle Theme'}
           >
@@ -859,7 +857,7 @@ export function MobileApp() {
           <button
             type="button"
             onClick={() => void handleLogout()}
-            className="p-2 rounded-[9px]"
+            className="w-10 h-10 rounded-[10px] inline-flex items-center justify-center"
             style={{ color: 'var(--text-3)' }}
             aria-label={zh ? '退出连接' : 'Disconnect'}
           >
@@ -993,34 +991,42 @@ export function MobileApp() {
         )}
       </main>
 
-      {/* Bottom 5-Tab Bar (Frosted Glass Navigation) */}
+      {/* Bottom 5-Tab Bar (Floating Liquid Glass Capsule with Spring Lens) */}
       <nav
-        className="grid grid-cols-5 px-1.5 pt-1.5 shrink-0 m-safe-nav-bottom m-glass-bar"
-        style={{
-          borderTop: '1px solid var(--hairline-soft)',
-        }}
+        aria-label={zh ? '主导航' : 'Primary Navigation'}
+        className="m-floating-tabbar ap-lg ap-lg-thick"
       >
-        {tabItems.map((item) => {
-          const active = tab === item.key;
-          const Icon = item.icon;
-          return (
-            <button
-              key={item.key}
-              type="button"
-              onClick={() => void handleSwitchTab(item.key)}
-              className="flex flex-col items-center justify-center gap-0.5 py-1 rounded-[10px] ap-ease"
-              style={{
-                background: active ? 'var(--accent-soft)' : 'transparent',
-                color: active ? 'var(--accent)' : 'var(--text-3)',
-              }}
-            >
-              <Icon className="w-[20px] h-[20px]" strokeWidth={active ? 2.3 : 1.8} />
-              <span className={`text-[10.5px] ${active ? 'font-semibold' : 'font-medium'}`}>
-                {item.label}
-              </span>
-            </button>
-          );
-        })}
+        <div className="relative grid grid-cols-5">
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute top-0 bottom-0 left-0 rounded-[19px] ap-lg ap-lg-lens"
+            style={{
+              width: '20%',
+              transform: `translate3d(${activeTabIndex * 100}%, 0, 0)`,
+              transition: 'transform 420ms var(--spring)',
+            }}
+          />
+          {tabItems.map((item) => {
+            const active = tab === item.key;
+            const Icon = item.icon;
+            return (
+              <button
+                key={item.key}
+                type="button"
+                onClick={() => void handleSwitchTab(item.key)}
+                className="relative z-10 flex flex-col items-center justify-center gap-0.5 min-h-[48px] rounded-[19px] transition-colors duration-200"
+                style={{
+                  color: active ? 'var(--accent)' : 'var(--text-3)',
+                }}
+              >
+                <Icon className="w-[19px] h-[19px]" strokeWidth={active ? 2.25 : 1.75} />
+                <span className={`text-[10.5px] leading-none ${active ? 'font-semibold' : 'font-medium'}`}>
+                  {item.label}
+                </span>
+              </button>
+            );
+          })}
+        </div>
       </nav>
 
       {/* Shared Task Editor Drawer */}
@@ -1101,15 +1107,14 @@ export function MobileApp() {
         onResolve={resolveConfirm}
       />
 
-      {/* Toast */}
+      {/* Toast（实色高对比反色条，不叠玻璃） */}
       {toast && (
         <div
-          className="fixed top-14 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-full text-[13px] font-medium pointer-events-none max-w-[88vw] truncate"
+          className="fixed top-16 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-[12px] text-[13px] font-medium pointer-events-none max-w-[88vw] truncate"
           style={{
             background: toast.tone === 'err' ? 'var(--status-red)' : 'var(--toast-bg)',
             color: toast.tone === 'err' ? '#ffffff' : 'var(--toast-fg)',
-            boxShadow: 'var(--shadow-float)',
-            backdropFilter: 'var(--glass-blur-md)',
+            boxShadow: 'var(--shadow-md)',
           }}
         >
           {toast.text}

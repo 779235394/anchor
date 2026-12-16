@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { AlertTriangle, BookOpen, Check, FolderPlus, X } from 'lucide-react';
 import type { Note } from '@/domain/types';
 import {
@@ -15,6 +16,7 @@ import { getDict } from '@/i18n';
 import { storageApi } from '@/services/storage';
 import { useWorkbenchStore } from '@/store/workbenchStore';
 import { isImeComposing, useDialogA11y } from '@/hooks/useDialogA11y';
+import { GlassSelect } from '@/components/GlassSelect';
 
 interface ConsolidateNotesModalProps {
   notes: Note[] | null;
@@ -147,7 +149,7 @@ export function ConsolidateNotesModal({
     }
   };
 
-  return (
+  return createPortal(
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-4"
       style={{ background: 'var(--backdrop-mask)' }}
@@ -156,7 +158,8 @@ export function ConsolidateNotesModal({
       <div
         role="dialog"
         aria-modal="true"
-        className="w-full max-w-[500px] rounded-[16px] p-6 space-y-4 ap-glass-modal"
+        className="w-full max-w-[500px] rounded-[18px] p-6 space-y-4 ap-lg ap-lg-thick"
+        style={{ boxShadow: 'var(--shadow-modal)' }}
         onClick={(e) => e.stopPropagation()}
         onKeyDown={(e) => {
           if (isImeComposing(e)) return;
@@ -233,18 +236,17 @@ export function ConsolidateNotesModal({
               {t.noteConsolidateNewDir}
             </button>
           </div>
-          <select
+          <GlassSelect
             value={targetDir}
-            onChange={(e) => setTargetDir(e.target.value)}
-            className="ap-input w-full py-2 text-[13px]"
-          >
-            <option value="">/ ({t.kbRootDir})</option>
-            {folderPaths.map((dir) => (
-              <option key={dir} value={dir}>
-                /{dir}
-              </option>
-            ))}
-          </select>
+            onChange={setTargetDir}
+            ariaLabel={t.noteConsolidateTargetDir}
+            size="md"
+            className="w-full"
+            options={[
+              { value: '', label: `/ (${t.kbRootDir})` },
+              ...folderPaths.map((dir) => ({ value: dir, label: `/${dir}` })),
+            ]}
+          />
 
           {creatingDir && (
             <div className="flex items-center gap-1.5 pt-1">
@@ -280,27 +282,33 @@ export function ConsolidateNotesModal({
               <label className="text-[12px] font-medium" style={{ color: 'var(--text-2)' }}>
                 {t.noteConsolidateOrder}
               </label>
-              <select
+              <GlassSelect
                 value={order}
-                onChange={(e) => setOrder(e.target.value as ConsolidateNotesOrder)}
-                className="ap-input w-full py-1.5 text-[12.5px]"
-              >
-                <option value="asc">{t.noteConsolidateOrderAsc}</option>
-                <option value="desc">{t.noteConsolidateOrderDesc}</option>
-              </select>
+                onChange={(nextVal) => setOrder(nextVal as ConsolidateNotesOrder)}
+                ariaLabel={t.noteConsolidateOrder}
+                size="sm"
+                className="w-full"
+                options={[
+                  { value: 'asc', label: t.noteConsolidateOrderAsc },
+                  { value: 'desc', label: t.noteConsolidateOrderDesc },
+                ]}
+              />
             </div>
             <div className="space-y-1.5">
               <label className="text-[12px] font-medium" style={{ color: 'var(--text-2)' }}>
                 {t.noteConsolidateStyle}
               </label>
-              <select
+              <GlassSelect
                 value={style}
-                onChange={(e) => setStyle(e.target.value as ConsolidateNotesStyle)}
-                className="ap-input w-full py-1.5 text-[12.5px]"
-              >
-                <option value="dated_sections">{t.noteConsolidateStyleDated}</option>
-                <option value="compact_divider">{t.noteConsolidateStyleCompact}</option>
-              </select>
+                onChange={(nextVal) => setStyle(nextVal as ConsolidateNotesStyle)}
+                ariaLabel={t.noteConsolidateStyle}
+                size="sm"
+                className="w-full"
+                options={[
+                  { value: 'dated_sections', label: t.noteConsolidateStyleDated },
+                  { value: 'compact_divider', label: t.noteConsolidateStyleCompact },
+                ]}
+              />
             </div>
           </div>
         )}
@@ -359,6 +367,7 @@ export function ConsolidateNotesModal({
           </button>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

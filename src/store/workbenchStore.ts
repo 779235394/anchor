@@ -176,9 +176,10 @@ interface SavedKnowledgePrefs {
   sourceToolbarCollapsed: boolean;
 }
 
-const KB_PREFS_STORAGE_KEY = 'anchor_kb_prefs_v1';
+const KB_PREFS_STORAGE_KEY = 'anchor_kb_prefs_v2';
+const LEGACY_KB_PREFS_STORAGE_KEY = 'anchor_kb_prefs_v1';
 
-/** 读取本地持久化的知识库写作视图与大纲偏好（兼容旧版 `anchor_kb_toc_floating_v1` 键） */
+/** 读取本地持久化的知识库写作视图与大纲偏好（v1.5.0 启用新键并清理旧版缓存，确保顶部标签栏默认打开） */
 function readSavedKnowledgePrefs(): SavedKnowledgePrefs {
   const defaults: SavedKnowledgePrefs = {
     tocFloating: false,
@@ -191,14 +192,9 @@ function readSavedKnowledgePrefs(): SavedKnowledgePrefs {
     sourceToolbarCollapsed: false,
   };
   try {
-    const legacyFloating = localStorage.getItem('anchor_kb_toc_floating_v1');
-    if (legacyFloating === '1') {
-      defaults.tocFloating = true;
-    }
-    const legacySourceCollapsed = localStorage.getItem('anchor_kb_source_toolbar_collapsed_v1');
-    if (legacySourceCollapsed === '1') {
-      defaults.sourceToolbarCollapsed = true;
-    }
+    localStorage.removeItem(LEGACY_KB_PREFS_STORAGE_KEY);
+    localStorage.removeItem('anchor_kb_toc_floating_v1');
+    localStorage.removeItem('anchor_kb_source_toolbar_collapsed_v1');
     const raw = localStorage.getItem(KB_PREFS_STORAGE_KEY);
     if (!raw) return defaults;
     const parsed = JSON.parse(raw) as Partial<SavedKnowledgePrefs>;
@@ -822,7 +818,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
       gitDataDir: '',
       dataDir: '',
       theme: 'system',
-      accent: 'blue',
+      uiAccent: 'brass',
       lang: 'zh',
       closeToTray: true,
       quickCaptureEnabled: true,

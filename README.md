@@ -1,14 +1,14 @@
 <div align="center">
   <img src="public/app-icon.png" width="96" height="96" alt="Anchor Icon" />
   <h1>Anchor · 锚点</h1>
-  <p><strong>锚定每天最重要的一件事 — 本地优先的跨平台个人深度工作台</strong></p>
-  <p>Local-first personal desktop workbench for tasks, Kanban flow, lunar scheduling, full-featured Markdown &amp; PDF knowledge base, global quick capture, floating sticky notes, top clothesline clipboard history, instant smart screenshot with offline OCR &amp; translation, multi-range reviews, Git sync &amp; QR mobile companion</p>
+  <p><strong>锚定每天最重要的一件事 — 本地优先的跨平台个人工作台</strong></p>
+  <p>Local-first personal desktop workspace built with Deep Sea &amp; Liquid Glass design: Today Gauge tasks, Kanban flow, lunar schedule, Chartroom Markdown &amp; PDF knowledge base, quick capture, floating stickies, clothesline clipboard, screenshot OCR &amp; translation, Ship Log reviews, Git sync &amp; QR mobile companion.</p>
   <p>
-    <a href="https://779235394.github.io/anchor/"><img src="https://img.shields.io/badge/Official%20Website-779235394.github.io%2Fanchor-0A84FF?style=flat-square" alt="Official Website" /></a>
-    <img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Windows-1D1D1F?style=flat-square" alt="Platform" />
-    <img src="https://img.shields.io/badge/Built%20with-Tauri%202%20%2B%20React%2019%20%2B%20Rust-0D9488?style=flat-square" alt="Stack" />
-    <img src="https://img.shields.io/badge/Sync-Local%20Plaintext%20%2B%20Git-34C759?style=flat-square" alt="Local First + Git Sync" />
-    <img src="https://img.shields.io/badge/License-All%20Rights%20Reserved-6E6E73?style=flat-square" alt="All Rights Reserved" />
+    <a href="https://779235394.github.io/anchor/"><img src="https://img.shields.io/badge/Official%20Website-779235394.github.io%2Fanchor-9B6A1A?style=flat-square" alt="Official Website" /></a>
+    <img src="https://img.shields.io/badge/Platform-macOS%20%7C%20Windows-12181C?style=flat-square" alt="Platform" />
+    <img src="https://img.shields.io/badge/Built%20with-Tauri%202%20%2B%20React%2019%20%2B%20Rust-246F78?style=flat-square" alt="Stack" />
+    <img src="https://img.shields.io/badge/Sync-Local%20Plaintext%20%2B%20Git-2B7A53?style=flat-square" alt="Local First + Git Sync" />
+    <img src="https://img.shields.io/badge/License-All%20Rights%20Reserved-42515A?style=flat-square" alt="All Rights Reserved" />
   </p>
   <p>
     <strong><a href="https://779235394.github.io/anchor/">🌐 访问产品官网（交互动画演示 &amp; 自动识别平台下载）</a></strong>
@@ -23,38 +23,39 @@
 
 ## 产品简介
 
-**Anchor（锚点）** 是一款采用 **Porcelain & Obsidian Glass（白瓷 · 曜石玻璃）** 视觉体系打造的跨平台（macOS & Windows）**本地优先个人桌面工作台**。它摒弃云端平台锁定、强制登录与繁杂打扰，围绕个人深度推进的完整闭环——**待办列表、四列任务看板、农历日程排期、项目看板、专业级本地 Markdown & PDF 知识库、灵感速记、独立置顶桌面便签、顶部悬链剪贴板历史、瞬时智能截图/贴图与离线 OCR 翻译、多维复盘、全局自定义快捷键悬浮小窗与手机扫码跨网协作**——提供极简、克制、零延迟的原生桌面体验。
+**Anchor（锚点）** 是一款采用 **Deep Sea Liquid Glass（深海 · 液态玻璃）** 设计语言的跨平台（macOS & Windows）**本地优先个人工作台**。数据以纯文本 JSON 与 Markdown 保存在你的电脑上，不绑定云端账号。围绕日常推进的完整链路——**待办列表、四列任务看板、农历日程排期、项目看板、「海图室」本地 Markdown & PDF 知识库、灵感速记、独立置顶桌面便签、顶部悬链剪贴板历史、窗口截图与离线 OCR 翻译、「航海日志」多维复盘、全局快捷键悬浮小窗与手机扫码协作**——提供克制、清晰的原生桌面体验。
 
 > 产品官网与实时交互演示：**[https://779235394.github.io/anchor/](https://779235394.github.io/anchor/)**
 
 ## 核心特性
 
-- **专业级本地 Markdown & PDF 知识库（`v1.4.0` 重磅升级）**：
-  - **纯明文零锁定 + `.pdf` 收纳预览**：以真实操作系统目录、标准 `.md` 与 `.pdf` 文件存放在 `<dataDir>/docs/`（兼容 VS Code / Typora 热重载）；支持 `.pdf` 导入/拖入、按需懒加载滚页预览（视口虚拟化 + 离线中文 `CMap`），并可在 Markdown 中通过 `Cmd/Ctrl+K`、`[[` 或 `[文字](` 模糊检索文件名引用 `.pdf` 点击直达；
-  - **双态专业编辑引擎**：所见即所得（`TipTap`）与 `CodeMirror 6` 源码/实时分屏预览毫秒互切（`Cmd/Ctrl+/`），配备 `lowlight` 双主题代码高亮卡片、按需懒加载 `KaTeX` 数学公式与 `Mermaid` 矢量图表，完整支持五色提示块（`> [!NOTE]` 等）、属性头、折叠块、脚注、上下标、键帽与 `[TOC]`；
-  - **高心流写作体验**：严格对齐 **Typora 原生默认快捷键**（免疫中文输入法，附 `Cmd/Ctrl+Shift+?` 速查浮窗与 `Cmd/Ctrl+Shift+P` 知识库命令面板），配备 `/` 分类斜杠菜单、划词格式气泡、段落拖拽块手柄、语境右键菜单、`6×6` 表格网格与按列排序、图片缩放/图注/外链转存/离线 `OCR` 提字、智能网页富文本粘贴清洗、编辑态章节折叠与 `_templates/` 动态变量模板库；
-  - **多文档工作区与出版级导出**：支持顶部多标签栏（前进/后退/撤销关闭）、`查看 / 编辑 / 预览` + `双文档对照` 三栏并存、双形态智能大纲（常驻轨道 ⇄ 悬浮迷你横杠）、全模式查找替换、文档间锚点跳转与重命名自动修链、一键排版美化、全格式导出（矢量 A4 `PDF` / 自包含 `.html` / 白瓷曜石高清长图 / 富文本复制）及单篇本地历史快照 `Diff` 恢复。
-- **Porcelain & Obsidian Glass 全端玻璃美学与冷启动体验**：
-  - 纯 WebView L0–L4 五级景深体系，浅色「白瓷玻璃」与深色「曜石玻璃」双态一致，支持 4 档强调色（蓝 / 靛 / 青 / 石墨）、中英双语实时跨窗同步与多窗口三级按需拆包极速启动，主窗口冷启动呈现「星盘引力融合」中心绽放开场过渡（暗色首帧零闪白，设置页可开关与重播）。
-- **瞬时智能区域截图、离线 OCR 划选翻译 & 屏幕贴图（`⌥⇧A`）**：
-  - 零编码原始 RGBA 毫秒级静默冻结当前光标屏，内置 **App 窗口级智能悬停预选**、8× 像素放大镜取色、5 项高分标注（含可二次编辑中文文字与重做栈）与**原生锁等比跨全屏屏幕贴图**；
-  - 内置双端原生离线 **OCR 原位划选提字**（macOS Vision / Windows WinRT）与**单语言包离线原位覆盖翻译**（macOS 原生 Translation / 跨端 Mozilla Bergamot WASM），断网也能即截即译。
-- **顶部「自然悬链衣夹」系统级剪贴板历史（`⌥V`）**：
-  - 后台记录全系统纯文本（自动识别 URL 与 HEX/RGB 色值）与无损 PNG 图片，**自动跳过文件复制与密码管理器隐私标记**，缓存物理隔离于系统缓存目录（绝不污染工作区与 Git）；
-  - 全透明顶部弧形悬链衣夹浮窗，支持**卡片原地自定义命名与实时秒搜**（图片与文本通用）、暖金衣夹永久收藏豁免、窗内等比快速预览、点击/`⌘1~9` 自动回焦粘贴及任意历史图片一键置顶贴图。
+- **深海 · 液态玻璃全端视觉体系（`v1.5.0` 全面换代）**：
+  - 采用「海图白（`#E9F0F1`）」与「深海石墨（`#12181C`）」双主题及 G0 等深线画布、G1 原生透光窗口玻璃、G2 滑动镜头控件与 G3 厚玻璃浮层四级材质；支持黄铜领衔的 5 档航海强调色（黄铜 / 深海蓝 / 海图青 / 航标绿 / 石墨）与 DIN 数字排版；
+  - 主窗口动态建窗按平台挂载原生材质（macOS `Sidebar`、Windows 11 `Mica`、Windows 10 与浏览器沙箱自动回落清晰实色表面），支持 `prefers-reduced-transparency` / `prefers-reduced-motion` 无障碍降级；
+  - 侧栏顶部内置 24 刻度「今日锚点」表盘，完成待办时展开三圈声呐波纹，任务流转采用四节点「航线状态条」，冷启动主窗呈现「抛锚」开场动画（设置页可开关与重播）。
+- **「海图室」本地 Markdown & PDF 知识库**：
+  - **纯明文零锁定 + `.pdf` 收纳预览**：以真实目录、标准 `.md` 与 `.pdf` 文件存放在 `<dataDir>/docs/`（兼容 VS Code / Typora 热重载）；支持 `.pdf` 导入/拖入、懒加载滚页预览（离线中文 `CMap`），可在 Markdown 中通过 `Cmd/Ctrl+K`、`[[` 或 `[文字](` 模糊引用 `.pdf` 直达；
+  - **四平级模式与双主题统一纸面**：顶栏提供 `阅读 | 编辑 | 源码 | 分屏` 四个平级入口——阅读、编辑与源码统一采用自适应浅/深双主题的磨砂玻璃纸面，默认展开编辑格式工具栏与顶部多文档标签栏并配备高对比快捷键提示胶囊；分屏支持「左可视化编辑 ⇄ 右预览」与「左源码 ⇄ 右预览」自由切换，分隔带实时绘制黄铜「航线」连接当前光标行与右侧渲染块；
+  - **高效率写作与出版级导出**：严格对齐 **Typora 原生快捷键**（免疫中文输入法），内置 `lowlight` 代码高亮、`KaTeX` 数学公式、`Mermaid` 矢量图表、五色海图提示块、`/` 斜杠菜单、划词气泡、右侧「水深计」大纲、多文档标签栏、双文档对照、单篇历史 `Diff` 以及矢量 A4 `PDF` / 自包含 `.html` / 海图高清长图导出。
+- **窗口截图、离线 OCR 划选翻译 & 屏幕贴图（`⌥⇧A`）**：
+  - 零编码原始 RGBA 冻结当前光标屏，支持 **App 窗口悬停预选**、8× 像素放大镜取色、5 项标注（含可二次编辑中文文字与重做栈）与**锁等比跨全屏屏幕贴图**；macOS 支持显示器插拔/合盖后自动重建预热面板，在任意全屏与分屏 Space 中即时置顶浮现；
+  - 内置双端离线 **OCR 原位划选提字**（macOS Vision / Windows WinRT）与**单语言包离线原位覆盖翻译**（macOS Translation / 跨端 Mozilla Bergamot WASM）。
+- **顶部「悬链衣夹」系统级剪贴板历史（`⌥V`）**：
+  - 后台记录全系统纯文本（识别 URL 与 HEX/RGB 色值）与无损 PNG 图片，**自动跳过文件复制与密码管理器隐私标记**，缓存隔离于系统缓存目录（不污染工作区与 Git）；
+  - 全透明顶部弧形悬链挂卡，支持图片与文本原地重命名与实时检索、收藏置顶、等比快速预览、`⌘1~9` 回焦粘贴与一键贴图。
 - **左右分栏待办列表 + 四列任务看板 + 多列项目看板**：
-  - 统一单框富文本/Markdown 正文录入（首行自动派生摘要，支持常驻精简工具栏、`- [ ]` 清单与截图/附件一体化管理）；
-  - 四列看板（`待办 → 进行中 → 待确认 → 已完成`）支持跨列/同列拖拽与 L3 圆角悬浮检视抽屉；多列项目看板支持 8 色分类与跨列拖拽改归属。
+  - 单框富文本/Markdown 正文录入（首行自动派生摘要，支持 `- [ ]` 清单与截图/附件一体化管理）；待办快建、任务看板与日程排期全面统一录入交互与液态玻璃下拉选择；逾期任务行首以 `2px` 航标红竖条与 DIN 逾期天数标识；
+  - 四列看板（`待办 → 进行中 → 待确认 → 已完成`）支持拖拽排序与 G3 悬浮详情抽屉；多列项目看板支持 8 色分类、水位进度条与跨列拖拽改归属。
 - **月 / 周 / 日 日程排期看板（含原生零依赖农历）**：
-  - 支持单日/跨天日期区间与小时时间段排期；月视图内置精准农历与跨天连续玻璃横条，周/日视图提供 `00:00–24:00` 时间轴与当前时刻红线；左侧「未排期池」支持直接拖入日历。
+  - 支持单日/跨天日期区间与小时时间段排期；月视图内置农历与跨天项目色排期条，周/日视图提供 `00:00–24:00` 时间轴与航线当前时刻线；左侧「待排期池」支持直接拖入日历。
 - **全局快捷键悬浮小窗（`⌥ Space`）+ 多开独立置顶桌面便签（`⌥⇧N`）**：
-  - macOS 原生 `NSPanel` 突破原生全屏 Space 遮挡，可在任意全屏应用上方瞬间呼出无边框速记小窗或独立多开 6 色磨砂桌面便签（支持 4 档透明度、逐张置顶与逐张可控启动自启）。
+  - macOS 原生 `NSPanel` 突破全屏 Space 遮挡，可在任意应用上方打开 G3 厚玻璃快速记录小窗或独立多开 6 色桌面便签（支持 4 档透明度、逐张置顶与可控启动自启）。
 - **移动端扫码访问与跨网实时协作（免装 App）**：
-  - 电脑开机作为本地主机（内置 `axum` 回环 HTTP/SSE 服务 + `gzip` 压缩 + 内嵌 `cloudflared` 安全加密通道），手机在 4G/5G 或任意 Wi-Fi 扫码一次性配对直连 5-Tab 移动 Web，数据 100% 留在本机。
-- **多维度复盘（日 / 周 / 月 / 年 / 自定义）**：
-  - 聚合已完成/新建待办、知识库文档、灵感明细与 8 色项目精力分布，支持一键复制纯净 Markdown 报告或按维度归档至知识库。
-- **100% 本地明文存储 + 通用 Git 云端同步 + 应用内签名直更**：
-  - 本地明文模式与 Git 云端同步模式互斥双目录隔离；支持 Gitee / GitLab / GitHub / 自建私有 Git，离线冲突按记录级 LWW + 软删除墓碑无损合并；Rust 原子写盘 + 7 天滚动快照自愈 + Ed25519 数字签名应用内原地升级。
+  - 电脑开机作为本地主机（内置 `axum` 回环 HTTP/SSE 服务 + `gzip` 压缩 + 内嵌 `cloudflared` 加密通道），手机在任意网络扫码直连 5-Tab 移动 Web，采用同一套深海液态玻璃设计与悬浮玻璃胶囊底栏，数据留在本机。
+- **「航海日志」多维复盘（日 / 周 / 月 / 年 / 自定义）**：
+  - 以横向仪表读数条、完成率水深计与 5 级水深热力日历呈现周期推进节奏，聚合已完成/新建待办、知识库文档、灵感明细与项目精力分布，支持复制 Markdown 或存为知识库文档。
+- **本地明文存储 + 通用 Git 同步 + 应用内签名更新**：
+  - 本地明文模式与 Git 云端同步模式双目录互斥隔离；支持 Gitee / GitLab / GitHub / 自建私有 Git，冲突按记录级 LWW + 软删除墓碑无损合并；Rust 原子写盘 + 7 天滚动快照 + Ed25519 数字签名应用内原地升级。
 
 ## 下载安装
 

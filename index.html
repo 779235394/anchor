@@ -6,18 +6,24 @@
     <link rel="icon" type="image/png" href="./app-icon.png" />
     <title>Anchor</title>
     <style>
-      html[data-theme="dark"]:not(.ap-transparent-root) {
-        background-color: #080a10;
+      html[data-vibrancy="solid"][data-theme="dark"]:not(.ap-transparent-root) {
+        background-color: #12181c;
       }
-      html[data-theme="light"]:not(.ap-transparent-root) {
-        background-color: #e6ecf5;
+      html[data-vibrancy="solid"][data-theme="light"]:not(.ap-transparent-root) {
+        background-color: #e9f0f1;
       }
     </style>
     <script>
       (function () {
         var root = document.documentElement;
+        if (window.__ANCHOR_VIBRANCY__) {
+          root.dataset.vibrancy = window.__ANCHOR_VIBRANCY__;
+        } else if (!('__TAURI_INTERNALS__' in window)) {
+          root.dataset.vibrancy = 'solid';
+        }
         var hash = window.location.hash || '';
         if (
+          hash === '#quick-capture' ||
           hash === '#clipboard-clothesline' ||
           hash === '#screenshot-overlay' ||
           hash.indexOf('#screenshot-pin/') === 0 ||
@@ -26,26 +32,31 @@
           root.classList.add('ap-transparent-root');
           return;
         }
+        var isValidAccent = function (val) {
+          return (
+            val === 'brass' ||
+            val === 'blue' ||
+            val === 'chart' ||
+            val === 'green' ||
+            val === 'graphite'
+          );
+        };
         var theme = 'system';
-        var accent = 'blue';
+        var uiAccent = 'brass';
         var lang = 'zh';
         try {
+          window.localStorage.removeItem('anchor_boot_visual_v1');
           var qs = new URLSearchParams(window.location.search);
           if (qs.get('demo') === '1' && !('__TAURI_INTERNALS__' in window)) {
             var qTheme = qs.get('theme');
             var qAccent = qs.get('accent');
             theme = qTheme === 'light' || qTheme === 'dark' ? qTheme : 'dark';
-            if (
-              qAccent === 'blue' ||
-              qAccent === 'indigo' ||
-              qAccent === 'teal' ||
-              qAccent === 'graphite'
-            ) {
-              accent = qAccent;
+            if (isValidAccent(qAccent)) {
+              uiAccent = qAccent;
             }
             lang = qs.get('lang') === 'en' ? 'en' : 'zh';
           } else {
-            var raw = window.localStorage.getItem('anchor_boot_visual_v1');
+            var raw = window.localStorage.getItem('anchor_boot_visual_v2');
             if (raw) {
               var parsed = JSON.parse(raw);
               if (
@@ -54,14 +65,8 @@
               ) {
                 theme = parsed.theme;
               }
-              if (
-                parsed &&
-                (parsed.accent === 'blue' ||
-                  parsed.accent === 'indigo' ||
-                  parsed.accent === 'teal' ||
-                  parsed.accent === 'graphite')
-              ) {
-                accent = parsed.accent;
+              if (parsed && isValidAccent(parsed.uiAccent)) {
+                uiAccent = parsed.uiAccent;
               }
               if (parsed && parsed.lang === 'en') {
                 lang = 'en';
@@ -74,7 +79,7 @@
           resolved = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
         }
         root.dataset.theme = resolved;
-        root.dataset.accent = accent;
+        root.dataset.accent = uiAccent;
         root.lang = lang === 'en' ? 'en' : 'zh-CN';
       })();
     </script>

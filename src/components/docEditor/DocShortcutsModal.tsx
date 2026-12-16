@@ -131,8 +131,8 @@ export function DocShortcutsModal({ open, lang, onClose }: DocShortcutsModalProp
               {grouped.map(({ group, items }) => (
                 <section key={group.id} className="space-y-1">
                   <h3
-                    className="px-1.5 pb-1 text-[11px] font-semibold uppercase tracking-[0.04em]"
-                    style={{ color: 'var(--text-4)' }}
+                    className="px-1.5 pb-1 text-[11.5px] font-semibold"
+                    style={{ color: 'var(--text-3)' }}
                   >
                     {zh ? group.labelZh : group.labelEn}
                   </h3>

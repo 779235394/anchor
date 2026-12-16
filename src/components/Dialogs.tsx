@@ -1,3 +1,4 @@
+import { createPortal } from 'react-dom';
 import { AlertTriangle, CheckCircle2, Info } from 'lucide-react';
 import { useWorkbenchStore } from '@/store/workbenchStore';
 import { useDialogA11y } from '@/hooks/useDialogA11y';
@@ -25,7 +26,7 @@ export function ConfirmDialog({
 }: ConfirmDialogProps) {
   useDialogA11y(open, onCancel);
   if (!open) return null;
-  return (
+  return createPortal(
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-4"
       style={{ background: 'var(--backdrop-mask)' }}
@@ -34,7 +35,8 @@ export function ConfirmDialog({
       <div
         role="dialog"
         aria-modal="true"
-        className="w-full max-w-[420px] rounded-[16px] p-6 space-y-4 ap-glass-modal"
+        className="w-full max-w-[420px] rounded-[18px] p-6 space-y-4 ap-lg ap-lg-thick"
+        style={{ boxShadow: 'var(--shadow-modal)' }}
         onClick={(e) => e.stopPropagation()}
       >
         <h3 className="text-[16px] font-semibold" style={{ color: 'var(--text-1)' }}>
@@ -56,7 +58,8 @@ export function ConfirmDialog({
           </button>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 
@@ -88,7 +91,7 @@ export function ChoiceDialog<T extends string>({
 }: ChoiceDialogProps<T>) {
   useDialogA11y(open, onCancel);
   if (!open) return null;
-  return (
+  return createPortal(
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-4"
       style={{ background: 'var(--backdrop-mask)' }}
@@ -97,7 +100,8 @@ export function ChoiceDialog<T extends string>({
       <div
         role="dialog"
         aria-modal="true"
-        className="w-full max-w-[450px] rounded-[16px] p-6 space-y-4 ap-glass-modal"
+        className="w-full max-w-[450px] rounded-[18px] p-6 space-y-4 ap-lg ap-lg-thick"
+        style={{ boxShadow: 'var(--shadow-modal)' }}
         onClick={(e) => e.stopPropagation()}
       >
         <h3 className="text-[16px] font-semibold" style={{ color: 'var(--text-1)' }}>
@@ -130,7 +134,8 @@ export function ChoiceDialog<T extends string>({
           })}
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 
@@ -139,8 +144,8 @@ export function ToastHost() {
   const dismissToast = useWorkbenchStore((s) => s.dismissToast);
   if (!toasts.length) return null;
 
-  return (
-    <div className="fixed bottom-5 right-6 z-50 flex flex-col items-end gap-2 pointer-events-none">
+  return createPortal(
+    <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-[60] flex flex-col items-center gap-2 pointer-events-none">
       {toasts.map((item) => {
         let Icon = CheckCircle2;
         let iconColor = 'var(--status-green)';
@@ -154,14 +159,13 @@ export function ToastHost() {
         return (
           <div
             key={item.id}
-            className={`ap-toast-enter px-3.5 py-2.5 rounded-full text-[13px] font-medium flex items-center gap-2 max-w-[440px] ${
+            className={`ap-toast-enter px-4 py-2.5 rounded-[12px] text-[13px] font-medium flex items-center gap-2 max-w-[460px] ${
               item.action ? 'pointer-events-auto' : ''
             }`}
             style={{
               background: 'var(--toast-bg)',
               color: 'var(--toast-fg)',
               boxShadow: 'var(--shadow-float)',
-              backdropFilter: 'var(--glass-blur-md)',
             }}
           >
             <Icon className="w-4 h-4 shrink-0" style={{ color: iconColor }} />
@@ -173,10 +177,10 @@ export function ToastHost() {
                   item.action?.onClick();
                   dismissToast(item.id);
                 }}
-                className="ml-1 px-2.5 py-0.5 rounded-full text-[12px] font-semibold shrink-0 ap-ease hover:opacity-85"
+                className="ml-1 px-2.5 py-0.5 rounded-[8px] text-[12px] font-semibold shrink-0 ap-ease hover:opacity-85"
                 style={{
                   background: 'var(--accent)',
-                  color: '#ffffff',
+                  color: 'var(--accent-ink)',
                 }}
               >
                 {item.action.label}
@@ -185,6 +189,7 @@ export function ToastHost() {
           </div>
         );
       })}
-    </div>
+    </div>,
+    document.body,
   );
 }

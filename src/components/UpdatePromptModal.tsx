@@ -1,3 +1,4 @@
+import { createPortal } from 'react-dom';
 import {
   AlertCircle,
   ArrowUpCircle,
@@ -71,7 +72,7 @@ export function UpdatePromptModal() {
 
   if (!visible) return null;
 
-  return (
+  return createPortal(
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-4"
       style={{
@@ -82,7 +83,8 @@ export function UpdatePromptModal() {
       <div
         role="dialog"
         aria-modal="true"
-        className="w-full max-w-[500px] rounded-[16px] overflow-hidden ap-glass-modal"
+        className="w-full max-w-[500px] rounded-[18px] overflow-hidden ap-lg ap-lg-thick"
+        style={{ boxShadow: 'var(--shadow-modal)' }}
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
@@ -175,7 +177,7 @@ export function UpdatePromptModal() {
                   {t.downloadingUpdate} · {formatBytesMb(updateState.downloadedBytes)}
                   {updateState.totalBytes ? ` / ${formatBytesMb(updateState.totalBytes)}` : ''}
                 </span>
-                <span className="font-semibold">{updateState.percent}%</span>
+                <span className="font-semibold ap-din">{updateState.percent}%</span>
               </div>
             </div>
           )}
@@ -340,6 +342,7 @@ export function UpdatePromptModal() {
           })()}
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

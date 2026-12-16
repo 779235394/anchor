@@ -1,16 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useShallow } from 'zustand/react/shallow';
 import '@/styles/global.css';
 import {
   Calendar,
   Check,
-  CheckCircle2,
   Clock,
   CornerDownLeft,
   FileText,
   Hash,
   Image as ImageIcon,
-  Lightbulb,
   Link2,
   Paperclip,
   Pin,
@@ -29,12 +28,15 @@ import {
 import { shiftDate, todayStr } from '@/domain/date';
 import { normalizeTask } from '@/domain/merge';
 import { buildTaskFieldsFromContent } from '@/domain/taskContent';
+import { getProjectColorMeta } from '@/domain/projectColor';
 import { getDict } from '@/i18n';
 import { clipboardApi } from '@/services/clipboard';
 import { isTauriRuntime, storageApi } from '@/services/storage';
 import { useWorkbenchStore } from '@/store/workbenchStore';
 import { isImeComposing, useDialogA11y } from '@/hooks/useDialogA11y';
 import { PRIO_COLORS } from '@/components/CircularCheck';
+import { GlassSelect } from '@/components/GlassSelect';
+import { SegmentedControl } from '@/components/SegmentedControl';
 import {
   ingestBrowserFilesToAttachments,
   ingestLocalPathsToAttachments,
@@ -167,7 +169,7 @@ export function QuickCaptureWindow({ standalone = false, onClose }: QuickCapture
     const resolved =
       configObj.theme === 'system' ? (mq.matches ? 'dark' : 'light') : configObj.theme;
     root.dataset.theme = resolved;
-    root.dataset.accent = configObj.accent;
+    root.dataset.accent = configObj.uiAccent;
     root.lang = configObj.lang === 'en' ? 'en' : 'zh-CN';
   }, []);
 
@@ -230,7 +232,7 @@ export function QuickCaptureWindow({ standalone = false, onClose }: QuickCapture
       .onPrefsChanged((prefs) => {
         if (disposed) return;
         setCfg((prev) => {
-          const next = { ...prev, theme: prefs.theme, accent: prefs.accent, lang: prefs.lang };
+          const next = { ...prev, theme: prefs.theme, uiAccent: prefs.uiAccent, lang: prefs.lang };
           applyThemeToDocument(next);
           return next;
         });
@@ -499,14 +501,11 @@ export function QuickCaptureWindow({ standalone = false, onClose }: QuickCapture
 
   const cardBody = (
     <div
-      className={`w-full flex flex-col overflow-hidden ${
-        standalone ? 'h-full' : 'max-w-[560px] rounded-[16px]'
+      className={`w-full flex flex-col overflow-hidden rounded-[16px] ap-lg ap-lg-thick ${
+        standalone ? 'h-full' : 'max-w-[560px]'
       }`}
       style={{
-        background: 'var(--bg-elevated)',
-        border: standalone ? 'none' : '1px solid var(--hairline)',
-        boxShadow: standalone ? 'var(--glass-specular)' : 'var(--shadow-modal)',
-        backdropFilter: standalone ? undefined : 'var(--glass-blur-lg)',
+        boxShadow: standalone ? 'none' : 'var(--shadow-modal)',
       }}
       onClick={(e) => e.stopPropagation()}
     >
@@ -561,47 +560,16 @@ export function QuickCaptureWindow({ standalone = false, onClose }: QuickCapture
             draggable={false}
             className="w-[18px] h-[18px] rounded-[5px] object-cover opacity-90"
           />
-          <div
-            className="inline-flex items-center p-[3px] rounded-[10px]"
-            style={{
-              background: 'var(--bg-subtle)',
-              border: '1px solid var(--hairline-soft)',
-            }}
-          >
-            <button
-              type="button"
-              onClick={() => switchMode('note')}
-              className="px-2.5 py-[3px] rounded-[7px] text-[12px] font-medium inline-flex items-center gap-1.5 ap-ease"
-              style={{
-                background: mode === 'note' ? 'var(--seg-active-bg)' : 'transparent',
-                color: mode === 'note' ? 'var(--text-1)' : 'var(--text-3)',
-                boxShadow: mode === 'note' ? 'var(--seg-active-shadow)' : 'none',
-              }}
-            >
-              <Lightbulb
-                className="w-3 h-3"
-                style={{ color: mode === 'note' ? 'var(--accent)' : 'currentColor' }}
-              />
-              {zh ? '灵感' : 'Note'}
-            </button>
-            <button
-              type="button"
-              onClick={() => switchMode('task')}
-              className="px-2.5 py-[3px] rounded-[7px] text-[12px] font-medium inline-flex items-center gap-1.5 ap-ease"
-              style={{
-                background: mode === 'task' ? 'var(--seg-active-bg)' : 'transparent',
-                color: mode === 'task' ? 'var(--text-1)' : 'var(--text-3)',
-                boxShadow: mode === 'task' ? 'var(--seg-active-shadow)' : 'none',
-              }}
-            >
-              <CheckCircle2
-                className="w-3 h-3"
-                style={{ color: mode === 'task' ? 'var(--accent)' : 'currentColor' }}
-              />
-              {zh ? '待办' : 'Task'}
-            </button>
-          </div>
-          <span className="ap-kbd text-[10.5px] px-1.5 py-[1px] font-medium hidden sm:inline">
+          <SegmentedControl<CaptureMode>
+            size="sm"
+            value={mode}
+            onChange={switchMode}
+            options={[
+              { value: 'note', label: zh ? '灵感' : 'Note' },
+              { value: 'task', label: zh ? '待办' : 'Task' },
+            ]}
+          />
+          <span className="ap-kbd ap-din text-[10.5px] px-1.5 py-[1px] font-medium hidden sm:inline">
             Tab
           </span>
         </div>
@@ -655,7 +623,7 @@ export function QuickCaptureWindow({ standalone = false, onClose }: QuickCapture
               onSubmit={() => void submitCapture()}
               onAddAttachment={addCurrentAttachment}
               editorRef={noteEditorRef}
-              className="text-[15px]"
+              className="text-[16px]"
             />
 
             {(showTagInput || noteTags.trim().length > 0) && (
@@ -709,7 +677,7 @@ export function QuickCaptureWindow({ standalone = false, onClose }: QuickCapture
                   onSubmit={() => void submitCapture()}
                   onAddAttachment={addCurrentAttachment}
                   editorRef={taskEditorRef}
-                  className="text-[15px]"
+                  className="text-[16px]"
                 />
               </div>
             </div>
@@ -785,19 +753,23 @@ export function QuickCaptureWindow({ standalone = false, onClose }: QuickCapture
               </label>
 
               {activeProjects.length > 0 && (
-                <select
+                <GlassSelect
                   value={taskProjectId}
-                  onChange={(e) => setTaskProjectId(e.target.value)}
-                  className="px-2 py-0.5 rounded-[7px] text-[11.5px] border-0 outline-none max-w-[120px]"
-                  style={{ background: 'var(--bg-subtle)', color: 'var(--text-2)' }}
-                >
-                  <option value="">{t.noProject}</option>
-                  {activeProjects.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name}
-                    </option>
-                  ))}
-                </select>
+                  onChange={setTaskProjectId}
+                  ariaLabel={t.projectLabel}
+                  size="xs"
+                  menuMinWidth={156}
+                  className="max-w-[136px]"
+                  options={[
+                    { value: '', label: t.noProject },
+                    ...activeProjects.map((p) => ({
+                      value: p.id,
+                      label: p.name,
+                      dotColor: getProjectColorMeta(p).dot,
+                      dotShape: 'square' as const,
+                    })),
+                  ]}
+                />
               )}
             </div>
           </>
@@ -870,7 +842,7 @@ export function QuickCaptureWindow({ standalone = false, onClose }: QuickCapture
               type="button"
               onClick={handleAddLink}
               className="text-[11.5px] font-medium px-2 py-0.5 rounded-[6px]"
-              style={{ background: 'var(--accent)', color: '#ffffff' }}
+              style={{ background: 'var(--accent)', color: 'var(--accent-ink)' }}
             >
               {t.add}
             </button>
@@ -945,7 +917,7 @@ export function QuickCaptureWindow({ standalone = false, onClose }: QuickCapture
             className="h-3.5 w-[1px] mx-1.5"
             style={{ background: 'var(--hairline)' }}
           />
-          <span className="text-[11px]" style={{ color: 'var(--text-4)' }}>
+          <span className="text-[11px] ap-din" style={{ color: 'var(--text-4)' }}>
             {(() => {
               const mod = /mac/i.test(navigator.platform || navigator.userAgent) ? '⌘↵' : 'Ctrl+↵';
               return zh ? `${mod} 存盘 · ↵ 换行` : `${mod} Save · ↵ Newline`;
@@ -968,24 +940,22 @@ export function QuickCaptureWindow({ standalone = false, onClose }: QuickCapture
 
   if (standalone) {
     return (
-      <div
-        className="h-full w-full overflow-hidden"
-        style={{ background: 'var(--bg-elevated)' }}
-      >
+      <div className="h-full w-full overflow-hidden bg-transparent">
         {cardBody}
       </div>
     );
   }
 
-  return (
+  return createPortal(
     <div
       className="fixed inset-0 z-50 flex items-start justify-center pt-[14vh] px-4"
       style={{ background: 'var(--backdrop-mask)' }}
       onClick={dismiss}
     >
-      <div role="dialog" aria-modal="true" className="w-full max-w-[540px]">
+      <div role="dialog" aria-modal="true" className="w-full max-w-[560px]">
         {cardBody}
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

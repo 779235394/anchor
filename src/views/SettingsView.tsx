@@ -2,8 +2,10 @@ import { useEffect, useRef, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import {
   AlertCircle,
+  Archive,
   ArrowUpCircle,
   CheckCircle2,
+  ClipboardList,
   CloudDownload,
   Download,
   Eraser,
@@ -17,10 +19,13 @@ import {
   Globe,
   HardDrive,
   History,
+  Info,
+  Keyboard,
   Link2,
+  Palette,
+  Play,
   RefreshCw,
   RotateCcw,
-  Sparkles,
   StickyNote,
   Trash2,
   Upload,
@@ -51,17 +56,25 @@ import {
 } from '@/services/startupSplash';
 import { APP_VERSION, REPO_URL, WEBSITE_URL, formatBytesMb } from '@/services/updater';
 import { useWorkbenchStore } from '@/store/workbenchStore';
+import { PageHeader } from '@/components/PageHeader';
 import { SegmentedControl } from '@/components/SegmentedControl';
 import { ClipboardAndScreenshotSettingsCard } from '@/components/ClipboardAndScreenshotSettingsCard';
 import { ChoiceDialog, ConfirmDialog } from '@/components/Dialogs';
 import { RichTextView } from '@/components/RichTextView';
 import { ShortcutRecorder } from '@/components/ShortcutRecorder';
 
-const ACCENTS: Array<{ key: AccentColor; labelZh: string; labelEn: string; swatch: string }> = [
-  { key: 'blue', labelZh: '苹果蓝', labelEn: 'Apple Blue', swatch: '#007AFF' },
-  { key: 'indigo', labelZh: '靛蓝', labelEn: 'Indigo', swatch: '#5856D6' },
-  { key: 'teal', labelZh: '静谧青', labelEn: 'Calm Teal', swatch: '#0D9488' },
-  { key: 'graphite', labelZh: '石墨灰', labelEn: 'Graphite', swatch: '#52525B' },
+/** 5 档系统强调色预设（通过 CSS 变量随当前深浅色实时联动） */
+const ACCENTS: Array<{
+  key: AccentColor;
+  labelZh: string;
+  labelEn: string;
+  swatch: string;
+}> = [
+  { key: 'brass', labelZh: '黄铜', labelEn: 'Brass', swatch: 'var(--swatch-brass)' },
+  { key: 'blue', labelZh: '系统蓝', labelEn: 'System Blue', swatch: 'var(--swatch-blue)' },
+  { key: 'chart', labelZh: '海图蓝', labelEn: 'Chart Blue', swatch: 'var(--swatch-chart)' },
+  { key: 'green', labelZh: '航标绿', labelEn: 'Beacon Green', swatch: 'var(--swatch-green)' },
+  { key: 'graphite', labelZh: '石墨', labelEn: 'Graphite', swatch: 'var(--swatch-graphite)' },
 ];
 
 function ToggleSwitch({
@@ -128,6 +141,9 @@ function resolveGitStatusBadge(
     text: `${branchLabel} · ${syncSuffix}`,
   };
 }
+
+/** 设置双栏左侧 6 大分类键 */
+type SettingsCategory = 'appearance' | 'shortcuts' | 'clipboard' | 'storage' | 'backup' | 'about';
 
 export function SettingsView() {
   const {
@@ -430,36 +446,98 @@ export function SettingsView() {
   const [startupAnimEnabled, setStartupAnimEnabledState] = useState<boolean>(() =>
     isStartupAnimationEnabled(),
   );
+  const [activeCategory, setActiveCategory] = useState<SettingsCategory>('appearance');
 
   useEffect(() => {
     return subscribeStartupAnimationPref(setStartupAnimEnabledState);
   }, []);
 
+  const hasUpdateNotice =
+    updateState.status === 'available' ||
+    updateState.status === 'downloading' ||
+    updateState.status === 'ready';
+
+  const navCategories: Array<{
+    key: SettingsCategory;
+    label: string;
+    icon: typeof Palette;
+    dot?: boolean;
+  }> = [
+    { key: 'appearance', label: zh ? '外观' : 'Appearance', icon: Palette },
+    { key: 'shortcuts', label: zh ? '快捷键与小窗' : 'Shortcuts & Windows', icon: Keyboard },
+    { key: 'clipboard', label: zh ? '剪贴板与截图' : 'Clipboard & Screenshot', icon: ClipboardList },
+    { key: 'storage', label: zh ? '数据存储' : 'Data Storage', icon: HardDrive },
+    { key: 'backup', label: zh ? '同步与备份' : 'Snapshots & Backup', icon: Archive },
+    {
+      key: 'about',
+      label: zh ? '更新与关于' : 'Updates & About',
+      icon: Info,
+      dot: hasUpdateNotice,
+    },
+  ];
+
   return (
     <div className="relative h-full flex flex-col overflow-hidden">
-      {/* Scroll-Behind Frosted Header (Skeleton D) */}
-      <header
-        data-tauri-drag-region="deep"
-        className="absolute top-0 inset-x-0 z-20 shrink-0 px-7 pt-5 pb-3.5 select-none ap-header-glass"
-      >
-        <div className="max-w-[820px] mx-auto">
-          <h1 className="text-[22px] font-semibold tracking-[-0.025em] leading-[1.25]">
-            {t.settingsTitle}
-          </h1>
-          <p className="text-[12.5px] mt-0.5" style={{ color: 'var(--text-2)' }}>
-            {t.settingsSub}
-          </p>
-        </div>
-      </header>
+      <PageHeader floating title={t.settingsTitle} />
 
-      <div className="flex-1 min-h-0 overflow-y-auto px-7 pt-[96px] pb-8">
-        <div className="max-w-[820px] mx-auto space-y-6">
+      <div className="flex-1 min-h-0 flex overflow-hidden pt-[56px]">
+        {/* 左侧系统设置式 6 分类导航（透明叠在等深线画布上） */}
+        <aside
+          className="w-[208px] shrink-0 h-full overflow-y-auto px-3 py-3 space-y-0.5 select-none"
+          style={{ borderRight: '0.5px solid var(--hairline-soft)' }}
+        >
+          {navCategories.map((cat) => {
+            const Icon = cat.icon;
+            const active = activeCategory === cat.key;
+            return (
+              <button
+                key={cat.key}
+                type="button"
+                onClick={() => setActiveCategory(cat.key)}
+                className="relative w-full h-[36px] px-3 rounded-[9px] flex items-center gap-2.5 text-[13px] font-medium ap-ease text-left"
+                style={{
+                  background: active ? 'var(--sel)' : 'transparent',
+                  color: active ? 'var(--text-1)' : 'var(--text-2)',
+                }}
+              >
+                {active && (
+                  <span
+                    aria-hidden="true"
+                    className="pointer-events-none absolute left-0 top-2 bottom-2 w-[2px] rounded-full"
+                    style={{ background: 'var(--accent)' }}
+                  />
+                )}
+                <Icon
+                  className="w-4 h-4 shrink-0"
+                  style={{ color: active ? 'var(--accent)' : 'var(--text-3)' }}
+                />
+                <span className="truncate flex-1">{cat.label}</span>
+                {cat.dot && (
+                  <span
+                    className="w-2 h-2 rounded-full shrink-0"
+                    style={{ background: 'var(--accent)' }}
+                  />
+                )}
+              </button>
+            );
+          })}
+        </aside>
 
-        {/* 1. Appearance & Desktop */}
-        <section className="ap-card p-5 space-y-4">
-          <h2 className="text-[14.5px] font-semibold">{t.secAppearance}</h2>
+        {/* 右侧无大卡分组行内容区 */}
+        <div className="flex-1 min-w-0 h-full overflow-y-auto px-8 py-4 pb-10">
+          <div className="max-w-[780px] space-y-6">
 
-          <div className="flex flex-wrap items-center justify-between gap-3">
+        {/* 1. 外观 */}
+        {activeCategory === 'appearance' && (
+        <section className="space-y-4">
+          <h2 className="text-[16px] font-semibold" style={{ color: 'var(--text-1)' }}>
+            {t.secAppearance}
+          </h2>
+
+          <div
+            className="flex flex-wrap items-center justify-between gap-3 pt-3.5"
+            style={{ borderTop: '0.5px solid var(--hairline-soft)' }}
+          >
             <span className="text-[13.5px]" style={{ color: 'var(--text-2)' }}>
               {t.themeLabel}
             </span>
@@ -476,14 +554,14 @@ export function SettingsView() {
 
           <div
             className="flex flex-wrap items-center justify-between gap-3 pt-3.5"
-            style={{ borderTop: '1px solid var(--hairline-soft)' }}
+            style={{ borderTop: '0.5px solid var(--hairline-soft)' }}
           >
             <span className="text-[13.5px]" style={{ color: 'var(--text-2)' }}>
               {t.accentLabel}
             </span>
             <div className="flex items-center gap-2.5">
               {ACCENTS.map((a) => {
-                const active = config.accent === a.key;
+                const active = config.uiAccent === a.key;
                 const accentLabel = zh ? a.labelZh : a.labelEn;
                 return (
                   <button
@@ -491,7 +569,7 @@ export function SettingsView() {
                     type="button"
                     title={accentLabel}
                     aria-label={accentLabel}
-                    onClick={() => void updateConfig({ accent: a.key })}
+                    onClick={() => void updateConfig({ uiAccent: a.key })}
                     className="w-6 h-6 rounded-full transition-transform hover:scale-110"
                     style={{
                       background: a.swatch,
@@ -506,7 +584,7 @@ export function SettingsView() {
 
           <div
             className="flex flex-wrap items-center justify-between gap-3 pt-3.5"
-            style={{ borderTop: '1px solid var(--hairline-soft)' }}
+            style={{ borderTop: '0.5px solid var(--hairline-soft)' }}
           >
             <span className="text-[13.5px]" style={{ color: 'var(--text-2)' }}>
               {t.langLabel}
@@ -523,7 +601,7 @@ export function SettingsView() {
 
           <div
             className="flex items-center justify-between gap-4 pt-3.5"
-            style={{ borderTop: '1px solid var(--hairline-soft)' }}
+            style={{ borderTop: '0.5px solid var(--hairline-soft)' }}
           >
             <div>
               <div className="text-[13.5px] font-medium">{t.startupAnimLabel}</div>
@@ -540,7 +618,7 @@ export function SettingsView() {
                 }}
                 className="ap-btn ap-btn-sm"
               >
-                <Sparkles className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
+                <Play className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
                 {t.startupAnimPreviewBtn}
               </button>
               <ToggleSwitch
@@ -552,7 +630,7 @@ export function SettingsView() {
 
           <div
             className="flex items-center justify-between gap-4 pt-3.5"
-            style={{ borderTop: '1px solid var(--hairline-soft)' }}
+            style={{ borderTop: '0.5px solid var(--hairline-soft)' }}
           >
             <div>
               <div className="text-[13.5px] font-medium">{t.closeToTrayLabel}</div>
@@ -568,7 +646,7 @@ export function SettingsView() {
 
           <div
             className="flex items-center justify-between gap-4 pt-3.5"
-            style={{ borderTop: '1px solid var(--hairline-soft)' }}
+            style={{ borderTop: '0.5px solid var(--hairline-soft)' }}
           >
             <div>
               <div className="text-[13.5px] font-medium">{t.autostartLabel}</div>
@@ -583,13 +661,15 @@ export function SettingsView() {
             />
           </div>
         </section>
+        )}
 
-        {/* 1.5 Global Quick Capture Shortcut */}
-        <section className="ap-card p-5 space-y-4">
+        {/* 2. 快捷键与小窗（4 组全局热键防重录制统一收口） */}
+        {activeCategory === 'shortcuts' && (
+        <section className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2">
               <Zap className="w-4 h-4" style={{ color: 'var(--accent)' }} />
-              <h2 className="text-[14.5px] font-semibold">{t.secQuickCapture}</h2>
+              <h2 className="text-[16px] font-semibold">{t.secQuickCapture}</h2>
             </div>
             <button
               type="button"
@@ -601,7 +681,7 @@ export function SettingsView() {
             </button>
           </div>
 
-          <div className="flex items-center justify-between gap-4">
+          <div className="flex items-center justify-between gap-4 pt-3.5" style={{ borderTop: '0.5px solid var(--hairline-soft)' }}>
             <div>
               <div className="text-[13.5px] font-medium">{t.qcEnabledLabel}</div>
               <div className="text-[12px]" style={{ color: 'var(--text-3)' }}>
@@ -621,7 +701,7 @@ export function SettingsView() {
 
           <div
             className="pt-3.5 space-y-2"
-            style={{ borderTop: '1px solid var(--hairline-soft)' }}
+            style={{ borderTop: '0.5px solid var(--hairline-soft)' }}
           >
             <div>
               <div className="text-[13.5px] font-medium">{t.qcShortcutLabel}</div>
@@ -646,7 +726,7 @@ export function SettingsView() {
 
           <div
             className="flex flex-wrap items-center justify-between gap-3 pt-3.5"
-            style={{ borderTop: '1px solid var(--hairline-soft)' }}
+            style={{ borderTop: '0.5px solid var(--hairline-soft)' }}
           >
             <span className="text-[13.5px] font-medium">{t.qcDefaultModeLabel}</span>
             <SegmentedControl<QuickCaptureDefaultMode>
@@ -662,10 +742,10 @@ export function SettingsView() {
             />
           </div>
 
-          {/* Desktop Sticky Global Shortcut */}
+          {/* 桌面便签全局快捷键 */}
           <div
             className="pt-4 space-y-3.5"
-            style={{ borderTop: '1px solid var(--hairline)' }}
+            style={{ borderTop: '0.5px solid var(--hairline-soft)' }}
           >
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2">
@@ -718,15 +798,22 @@ export function SettingsView() {
               />
             </div>
           </div>
+
+          {/* 剪贴板与区域截图 2 组全局快捷键 */}
+          <ClipboardAndScreenshotSettingsCard section="shortcuts" frameless />
         </section>
+        )}
 
-        {/* 1.6 Clipboard Clothesline & Area Screenshot */}
-        <ClipboardAndScreenshotSettingsCard />
+        {/* 3. 剪贴板与截图（缓存策略、黑名单、9 语种离线翻译包与 macOS 权限重置） */}
+        {activeCategory === 'clipboard' && (
+          <ClipboardAndScreenshotSettingsCard section="clipboard_screenshot" frameless />
+        )}
 
-        {/* 2. Mutually-Exclusive Data Storage Mode (Local Folder OR Git Cloud Sync) */}
-        <section className="ap-card p-5 space-y-4">
+        {/* 4. 数据存储（本地目录或 Git 云同步；选中态去渐变仅用黄铜描边 + sel 底） */}
+        {activeCategory === 'storage' && (
+        <section className="space-y-4">
           <div>
-            <h2 className="text-[14.5px] font-semibold">{t.secStorageMode}</h2>
+            <h2 className="text-[16px] font-semibold">{t.secStorageMode}</h2>
             <p className="text-[12.5px] mt-1" style={{ color: 'var(--text-3)' }}>
               {t.storageModeDesc}
             </p>
@@ -741,26 +828,13 @@ export function SettingsView() {
               }}
               className="p-4 rounded-[14px] border text-left ap-ease flex flex-col gap-2"
               style={{
-                background: !isGitMode
-                  ? 'linear-gradient(135deg, color-mix(in srgb, var(--accent) 13%, var(--bg-card)) 0%, var(--bg-card) 100%)'
-                  : 'var(--bg-subtle)',
+                background: !isGitMode ? 'var(--sel)' : 'var(--bg-card)',
                 borderColor: !isGitMode ? 'var(--accent)' : 'var(--hairline)',
-                boxShadow: !isGitMode
-                  ? '0 4px 16px color-mix(in srgb, var(--accent) 14%, transparent), var(--glass-specular)'
-                  : 'none',
               }}
             >
               <div className="flex items-center justify-between gap-2">
-                <span className="inline-flex items-center gap-2.5 text-[13.5px] font-semibold" style={{ color: !isGitMode ? 'var(--accent)' : 'var(--text-1)' }}>
-                  <span
-                    className="w-7 h-7 rounded-[8px] inline-flex items-center justify-center shrink-0"
-                    style={{
-                      background: !isGitMode ? 'var(--accent-soft)' : 'var(--bg-card)',
-                      color: !isGitMode ? 'var(--accent)' : 'var(--text-2)',
-                    }}
-                  >
-                    <HardDrive className="w-4 h-4" />
-                  </span>
+                <span className="inline-flex items-center gap-2 text-[13.5px] font-semibold" style={{ color: !isGitMode ? 'var(--accent)' : 'var(--text-1)' }}>
+                  <HardDrive className="w-4 h-4 shrink-0" />
                   {t.storageModeLocalTitle}
                 </span>
                 {!isGitMode && (
@@ -784,26 +858,13 @@ export function SettingsView() {
               }}
               className="p-4 rounded-[14px] border text-left ap-ease flex flex-col gap-2"
               style={{
-                background: isGitMode
-                  ? 'linear-gradient(135deg, color-mix(in srgb, var(--accent) 13%, var(--bg-card)) 0%, var(--bg-card) 100%)'
-                  : 'var(--bg-subtle)',
+                background: isGitMode ? 'var(--sel)' : 'var(--bg-card)',
                 borderColor: isGitMode ? 'var(--accent)' : 'var(--hairline)',
-                boxShadow: isGitMode
-                  ? '0 4px 16px color-mix(in srgb, var(--accent) 14%, transparent), var(--glass-specular)'
-                  : 'none',
               }}
             >
               <div className="flex items-center justify-between gap-2">
-                <span className="inline-flex items-center gap-2.5 text-[13.5px] font-semibold" style={{ color: isGitMode ? 'var(--accent)' : 'var(--text-1)' }}>
-                  <span
-                    className="w-7 h-7 rounded-[8px] inline-flex items-center justify-center shrink-0"
-                    style={{
-                      background: isGitMode ? 'var(--accent-soft)' : 'var(--bg-card)',
-                      color: isGitMode ? 'var(--accent)' : 'var(--text-2)',
-                    }}
-                  >
-                    <GitBranch className="w-4 h-4" />
-                  </span>
+                <span className="inline-flex items-center gap-2 text-[13.5px] font-semibold" style={{ color: isGitMode ? 'var(--accent)' : 'var(--text-1)' }}>
+                  <GitBranch className="w-4 h-4 shrink-0" />
                   {t.storageModeGitTitle}
                 </span>
                 {isGitMode && (
@@ -1203,27 +1264,30 @@ export function SettingsView() {
             </div>
           )}
         </section>
+        )}
 
-        {/* 4. Automatic Daily Snapshots */}
-        <section className="ap-card p-5 space-y-3">
+        {/* 5. 同步与备份（自动每日快照 + 备份导出/导入/清理） */}
+        {activeCategory === 'backup' && (
+        <div className="space-y-6">
+        <section className="space-y-3">
           <div className="flex items-center gap-2">
             <History className="w-4 h-4" style={{ color: 'var(--accent)' }} />
-            <h2 className="text-[14.5px] font-semibold">{t.secSnapshots}</h2>
+            <h2 className="text-[16px] font-semibold">{t.secSnapshots}</h2>
           </div>
           {snapshots.length === 0 ? (
             <p className="text-[12.5px]" style={{ color: 'var(--text-3)' }}>
               {t.noSnapshots}
             </p>
           ) : (
-            <div className="ap-divide">
+            <div className="ap-divide" style={{ borderTop: '0.5px solid var(--hairline-soft)' }}>
               {snapshots.map((snap) => (
                 <div
                   key={snap.dateKey}
                   className="py-2.5 flex items-center justify-between gap-3 text-[13px]"
                 >
                   <div>
-                    <span className="font-semibold">{snap.dateKey}</span>
-                    <span className="ml-2 text-[12px]" style={{ color: 'var(--text-3)' }}>
+                    <span className="font-semibold ap-din">{snap.dateKey}</span>
+                    <span className="ml-2 text-[12px] ap-din" style={{ color: 'var(--text-3)' }}>
                       ({snap.fileCount} files)
                     </span>
                   </div>
@@ -1240,9 +1304,11 @@ export function SettingsView() {
           )}
         </section>
 
-        {/* 5. Backup & Cleanup */}
-        <section className="ap-card p-5 space-y-3.5">
-          <h2 className="text-[14.5px] font-semibold">{t.secBackup}</h2>
+        <section
+          className="pt-5 space-y-3.5"
+          style={{ borderTop: '0.5px solid var(--hairline-soft)' }}
+        >
+          <h2 className="text-[15px] font-semibold">{t.secBackup}</h2>
           <div className="flex flex-wrap gap-2">
             <button type="button" onClick={handleExportJson} className="ap-btn ap-btn-primary ap-btn-sm">
               <Download className="w-3.5 h-3.5" />
@@ -1281,15 +1347,18 @@ export function SettingsView() {
             </button>
           </div>
         </section>
+        </div>
+        )}
 
-        {/* 6. Version & Native In-App Updates */}
-        <section id="settings-update-section" className="ap-card p-5 space-y-3">
+        {/* 6. 更新与关于 */}
+        {activeCategory === 'about' && (
+        <section id="settings-update-section" className="space-y-4">
           <div className="flex flex-wrap items-start justify-between gap-3">
-            <div className="space-y-1 min-w-0 flex-1">
+            <div className="space-y-1.5 min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-2">
-                <h2 className="text-[14.5px] font-semibold">{t.secUpdate}</h2>
+                <h2 className="text-[16px] font-semibold">{t.secUpdate}</h2>
                 <span
-                  className="ap-pill text-[11px] font-semibold tabular-nums"
+                  className="ap-pill text-[11px] font-semibold ap-din"
                   style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
                 >
                   Anchor v{APP_VERSION}
@@ -1510,13 +1579,15 @@ export function SettingsView() {
           <div
             className="pt-3 flex flex-wrap items-center justify-between gap-2 text-[12px]"
             style={{
-              borderTop: '1px solid var(--hairline-soft)',
+              borderTop: '0.5px solid var(--hairline-soft)',
               color: 'var(--text-3)',
             }}
           >
             <span>{t.copyrightText}</span>
           </div>
         </section>
+        )}
+          </div>
         </div>
       </div>
 

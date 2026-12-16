@@ -11,7 +11,18 @@ export type ProjectColor =
   | 'teal'
   | 'slate';
 export type ThemeMode = 'system' | 'light' | 'dark';
-export type AccentColor = 'blue' | 'indigo' | 'teal' | 'graphite';
+export type AccentColor = 'brass' | 'blue' | 'chart' | 'green' | 'graphite';
+
+/** 判断输入值是否为有效的系统强调色枚举 */
+export function isAccentColor(value: unknown): value is AccentColor {
+  return (
+    value === 'brass' ||
+    value === 'blue' ||
+    value === 'chart' ||
+    value === 'green' ||
+    value === 'graphite'
+  );
+}
 export type Lang = 'zh' | 'en';
 export type QuickCaptureDefaultMode = 'last' | 'note' | 'task';
 export type ClipboardRetention = '24h' | '3d' | '7d' | '14d' | '30d' | 'session';
@@ -156,7 +167,7 @@ export interface AppConfig {
   gitDataDir: string;
   dataDir: string;
   theme: ThemeMode;
-  accent: AccentColor;
+  uiAccent: AccentColor;
   lang: Lang;
   closeToTray: boolean;
   quickCaptureEnabled: boolean;

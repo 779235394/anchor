@@ -335,26 +335,21 @@ export function DocOutlinePanel({
 
     return (
       <div className="flex flex-col h-full min-h-0">
-        {/* 顶栏：大纲标题、章节计数、筛选开关、折叠开关与双形态切换按钮 */}
+        {/* 顶栏：水深计大纲标题、DIN 阅读进度百分比、筛选开关、折叠开关与双形态切换按钮 */}
         <div className="flex items-center justify-between gap-1.5 px-3 pt-3 pb-2 shrink-0">
-          <div className="flex items-center gap-1.5 min-w-0">
+          <div className="flex items-center gap-2 min-w-0">
             <span
-              className="text-[11px] font-semibold uppercase tracking-[0.06em] truncate"
-              style={{ color: 'var(--text-4)' }}
+              className="text-[12px] font-semibold truncate"
+              style={{ color: 'var(--text-2)' }}
             >
               {t.kbTocTitle}
             </span>
-            {tocItems.length > 0 && (
-              <span
-                className="text-[10px] font-medium px-1.5 py-[1px] rounded-full tabular-nums"
-                style={{
-                  background: 'var(--bg-subtle)',
-                  color: 'var(--text-3)',
-                }}
-              >
-                {tocItems.length}
-              </span>
-            )}
+            <span
+              className="text-[11px] font-semibold ap-din shrink-0"
+              style={{ color: 'var(--accent)' }}
+            >
+              {clampedPercent}%
+            </span>
           </div>
 
           <div className="flex items-center gap-0.5 shrink-0">
@@ -479,8 +474,23 @@ export function DocOutlinePanel({
                 </p>
               );
             }
+            let waterFillPct = clampedPercent;
+            if (visibleRows.length > 0) {
+              const activeRowIdx = visibleRows.findIndex((r) => r.idx === activeTocIndex);
+              if (activeRowIdx >= 0) {
+                waterFillPct = Math.max(
+                  clampedPercent,
+                  Math.round(((activeRowIdx + 0.6) / visibleRows.length) * 100),
+                );
+              }
+            }
             return (
               <div className="ap-toc-rail space-y-0.5">
+                <span
+                  aria-hidden="true"
+                  className="ap-toc-water-fill"
+                  style={{ height: `${Math.min(100, Math.max(4, waterFillPct))}%` }}
+                />
                 {visibleRows.map(({ item, idx, normDepth, hasChildren }) => {
                   const isActiveHeading = idx === activeTocIndex;
                   const isFolded = Boolean(collapsedTocIds[item.id]);
@@ -574,36 +584,23 @@ export function DocOutlinePanel({
           })()}
         </div>
 
-        {/* 底部常驻阅读进度条与一键回到顶部 */}
+        {/* 底部一键回到顶部与章节计数 */}
         <div
-          className="px-3 py-2 shrink-0 flex items-center gap-2"
-          style={{ borderTop: '1px solid var(--hairline-soft)' }}
+          className="px-3 py-2 shrink-0 flex items-center justify-between gap-2"
+          style={{ borderTop: '0.5px solid var(--hairline-soft)' }}
         >
-          <div className="flex-1 min-w-0 flex items-center gap-2">
-            <div
-              className="flex-1 h-[3px] rounded-full overflow-hidden"
-              style={{ background: 'var(--bg-subtle)' }}
-            >
-              <div
-                className="h-full rounded-full transition-[width] duration-150"
-                style={{
-                  width: `${clampedPercent}%`,
-                  background: 'var(--accent)',
-                }}
-              />
-            </div>
-            <span
-              className="text-[10.5px] font-medium tabular-nums shrink-0 w-8 text-right"
-              style={{ color: 'var(--text-3)' }}
-            >
-              {clampedPercent}%
-            </span>
-          </div>
+          <span className="text-[11px] ap-din" style={{ color: 'var(--text-4)' }}>
+            {tocItems.length > 0
+              ? zh
+                ? `${tocItems.length} 节`
+                : `${tocItems.length} sections`
+              : ''}
+          </span>
           <button
             type="button"
             title={t.kbTocScrollTop}
             onClick={onScrollToTop}
-            className="px-1.5 py-0.5 rounded-[5px] inline-flex items-center gap-0.5 text-[10.5px] font-medium hover:bg-[var(--bg-subtle)] shrink-0 ap-ease"
+            className="px-1.5 py-0.5 rounded-[6px] inline-flex items-center gap-0.5 text-[11px] font-medium hover:bg-[var(--bg-subtle)] shrink-0 ap-ease"
             style={{ color: 'var(--text-3)' }}
           >
             <ArrowUp className="w-3 h-3" />
@@ -614,13 +611,13 @@ export function DocOutlinePanel({
     );
   };
 
-  // 形态 A：216px 常驻轨道侧栏
+  // 形态 A：212px 常驻水深计大纲栏（透明叠加在等深线画布右侧）
   if (!floating) {
     return (
       <aside
-        className="w-[216px] shrink-0 h-full overflow-hidden ap-glass-l1 flex flex-col"
+        className="w-[212px] shrink-0 h-full overflow-hidden flex flex-col"
         style={{
-          borderLeft: '1px solid var(--hairline)',
+          borderLeft: '0.5px solid var(--hairline-soft)',
         }}
       >
         {renderOutlineBody(false)}
@@ -681,7 +678,7 @@ export function DocOutlinePanel({
         aria-label={t.kbTocTitle}
       >
         {miniBarContent}
-        <span className="ap-toc-minibar-pct">{clampedPercent}%</span>
+        <span className="ap-toc-minibar-pct ap-din">{clampedPercent}%</span>
       </button>
 
       {/* 悬停滑出的 244px L3 毛玻璃完整大纲卡片 */}

@@ -58,8 +58,6 @@ export function DocTabsBar({
   const [ctxMenuPos, setCtxMenuPos] = useState<{ top: number; left: number } | null>(null);
   const ctxMenuRef = useRef<HTMLDivElement | null>(null);
   const tabsScrollRef = useRef<HTMLDivElement | null>(null);
-  const [overflowLeft, setOverflowLeft] = useState(false);
-  const [overflowRight, setOverflowRight] = useState(false);
   const [dragState, setDragState] = useState<{
     srcPath: string;
     targetIndex: number;
@@ -78,27 +76,6 @@ export function DocTabsBar({
     }, 0);
   };
 
-  /** 刷新标签列表左右溢出渐隐提示状态 */
-  const syncOverflowIndicators = () => {
-    const el = tabsScrollRef.current;
-    if (!el) {
-      setOverflowLeft(false);
-      setOverflowRight(false);
-      return;
-    }
-    setOverflowLeft(el.scrollLeft > 4);
-    setOverflowRight(el.scrollLeft + el.clientWidth < el.scrollWidth - 4);
-  };
-
-  useEffect(() => {
-    syncOverflowIndicators();
-    const el = tabsScrollRef.current;
-    if (!el || typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver(() => syncOverflowIndicators());
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [openTabs, activeDocPath]);
-
   // 以原生非被动 wheel 监听把纵向滚轮转为标签横向滚动，避免 React 19 根 passive 监听导致 preventDefault 警告
   useEffect(() => {
     const el = tabsScrollRef.current;
@@ -108,7 +85,6 @@ export function DocTabsBar({
       if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
         e.preventDefault();
         el.scrollLeft += e.deltaY;
-        syncOverflowIndicators();
       }
     };
     el.addEventListener('wheel', onWheel, { passive: false });
@@ -122,7 +98,6 @@ export function DocTabsBar({
       `[data-tab-path="${CSS.escape(activeDocPath)}"]`,
     );
     activeEl?.scrollIntoView({ behavior: 'smooth', inline: 'nearest', block: 'nearest' });
-    requestAnimationFrame(syncOverflowIndicators);
   }, [activeDocPath, openTabs.length]);
 
   useEffect(() => {
@@ -249,21 +224,20 @@ export function DocTabsBar({
   return (
     <>
       <div
-        className="h-[34px] px-2.5 flex items-center gap-1 shrink-0 select-none overflow-hidden"
+        className="h-[36px] px-3 flex items-center gap-1.5 shrink-0 select-none overflow-hidden"
         style={{
-          background: 'color-mix(in srgb, var(--bg-subtle) 50%, var(--bg-card))',
-          borderBottom: '1px solid var(--hairline-soft)',
+          borderBottom: '0.5px solid var(--hairline-soft)',
         }}
         onClick={() => setCtxMenu(null)}
       >
         {/* 前进 / 后退历史导航 */}
-        <div className="flex items-center gap-0.5 shrink-0 pr-1" style={{ borderRight: '1px solid var(--hairline-soft)' }}>
+        <div className="flex items-center gap-0.5 shrink-0 pr-1.5" style={{ borderRight: '0.5px solid var(--hairline-soft)' }}>
           <button
             type="button"
             disabled={!canGoBack}
             onClick={onGoBack}
             title={zh ? '后退 (⌘[ / Ctrl+[)' : 'Back (⌘[ / Ctrl+[)'}
-            className="w-6 h-6 rounded-[6px] inline-flex items-center justify-center hover:bg-[var(--bg-subtle-hover)] disabled:opacity-30"
+            className="w-6 h-6 rounded-full inline-flex items-center justify-center hover:bg-[var(--bg-subtle-hover)] disabled:opacity-30 ap-ease"
             style={{ color: 'var(--text-2)' }}
           >
             <ChevronLeft className="w-3.5 h-3.5" />
@@ -273,28 +247,18 @@ export function DocTabsBar({
             disabled={!canGoForward}
             onClick={onGoForward}
             title={zh ? '前进 (⌘] / Ctrl+])' : 'Forward (⌘] / Ctrl+])'}
-            className="w-6 h-6 rounded-[6px] inline-flex items-center justify-center hover:bg-[var(--bg-subtle-hover)] disabled:opacity-30"
+            className="w-6 h-6 rounded-full inline-flex items-center justify-center hover:bg-[var(--bg-subtle-hover)] disabled:opacity-30 ap-ease"
             style={{ color: 'var(--text-2)' }}
           >
             <ChevronRight className="w-3.5 h-3.5" />
           </button>
         </div>
 
-        {/* 可横向滚动的文档标签列表（支持滚轮横滑、溢出渐隐提示、激活项自动入视口与拖拽排序） */}
+        {/* 可横向滚动的玻璃胶囊文档标签列表 */}
         <div className="relative flex-1 min-w-0 h-full flex items-center overflow-hidden">
-          {overflowLeft && (
-            <div
-              className="pointer-events-none absolute left-0 top-0 bottom-0 w-5 z-10"
-              style={{
-                background:
-                  'linear-gradient(to right, color-mix(in srgb, var(--bg-subtle) 65%, var(--bg-card)), transparent)',
-              }}
-            />
-          )}
           <div
             ref={tabsScrollRef}
-            onScroll={syncOverflowIndicators}
-            className="flex-1 min-w-0 flex items-center gap-1 overflow-x-auto no-scrollbar py-1"
+            className="flex-1 min-w-0 flex items-center gap-1.5 overflow-x-auto no-scrollbar py-1"
           >
           {openTabs.map((tabPath, tabIdx) => {
             const active = tabPath === activeDocPath;
@@ -309,6 +273,13 @@ export function DocTabsBar({
               dragState !== null &&
               tabIdx === openTabs.length - 1 &&
               dragState.targetIndex === openTabs.length;
+            let tabClass =
+              'relative group max-w-[190px] h-[26px] px-2.5 rounded-full inline-flex items-center gap-1.5 cursor-pointer shrink-0 ap-ease';
+            if (active) {
+              tabClass += ' ap-lg ap-lg-lens';
+            } else {
+              tabClass += ' hover:bg-[var(--bg-subtle)]';
+            }
             return (
               <div
                 key={tabPath}
@@ -333,24 +304,21 @@ export function DocTabsBar({
                   e.stopPropagation();
                   setCtxMenu({ relPath: tabPath, x: e.clientX, y: e.clientY });
                 }}
-                className="relative group max-w-[180px] h-[26px] px-2 rounded-[7px] inline-flex items-center gap-1.5 cursor-pointer shrink-0 ap-ease"
+                className={tabClass}
                 style={{
-                  background: active ? 'var(--bg-card)' : 'transparent',
                   color: active ? 'var(--text-1)' : 'var(--text-3)',
-                  border: active ? '1px solid var(--hairline)' : '1px solid transparent',
-                  boxShadow: active ? 'var(--seg-active-shadow)' : 'none',
                   opacity: isDraggingThis ? 0.45 : 1,
                 }}
               >
                 {showInsertBefore && (
                   <span
-                    className="pointer-events-none absolute -left-[3px] top-1 bottom-1 w-[2px] rounded-full"
+                    className="pointer-events-none absolute -left-[4px] top-1 bottom-1 w-[2px] rounded-full"
                     style={{ background: 'var(--accent)' }}
                   />
                 )}
                 {showInsertAfterLast && (
                   <span
-                    className="pointer-events-none absolute -right-[3px] top-1 bottom-1 w-[2px] rounded-full"
+                    className="pointer-events-none absolute -right-[4px] top-1 bottom-1 w-[2px] rounded-full"
                     style={{ background: 'var(--accent)' }}
                   />
                 )}
@@ -365,7 +333,7 @@ export function DocTabsBar({
                 <span className="truncate text-[12px] font-medium">{label}</span>
                 {isPdf && (
                   <span
-                    className="text-[9px] px-1 rounded-[4px] shrink-0 font-semibold uppercase"
+                    className="text-[9.5px] px-1 rounded-[4px] shrink-0 font-semibold ap-din"
                     style={{ background: 'var(--status-red-soft)', color: 'var(--status-red)' }}
                   >
                     PDF
@@ -392,7 +360,7 @@ export function DocTabsBar({
                       e.stopPropagation();
                       onCloseTab(tabPath);
                     }}
-                    className="w-4 h-4 rounded-[4px] inline-flex items-center justify-center opacity-0 group-hover:opacity-100 hover:bg-[var(--bg-subtle-hover)] shrink-0"
+                    className="w-4 h-4 rounded-full inline-flex items-center justify-center opacity-0 group-hover:opacity-100 hover:bg-[var(--bg-subtle-hover)] shrink-0"
                     style={{ color: 'var(--text-3)' }}
                     aria-label={zh ? '关闭标签' : 'Close tab'}
                   >
@@ -403,28 +371,19 @@ export function DocTabsBar({
             );
           })}
           </div>
-          {overflowRight && (
-            <div
-              className="pointer-events-none absolute right-0 top-0 bottom-0 w-5 z-10"
-              style={{
-                background:
-                  'linear-gradient(to left, color-mix(in srgb, var(--bg-subtle) 65%, var(--bg-card)), transparent)',
-              }}
-            />
-          )}
         </div>
 
         {/* 右侧标签栏收起按钮 */}
         {onHideTabs && (
           <div
-            className="shrink-0 pl-1 flex items-center"
-            style={{ borderLeft: '1px solid var(--hairline-soft)' }}
+            className="shrink-0 pl-1.5 flex items-center"
+            style={{ borderLeft: '0.5px solid var(--hairline-soft)' }}
           >
             <button
               type="button"
               onClick={onHideTabs}
               title={zh ? '收起标签栏（可在视图设置中重新显示）' : 'Hide tabs bar'}
-              className="w-6 h-6 rounded-[6px] inline-flex items-center justify-center hover:bg-[var(--bg-subtle-hover)] ap-ease"
+              className="w-6 h-6 rounded-full inline-flex items-center justify-center hover:bg-[var(--bg-subtle-hover)] ap-ease"
               style={{ color: 'var(--text-4)' }}
             >
               <EyeOff className="w-3 h-3" />
@@ -451,7 +410,7 @@ export function DocTabsBar({
               visibility: ctxMenuPos ? 'visible' : 'hidden',
               zIndex: 48,
             }}
-            className="w-44 py-1 rounded-[10px] ap-glass-float"
+            className="w-44 py-1 rounded-[12px] ap-glass-float"
             onClick={(e) => e.stopPropagation()}
           >
             <button

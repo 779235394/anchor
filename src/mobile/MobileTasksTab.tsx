@@ -26,9 +26,27 @@ import {
   getProjectColorMeta,
   pickNextProjectColor,
 } from '@/domain/projectColor';
+import { parseLocalDate } from '@/domain/date';
 import { getTaskDisplayTitle, getTaskSecondaryPreview } from '@/domain/taskContent';
+import { TodayGauge } from '@/components/TodayGauge';
 import { formatMobileApiError, mobileApi } from './api';
 import type { MobileConfirmOptions } from './MobileConfirmDialog';
+
+/** 将毫秒时间戳格式化为本地 YYYY-MM-DD 日期串 */
+function formatLocalYmd(ts: number): string {
+  const d = new Date(ts);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+/** 计算逾期天数（due 早于 today 时返回正整数，否则返回 0） */
+function calcOverdueDays(due: string | undefined, today: string): number {
+  if (!due || due >= today) return 0;
+  const diff = parseLocalDate(today).getTime() - parseLocalDate(due).getTime();
+  return Math.max(0, Math.round(diff / 86_400_000));
+}
 
 type TasksSubView = 'list' | 'board' | 'projects';
 type ListFilter = 'today' | 'overdue' | 'open' | 'all';
@@ -87,7 +105,17 @@ export function MobileTasksTab({
   const [boardStatus, setBoardStatus] = useState<TaskStatus>('todo');
   const [query, setQuery] = useState('');
   const [busyTaskIds, setBusyTaskIds] = useState<Record<string, boolean>>({});
+  const [sonarSeqMap, setSonarSeqMap] = useState<Record<string, number>>({});
   const busyTaskRef = useRef<Set<string>>(new Set());
+  const sonarTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
+
+  useEffect(() => {
+    return () => {
+      for (const timer of Object.values(sonarTimersRef.current)) {
+        clearTimeout(timer);
+      }
+    };
+  }, []);
 
   // 响应全局搜索点击项目：切回待办列表并按该项目展示全部任务
   useEffect(() => {
@@ -118,6 +146,35 @@ export function MobileTasksTab({
       }).length,
     [tasks, projectFilter, today],
   );
+
+  // 顶部「今日锚点」迷你表盘统计（今日未完成池 + 今日已完成）
+  const todaySummary = useMemo(() => {
+    let openToday = 0;
+    let doneToday = 0;
+    let overdueTotal = 0;
+    for (const t of tasks) {
+      const done = t.done || t.status === 'done';
+      if (done) {
+        const doneDay = t.doneAt ? formatLocalYmd(t.doneAt) : '';
+        if (doneDay === today || (!doneDay && t.due === today)) {
+          doneToday += 1;
+        }
+      } else {
+        if (!t.due || t.due <= today) {
+          openToday += 1;
+        }
+        if (t.due && t.due < today) {
+          overdueTotal += 1;
+        }
+      }
+    }
+    return {
+      open: openToday,
+      done: doneToday,
+      total: openToday + doneToday,
+      overdue: overdueTotal,
+    };
+  }, [tasks, today]);
 
   const filteredListTasks = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -184,8 +241,27 @@ export function MobileTasksTab({
     }
   };
 
+  /** 触发单条待办完成声呐波纹（900ms 后自动清理状态） */
+  const triggerSonar = (taskId: string) => {
+    setSonarSeqMap((prev) => ({ ...prev, [taskId]: (prev[taskId] || 0) + 1 }));
+    if (sonarTimersRef.current[taskId]) {
+      clearTimeout(sonarTimersRef.current[taskId]);
+    }
+    sonarTimersRef.current[taskId] = setTimeout(() => {
+      setSonarSeqMap((prev) => {
+        const next = { ...prev };
+        delete next[taskId];
+        return next;
+      });
+      delete sonarTimersRef.current[taskId];
+    }, 950);
+  };
+
   const handleToggleDone = async (task: Task) => {
     const nextDone = !(task.done || task.status === 'done');
+    if (nextDone) {
+      triggerSonar(task.id);
+    }
     await runTaskMutation(task.id, () => mobileApi.updateTask(task.id, { done: nextDone }));
   };
 
@@ -258,8 +334,11 @@ export function MobileTasksTab({
   const renderTaskRow = (task: Task, showFlowBtn = false) => {
     const done = task.done || task.status === 'done';
     const busy = !!busyTaskIds[task.id];
+    const sonarSeq = sonarSeqMap[task.id] || 0;
     const st: TaskStatus = task.status || (done ? 'done' : 'todo');
-    const overdue = !done && !!task.due && task.due < today;
+    const overdueDays = done ? 0 : calcOverdueDays(task.due, today);
+    const overdue = overdueDays > 0;
+    const rolloverCount = task.rolls || 0;
     const proj = task.projectId ? projectMap.get(task.projectId) : undefined;
     const projMeta = proj ? getProjectColorMeta(proj) : null;
     const displayTitle = getTaskDisplayTitle(task, lang);
@@ -268,11 +347,31 @@ export function MobileTasksTab({
     const otherAttCount = (task.attachments || []).filter((a) => a.kind !== 'image').length;
     const flowMeta = STATUS_META[st];
 
+    let checkBg = `color-mix(in srgb, ${PRIO_COLORS[task.prio]} 10%, transparent)`;
+    let checkBorder = `1.6px solid ${PRIO_COLORS[task.prio]}`;
+    if (done) {
+      checkBg = 'var(--status-green)';
+      checkBorder = '1.6px solid var(--status-green)';
+    }
+
     return (
       <div
         key={task.id}
-        className="ap-card px-3 py-2.5 flex items-start gap-2"
+        className="relative rounded-[12px] px-3 py-2.5 flex items-start gap-2 overflow-hidden"
+        style={{
+          background: 'var(--surface)',
+          border: '0.5px solid var(--line)',
+        }}
       >
+        {/* 逾期任务行首 2px 航标红竖条 */}
+        {overdue && (
+          <span
+            aria-hidden="true"
+            className="absolute left-0 top-2 bottom-2 w-[2px] rounded-r-full"
+            style={{ background: 'var(--status-red)' }}
+          />
+        )}
+
         <button
           type="button"
           disabled={busy}
@@ -281,23 +380,42 @@ export function MobileTasksTab({
           aria-label={zh ? '切换任务完成状态' : 'Toggle task completion'}
         >
           <span
-            className="w-[21px] h-[21px] rounded-full inline-flex items-center justify-center transition-colors"
+            className="relative w-[20px] h-[20px] rounded-full inline-flex items-center justify-center transition-colors"
             style={{
-              background: done ? 'var(--accent)' : 'transparent',
-              border: done ? '2px solid var(--accent)' : `2px solid ${PRIO_COLORS[task.prio]}`,
+              background: checkBg,
+              border: checkBorder,
               color: '#ffffff',
             }}
           >
-            {done && <Check className="w-3.5 h-3.5" strokeWidth={2.8} />}
+            {sonarSeq > 0 && (
+              <span key={sonarSeq} aria-hidden="true" className="pointer-events-none">
+                <span className="ap-sonar-ring" />
+                <span className="ap-sonar-ring ap-sonar-ring-2" />
+                <span className="ap-sonar-ring ap-sonar-ring-3" />
+              </span>
+            )}
+            {done && <Check className="w-3 h-3" strokeWidth={3} />}
           </span>
         </button>
 
         <div className="min-w-0 flex-1" onClick={() => onEditTask(task)}>
-          <div
-            className={`text-[14.5px] font-medium leading-snug break-words ${done ? 'line-through opacity-55' : ''}`}
-            style={{ color: 'var(--text-1)' }}
-          >
-            {displayTitle}
+          <div className="flex items-start justify-between gap-2">
+            <div
+              className={`text-[14.5px] font-medium leading-snug break-words min-w-0 flex-1 ${done ? 'line-through opacity-55' : ''}`}
+              style={{ color: 'var(--text-1)' }}
+            >
+              {displayTitle}
+            </div>
+            {(overdue || rolloverCount > 0) && (
+              <div className="flex items-center gap-1.5 shrink-0 pt-0.5 ap-din text-[12px] font-bold">
+                {rolloverCount > 0 && (
+                  <span style={{ color: 'var(--status-orange)' }}>↻{rolloverCount}</span>
+                )}
+                {overdue && (
+                  <span style={{ color: 'var(--status-red)' }}>{overdueDays}d</span>
+                )}
+              </div>
+            )}
           </div>
           {notePreview && (
             <div className="mt-0.5 text-[12.5px] truncate" style={{ color: 'var(--text-3)' }}>
@@ -306,7 +424,7 @@ export function MobileTasksTab({
           )}
           <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px]">
             <span
-              className="px-1.5 py-0.5 rounded-[6px] font-semibold"
+              className="px-1.5 py-0.5 rounded-[6px] font-semibold ap-din"
               style={{
                 background: 'var(--bg-subtle)',
                 color: PRIO_COLORS[task.prio],
@@ -325,7 +443,7 @@ export function MobileTasksTab({
             )}
             {task.due && (
               <span
-                className="px-1.5 py-0.5 rounded-[6px] inline-flex items-center gap-1 font-medium"
+                className="px-1.5 py-0.5 rounded-[6px] inline-flex items-center gap-1 font-medium ap-din"
                 style={{
                   background: overdue ? 'var(--status-red-soft)' : 'var(--bg-subtle)',
                   color: overdue ? 'var(--status-red)' : 'var(--text-2)',
@@ -348,7 +466,7 @@ export function MobileTasksTab({
             )}
             {imgCount > 0 && (
               <span
-                className="px-1.5 py-0.5 rounded-[6px] inline-flex items-center gap-0.5"
+                className="px-1.5 py-0.5 rounded-[6px] inline-flex items-center gap-0.5 ap-din"
                 style={{ background: 'var(--bg-subtle)', color: 'var(--text-3)' }}
               >
                 <ImageIcon className="w-3 h-3" />
@@ -357,7 +475,7 @@ export function MobileTasksTab({
             )}
             {otherAttCount > 0 && (
               <span
-                className="px-1.5 py-0.5 rounded-[6px] inline-flex items-center gap-0.5"
+                className="px-1.5 py-0.5 rounded-[6px] inline-flex items-center gap-0.5 ap-din"
                 style={{ background: 'var(--bg-subtle)', color: 'var(--text-3)' }}
               >
                 <Paperclip className="w-3 h-3" />
@@ -367,7 +485,7 @@ export function MobileTasksTab({
           </div>
 
           {showFlowBtn && flowMeta.next && (
-            <div className="mt-2 pt-2 flex items-center justify-between gap-2" style={{ borderTop: '1px solid var(--hairline-soft)' }}>
+            <div className="mt-2 pt-2 flex items-center justify-between gap-2" style={{ borderTop: '0.5px solid var(--hairline-soft)' }}>
               <div className="flex items-center gap-1">
                 {TASK_STATUS_ORDER.filter((s) => s !== st).map((target) => (
                   <button
@@ -398,15 +516,43 @@ export function MobileTasksTab({
 
   return (
     <div className="h-full flex flex-col">
-      {/* Sub-view switcher: List / Board / Projects */}
+      {/* Mini Today Gauge + Sub-view switcher */}
       <div className="px-4 pt-2.5 pb-2 space-y-2.5 shrink-0">
-        <div
-          className="grid grid-cols-3 p-[3px] rounded-[10px]"
-          style={{
-            background: 'var(--bg-subtle)',
-            border: '1px solid var(--hairline-soft)',
-          }}
-        >
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="-mb-3 -mt-1 shrink-0">
+              <TodayGauge
+                compact
+                today={today}
+                done={todaySummary.done}
+                total={todaySummary.total}
+                lang={lang}
+              />
+            </div>
+            <div className="flex items-baseline gap-2.5 text-[12px] min-w-0 flex-wrap">
+              <span style={{ color: 'var(--text-2)' }}>
+                <span className="ap-din text-[15px] font-bold mr-0.5" style={{ color: 'var(--text-1)' }}>
+                  {todaySummary.open}
+                </span>
+                {zh ? '今日' : 'today'}
+              </span>
+              {todaySummary.overdue > 0 && (
+                <span style={{ color: 'var(--status-red)' }}>
+                  <span className="ap-din text-[15px] font-bold mr-0.5">{todaySummary.overdue}</span>
+                  {zh ? '逾期' : 'overdue'}
+                </span>
+              )}
+              <span style={{ color: 'var(--text-3)' }}>
+                <span className="ap-din text-[15px] font-bold mr-0.5" style={{ color: 'var(--text-2)' }}>
+                  {todaySummary.done}
+                </span>
+                {zh ? '完成' : 'done'}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-3 p-[3px] rounded-[11px] ap-lg ap-lg-field">
           {(
             [
               { key: 'list', label: zh ? '列表' : 'List' },
@@ -420,11 +566,9 @@ export function MobileTasksTab({
                 key={item.key}
                 type="button"
                 onClick={() => setSubView(item.key)}
-                className="py-1.5 rounded-[8px] text-[13px] font-semibold"
+                className={`py-1.5 rounded-[8px] text-[13px] font-semibold transition-colors ${active ? 'ap-lg ap-lg-lens' : ''}`}
                 style={{
-                  background: active ? 'var(--seg-active-bg)' : 'transparent',
                   color: active ? 'var(--text-1)' : 'var(--text-3)',
-                  boxShadow: active ? 'var(--seg-active-shadow)' : 'none',
                 }}
               >
                 {item.label}
@@ -490,7 +634,7 @@ export function MobileTasksTab({
                     >
                       <span>{f.label}</span>
                       {f.badge > 0 && (
-                        <span className="text-[11px] font-semibold opacity-90">{f.badge}</span>
+                        <span className="text-[11px] font-semibold opacity-90 ap-din">{f.badge}</span>
                       )}
                     </button>
                   );
@@ -545,11 +689,11 @@ export function MobileTasksTab({
                       className="py-1.5 px-1 rounded-[10px] text-[12px] font-semibold flex items-center justify-center gap-1"
                       style={{
                         background: active ? 'var(--accent)' : 'var(--bg-subtle)',
-                        color: active ? '#ffffff' : 'var(--text-2)',
+                        color: active ? 'var(--accent-ink)' : 'var(--text-2)',
                       }}
                     >
                       <span>{zh ? STATUS_META[st].zh : STATUS_META[st].en}</span>
-                      <span className="opacity-80 text-[11px]">{count}</span>
+                      <span className="opacity-80 text-[11px] ap-din">{count}</span>
                     </button>
                   );
                 })}
@@ -560,7 +704,7 @@ export function MobileTasksTab({
       </div>
 
       {/* Main Content */}
-      <div className="flex-1 overflow-y-auto m-scroll px-4 pb-24 space-y-2.5">
+      <div className="flex-1 overflow-y-auto m-scroll px-4 pb-28 space-y-2.5">
         {subView === 'list' && (
           <>
             {filteredListTasks.length === 0 ? (
@@ -625,7 +769,7 @@ export function MobileTasksTab({
                       >
                         {p.name}
                       </span>
-                      <span className="text-[12px]" style={{ color: 'var(--text-3)' }}>
+                      <span className="text-[12px] ap-din" style={{ color: 'var(--text-3)' }}>
                         {openCount}/{projTasks.length}
                       </span>
                       <button
@@ -737,7 +881,7 @@ export function MobileTasksTab({
           }
           className="ap-btn-primary fixed right-5 m-fab-bottom z-30 w-13 h-13 rounded-full inline-flex items-center justify-center"
           style={{
-            boxShadow: '0 6px 20px color-mix(in srgb, var(--accent) 40%, transparent)',
+            boxShadow: 'var(--shadow-md)',
           }}
           aria-label={zh ? '新建待办' : 'New task'}
         >
@@ -755,7 +899,7 @@ export function MobileTasksTab({
           <div
             role="dialog"
             aria-modal="true"
-            className="w-full max-w-[360px] rounded-[16px] p-4 space-y-4 ap-glass-modal"
+            className="w-full max-w-[360px] rounded-[18px] p-4 space-y-4 ap-lg ap-lg-thick"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="text-[15px] font-semibold" style={{ color: 'var(--text-1)' }}>

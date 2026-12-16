@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { relaunch } from '@tauri-apps/plugin-process';
 import {
   Camera,
@@ -35,6 +36,7 @@ import {
 } from '@/domain/screenshotOcr';
 import type { ClipboardRetention } from '@/domain/types';
 import { ShortcutRecorder } from '@/components/ShortcutRecorder';
+import { GlassSelect } from '@/components/GlassSelect';
 import { ConfirmDialog } from '@/components/Dialogs';
 import { clipboardApi } from '@/services/clipboard';
 import { screenshotApi } from '@/services/screenshot';
@@ -80,7 +82,17 @@ function TogglePill({
   );
 }
 
-export const ClipboardAndScreenshotSettingsCard: React.FC = () => {
+export interface ClipboardAndScreenshotSettingsProps {
+  /** 按双栏设置分类按需渲染：shortcuts 仅渲染剪贴板/截图快捷键；clipboard_screenshot 渲染策略、离线翻译与系统权限；all 渲染全部 */
+  section?: 'shortcuts' | 'clipboard_screenshot' | 'all';
+  /** 是否以无外框分组行呈现（融入设置双栏右侧内容区） */
+  frameless?: boolean;
+}
+
+export const ClipboardAndScreenshotSettingsCard: React.FC<ClipboardAndScreenshotSettingsProps> = ({
+  section = 'all',
+  frameless = false,
+}) => {
   const config = useWorkbenchStore((s) => s.config);
   const updateConfig = useWorkbenchStore((s) => s.updateConfig);
   const updateClipboardShortcut = useWorkbenchStore((s) => s.updateClipboardShortcut);
@@ -352,119 +364,205 @@ export const ClipboardAndScreenshotSettingsCard: React.FC = () => {
     }
   };
 
+  const showShortcutsPart = section === 'all' || section === 'shortcuts';
+  const showDetailPart = section === 'all' || section === 'clipboard_screenshot';
+  const wrapClass = frameless ? 'space-y-5' : 'ap-card p-5 space-y-5';
+
   return (
-    <section className="ap-card p-5 space-y-5">
-      {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2">
-          <ClipboardList className="w-4 h-4" style={{ color: 'var(--accent)' }} />
-          <div>
-            <h2 className="text-[14.5px] font-semibold">
-              {zh ? '剪贴板历史（自然悬链衣夹）与进阶截图' : 'Clipboard Clothesline & Screenshot'}
-            </h2>
-            <p className="text-[12px]" style={{ color: 'var(--text-3)' }}>
-              {zh
-                ? '仅存本机缓存目录、绝不进入 Git；仅收录文本与图片，自动跳过文件复制与密码管理器'
-                : 'Stored strictly in local app cache (never in Git). Records text & images only; skips file copies & password managers.'}
-            </p>
-          </div>
-        </div>
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            disabled={!desktop}
-            onClick={() => void clipboardApi.toggleWindow()}
-            className="ap-btn ap-btn-sm"
+    <section className={wrapClass}>
+      {/* 快捷键分类：剪贴板与截图 2 组开关及热键录制 */}
+      {showShortcutsPart && (
+        <div className="space-y-4">
+          <div
+            className="pt-4 space-y-3.5"
+            style={{ borderTop: frameless ? '0.5px solid var(--hairline-soft)' : 'none' }}
           >
-            <ClipboardList className="w-3.5 h-3.5" />
-            {zh ? '呼出晾衣绳' : 'Show Clothesline'}
-          </button>
-          <button
-            type="button"
-            disabled={!desktop}
-            onClick={() => void screenshotApi.startScreenshot()}
-            className="ap-btn ap-btn-primary ap-btn-sm"
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <ClipboardList className="w-4 h-4" style={{ color: 'var(--accent)' }} />
+                <h3 className="text-[14px] font-semibold">
+                  {zh ? '剪贴板晾衣绳' : 'Clipboard Clothesline'}
+                </h3>
+              </div>
+              <button
+                type="button"
+                disabled={!desktop}
+                onClick={() => void clipboardApi.toggleWindow()}
+                className="ap-btn ap-btn-sm"
+              >
+                <ClipboardList className="w-3.5 h-3.5" />
+                {zh ? '呼出晾衣绳' : 'Show Clothesline'}
+              </button>
+            </div>
+
+            <div className="flex items-center justify-between gap-4">
+              <div>
+                <div className="text-[13.5px] font-medium">
+                  {zh ? '启用系统剪贴板监听与晾衣绳浮窗' : 'Enable Clipboard History & Clothesline'}
+                </div>
+                <div className="text-[12px]" style={{ color: 'var(--text-3)' }}>
+                  {zh
+                    ? '自动收录全系统任意应用的复制内容与本软件截图，点击卡片直接粘贴回原窗口'
+                    : 'Records copies across all apps & Anchor screenshots; clicking a card auto-pastes back.'}
+                </div>
+              </div>
+              <TogglePill
+                checked={clipboardEnabled}
+                onToggle={() => void updateClipboardShortcut(clipboardShortcut, !clipboardEnabled)}
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="text-[13px] font-medium">
+                {zh ? '呼出晾衣绳浮窗全局快捷键' : 'Clipboard Clothesline Shortcut'}
+              </div>
+              <ShortcutRecorder
+                value={clipboardShortcut}
+                defaultValue={defaultClipboardShortcut()}
+                disabled={!clipboardEnabled}
+                lang={config.lang}
+                onChange={(next) => updateClipboardShortcut(next, clipboardEnabled)}
+              />
+            </div>
+          </div>
+
+          <div
+            className="pt-4 space-y-3.5"
+            style={{ borderTop: '0.5px solid var(--hairline-soft)' }}
           >
-            <Camera className="w-3.5 h-3.5" />
-            {zh ? '立即截图' : 'Capture Now'}
-          </button>
-        </div>
-      </div>
-
-      {/* Part 1: Clipboard Clothesline */}
-      <div className="space-y-3.5 pt-3.5" style={{ borderTop: '1px solid var(--hairline-soft)' }}>
-        <div className="flex items-center justify-between gap-4">
-          <div>
-            <div className="text-[13.5px] font-medium">
-              {zh ? '启用系统剪贴板监听与晾衣绳浮窗' : 'Enable Clipboard History & Clothesline'}
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <Camera className="w-4 h-4" style={{ color: 'var(--accent)' }} />
+                <h3 className="text-[14px] font-semibold">
+                  {zh ? '区域截图与屏幕贴图' : 'Area Screenshot & Screen Pins'}
+                </h3>
+              </div>
+              <button
+                type="button"
+                disabled={!desktop}
+                onClick={() => void screenshotApi.startScreenshot()}
+                className="ap-btn ap-btn-primary ap-btn-sm"
+              >
+                <Camera className="w-3.5 h-3.5" />
+                {zh ? '立即截图' : 'Capture Now'}
+              </button>
             </div>
-            <div className="text-[12px]" style={{ color: 'var(--text-3)' }}>
-              {zh
-                ? '自动收录全系统任意应用的复制内容与本软件截图，点击卡片直接粘贴回原窗口'
-                : 'Records copies across all apps & Anchor screenshots; clicking a card auto-pastes back.'}
+
+            <div className="flex items-center justify-between gap-4">
+              <div>
+                <div className="text-[13.5px] font-medium">
+                  {zh ? '启用全局截图快捷键' : 'Enable Global Screenshot Shortcut'}
+                </div>
+                <div className="text-[12px]" style={{ color: 'var(--text-3)' }}>
+                  {zh
+                    ? '支持自由框选、8× 放大镜按 C 取色、标注、原位提字划选、本地离线翻译与屏幕贴图'
+                    : 'Freeform selection, 8× color magnifier (C), annotations, in-place OCR text selection, offline translation, and floating screen pins.'}
+                </div>
+              </div>
+              <TogglePill
+                checked={screenshotEnabled}
+                onToggle={() => void updateScreenshotShortcut(screenshotShortcut, !screenshotEnabled)}
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="text-[13px] font-medium">
+                {zh ? '区域截图全局快捷键' : 'Area Screenshot Shortcut'}
+              </div>
+              <ShortcutRecorder
+                value={screenshotShortcut}
+                defaultValue={defaultScreenshotShortcut()}
+                disabled={!screenshotEnabled}
+                lang={config.lang}
+                onChange={(next) => updateScreenshotShortcut(next, screenshotEnabled)}
+              />
             </div>
           </div>
-          <TogglePill
-            checked={clipboardEnabled}
-            onToggle={() => void updateClipboardShortcut(clipboardShortcut, !clipboardEnabled)}
-          />
         </div>
+      )}
 
-        <div className="space-y-1.5">
-          <div className="text-[13px] font-medium">
-            {zh ? '呼出晾衣绳浮窗全局快捷键' : 'Clipboard Clothesline Shortcut'}
-          </div>
-          <ShortcutRecorder
-            value={clipboardShortcut}
-            defaultValue={defaultClipboardShortcut()}
-            disabled={!clipboardEnabled}
-            lang={config.lang}
-            onChange={(next) => updateClipboardShortcut(next, clipboardEnabled)}
-          />
-        </div>
+      {/* 剪贴板与截图详情分类：策略、缓存统计、应用黑名单、离线翻译语言包与系统权限 */}
+      {showDetailPart && (
+        <>
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="text-[14.5px] font-semibold">
+                  {zh ? '剪贴板缓存策略' : 'Clipboard Cache Policy'}
+                </h3>
+                <p className="text-[12px] mt-0.5" style={{ color: 'var(--text-3)' }}>
+                  {zh
+                    ? '仅存本机缓存目录、不进入 Git；仅收录文本与图片，自动跳过文件复制与密码管理器'
+                    : 'Stored strictly in local app cache (never in Git). Records text & images only; skips file copies & password managers.'}
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={!desktop}
+                  onClick={() => void clipboardApi.toggleWindow()}
+                  className="ap-btn ap-btn-sm"
+                >
+                  <ClipboardList className="w-3.5 h-3.5" />
+                  {zh ? '呼出晾衣绳' : 'Show Clothesline'}
+                </button>
+                <button
+                  type="button"
+                  disabled={!desktop}
+                  onClick={() => void screenshotApi.startScreenshot()}
+                  className="ap-btn ap-btn-primary ap-btn-sm"
+                >
+                  <Camera className="w-3.5 h-3.5" />
+                  {zh ? '立即截图' : 'Capture Now'}
+                </button>
+              </div>
+            </div>
 
-        {/* Retention & Max Cache Size */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-          <label className="space-y-1">
-            <span className="text-[12.5px] font-medium" style={{ color: 'var(--text-2)' }}>
+            {/* Retention & Max Cache Size */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+          <div className="space-y-1">
+            <span className="text-[12.5px] font-medium block" style={{ color: 'var(--text-2)' }}>
               {zh ? '本地缓存保留时长' : 'Cache Retention'}
             </span>
-            <select
+            <GlassSelect
               value={clipboardRetention}
-              onChange={(e) =>
+              onChange={(nextVal) =>
                 void updateConfig({
-                  clipboardRetention: e.target.value as ClipboardRetention,
+                  clipboardRetention: nextVal as ClipboardRetention,
                 })
               }
-              className="ap-input w-full text-[13px]"
-            >
-              {CLIPBOARD_RETENTION_OPTIONS.map((opt) => (
-                <option key={opt} value={opt}>
-                  {retentionLabel(opt)}
-                </option>
-              ))}
-            </select>
-          </label>
+              ariaLabel={zh ? '本地缓存保留时长' : 'Cache Retention'}
+              size="md"
+              className="w-full"
+              options={CLIPBOARD_RETENTION_OPTIONS.map((opt) => ({
+                value: opt,
+                label: retentionLabel(opt),
+              }))}
+            />
+          </div>
 
-          <label className="space-y-1">
-            <span className="text-[12.5px] font-medium" style={{ color: 'var(--text-2)' }}>
+          <div className="space-y-1">
+            <span className="text-[12.5px] font-medium block" style={{ color: 'var(--text-2)' }}>
               {zh ? '非收藏缓存容量上限' : 'Non-Starred Cache Size Limit'}
             </span>
-            <select
-              value={clipboardMaxSizeMb}
-              onChange={(e) =>
-                void updateConfig({ clipboardMaxSizeMb: Number(e.target.value) || 500 })
+            <GlassSelect
+              value={String(clipboardMaxSizeMb)}
+              onChange={(nextVal) =>
+                void updateConfig({ clipboardMaxSizeMb: Number(nextVal) || 500 })
               }
-              className="ap-input w-full text-[13px]"
-            >
-              {CLIPBOARD_MAX_SIZE_OPTIONS.map((mb) => (
-                <option key={mb} value={mb}>
-                  {mb >= 1024 ? '1 GB' : `${mb} MB`}
-                  {mb === 500 ? (zh ? '（默认）' : ' (Default)') : ''}
-                </option>
-              ))}
-            </select>
-          </label>
+              ariaLabel={zh ? '非收藏缓存容量上限' : 'Non-Starred Cache Size Limit'}
+              size="md"
+              className="w-full"
+              options={CLIPBOARD_MAX_SIZE_OPTIONS.map((mb) => {
+                const base = mb >= 1024 ? '1 GB' : `${mb} MB`;
+                let suffix = '';
+                if (mb === 500) {
+                  suffix = zh ? '（默认）' : ' (Default)';
+                }
+                return { value: String(mb), label: `${base}${suffix}` };
+              })}
+            />
+          </div>
         </div>
 
         {/* Live Cache Stats & One-Click Cleanup */}
@@ -620,12 +718,12 @@ export const ClipboardAndScreenshotSettingsCard: React.FC = () => {
       </div>
 
       {/* Part 2: Screenshot & Screen Pin */}
-      <div className="space-y-3.5 pt-4" style={{ borderTop: '1px solid var(--hairline)' }}>
+      <div className="space-y-3.5 pt-4" style={{ borderTop: '0.5px solid var(--hairline-soft)' }}>
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
             <Camera className="w-4 h-4" style={{ color: 'var(--accent)' }} />
             <h3 className="text-[14px] font-semibold">
-              {zh ? '进阶区域截图与屏幕贴图' : 'Area Screenshot & Screen Pins'}
+              {zh ? '截图贴图与离线翻译' : 'Screen Pins & Offline Translation'}
             </h3>
           </div>
           <button
@@ -637,36 +735,6 @@ export const ClipboardAndScreenshotSettingsCard: React.FC = () => {
             <PinOff className="w-3.5 h-3.5" />
             {zh ? '关闭全部贴图' : 'Close All Pins'}
           </button>
-        </div>
-
-        <div className="flex items-center justify-between gap-4">
-          <div>
-            <div className="text-[13.5px] font-medium">
-              {zh ? '启用全局截图快捷键' : 'Enable Global Screenshot Shortcut'}
-            </div>
-            <div className="text-[12px]" style={{ color: 'var(--text-3)' }}>
-              {zh
-                ? '支持自由框选、8× 放大镜按 C 取色、矩形/箭头/马赛克/文字、原位提字划选、本地离线翻译及跨全屏置顶贴图'
-                : 'Freeform selection, 8× color magnifier (C), annotations, in-place OCR text selection, offline translation, and floating screen pins.'}
-            </div>
-          </div>
-          <TogglePill
-            checked={screenshotEnabled}
-            onToggle={() => void updateScreenshotShortcut(screenshotShortcut, !screenshotEnabled)}
-          />
-        </div>
-
-        <div className="space-y-1.5">
-          <div className="text-[13px] font-medium">
-            {zh ? '区域截图全局快捷键' : 'Area Screenshot Shortcut'}
-          </div>
-          <ShortcutRecorder
-            value={screenshotShortcut}
-            defaultValue={defaultScreenshotShortcut()}
-            disabled={!screenshotEnabled}
-            lang={config.lang}
-            onChange={(next) => updateScreenshotShortcut(next, screenshotEnabled)}
-          />
         </div>
 
         {/* Sub-section: Screenshot Local OCR & Offline Language Packs */}
@@ -737,26 +805,31 @@ export const ClipboardAndScreenshotSettingsCard: React.FC = () => {
             <span className="text-[12.5px] font-medium" style={{ color: 'var(--text-2)' }}>
               {zh ? '默认翻译目标语言' : 'Default Translation Target'}
             </span>
-            <select
+            <GlassSelect
               value={translateTargetPref}
-              onChange={(e) =>
+              onChange={(nextVal) =>
                 void updateConfig({
-                  screenshotTranslateTargetLang: e.target.value as TranslationTargetPref,
+                  screenshotTranslateTargetLang: nextVal as TranslationTargetPref,
                 })
               }
-              className="ap-input text-[12.5px] py-1 px-2.5 w-auto min-w-[200px]"
-            >
-              <option value="auto">
-                {zh
-                  ? '智能互译（中文→英文，其他→简体中文）'
-                  : 'Smart Auto (Chinese → English, Others → Chinese)'}
-              </option>
-              {TRANSLATION_LANGUAGES.map((item) => (
-                <option key={item.code} value={item.code}>
-                  {zh ? item.labelZh : item.labelEn}
-                </option>
-              ))}
-            </select>
+              ariaLabel={zh ? '默认翻译目标语言' : 'Default Translation Target'}
+              size="sm"
+              align="right"
+              menuMinWidth={240}
+              className="min-w-[200px]"
+              options={[
+                {
+                  value: 'auto',
+                  label: zh
+                    ? '智能互译（中文→英文，其他→简体中文）'
+                    : 'Smart Auto (Chinese → English, Others → Chinese)',
+                },
+                ...TRANSLATION_LANGUAGES.map((item) => ({
+                  value: item.code,
+                  label: zh ? item.labelZh : item.labelEn,
+                })),
+              ]}
+            />
           </div>
 
           {/* Single-Language Pack Grid */}
@@ -1054,59 +1127,63 @@ export const ClipboardAndScreenshotSettingsCard: React.FC = () => {
           )}
         </div>
       )}
-
-      {/* One-Click Clear Confirmation Dialog */}
-      {clearModalOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4"
-          style={{ background: 'rgba(15, 23, 42, 0.42)' }}
-          onClick={() => setClearModalOpen(false)}
-        >
-          <div
-            role="dialog"
-            aria-modal="true"
-            className="ap-card w-full max-w-[400px] p-5 space-y-3.5 shadow-2xl"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="text-[15px] font-semibold">
-              {zh ? '确认一键清理剪贴板缓存？' : 'Clear Clipboard Cache?'}
-            </div>
-            <p className="text-[12.5px] leading-relaxed" style={{ color: 'var(--text-2)' }}>
-              {zh
-                ? '此操作仅清理本机缓存目录中的剪贴板历史文本与图片，绝不影响你的工作区数据与 Git 仓库。默认保留「已收藏」卡片。'
-                : 'Deletes cached clipboard items from the local cache directory only. Starred items are preserved by default.'}
-            </p>
-            <label className="flex items-center gap-2 text-[12.5px] cursor-pointer">
-              <input
-                type="checkbox"
-                checked={clearIncludeFavorites}
-                onChange={(e) => setClearIncludeFavorites(e.target.checked)}
-                className="accent-rose-500"
-              />
-              <span>
-                {zh ? '连同「已收藏」卡片一并清空' : 'Also delete starred clipboard items'}
-              </span>
-            </label>
-            <div className="flex justify-end gap-2 pt-1">
-              <button
-                type="button"
-                onClick={() => setClearModalOpen(false)}
-                className="ap-btn ap-btn-sm"
-              >
-                {zh ? '取消' : 'Cancel'}
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleConfirmClear()}
-                className="ap-btn ap-btn-sm"
-                style={{ background: 'var(--status-red)', color: '#ffffff' }}
-              >
-                {zh ? '立即清理' : 'Clear Now'}
-              </button>
-            </div>
-          </div>
-        </div>
+        </>
       )}
+
+      {/* Clear Confirmation Dialog（Portal 挂载防层叠遮挡 + G3 厚玻璃） */}
+      {clearModalOpen &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center p-4"
+            style={{ background: 'var(--backdrop-mask)' }}
+            onClick={() => setClearModalOpen(false)}
+          >
+            <div
+              role="dialog"
+              aria-modal="true"
+              className="ap-glass-modal rounded-[18px] w-full max-w-[400px] p-5 space-y-3.5"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="text-[15px] font-semibold">
+                {zh ? '确认清理剪贴板缓存？' : 'Clear Clipboard Cache?'}
+              </div>
+              <p className="text-[12.5px] leading-relaxed" style={{ color: 'var(--text-2)' }}>
+                {zh
+                  ? '此操作仅清理本机缓存目录中的剪贴板历史文本与图片，不影响你的工作区数据与 Git 仓库。默认保留「已收藏」卡片。'
+                  : 'Deletes cached clipboard items from the local cache directory only. Starred items are preserved by default.'}
+              </p>
+              <label className="flex items-center gap-2 text-[12.5px] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={clearIncludeFavorites}
+                  onChange={(e) => setClearIncludeFavorites(e.target.checked)}
+                  className="accent-rose-500"
+                />
+                <span>
+                  {zh ? '连同「已收藏」卡片一并清空' : 'Also delete starred clipboard items'}
+                </span>
+              </label>
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setClearModalOpen(false)}
+                  className="ap-btn ap-btn-sm"
+                >
+                  {zh ? '取消' : 'Cancel'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleConfirmClear()}
+                  className="ap-btn ap-btn-sm"
+                  style={{ background: 'var(--status-red)', color: '#ffffff' }}
+                >
+                  {zh ? '立即清理' : 'Clear Now'}
+                </button>
+              </div>
+            </div>
+          </div>,
+          document.body,
+        )}
       <ConfirmDialog
         open={confirmScreenReset}
         title={zh ? '确认重置「屏幕录制」权限记录？' : 'Reset Screen Recording Record?'}

@@ -108,7 +108,7 @@ export function defaultScreenshotShortcut(): string {
   return 'Alt+Shift+A';
 }
 
-const WEB_CONFIG_KEY = 'anchor_web_config_v1';
+const WEB_CONFIG_KEY = 'anchor_web_config_v2';
 const WEB_DATA_KEY = 'anchor_web_data_v1';
 
 const DEFAULT_WEB_CONFIG: AppConfig = {
@@ -117,7 +117,7 @@ const DEFAULT_WEB_CONFIG: AppConfig = {
   gitDataDir: '~/Documents/Anchor-Git (Browser Preview)',
   dataDir: '~/Documents/Anchor (Browser Preview)',
   theme: 'system',
-  accent: 'blue',
+  uiAccent: 'brass',
   lang: 'zh',
   closeToTray: true,
   quickCaptureEnabled: true,

@@ -259,7 +259,7 @@ fn secure_event_input_label() -> &'static str {
 
 /// 在 macOS 主线程安装系统睡眠、唤醒、锁屏、解锁、切屏与输入法切换观察者（进程内仅安装一次）
 #[cfg(target_os = "macos")]
-pub fn install_macos_observers() {
+pub fn install_macos_observers(app: tauri::AppHandle) {
     use objc2::rc::Retained;
     use objc2::runtime::AnyObject;
     use objc2::{define_class, msg_send, sel, AnyThread, MainThreadMarker};
@@ -275,8 +275,11 @@ pub fn install_macos_observers() {
         NSObjectProtocol, NSString,
     };
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::OnceLock;
 
     static OBSERVERS_INSTALLED: AtomicBool = AtomicBool::new(false);
+    static OBSERVER_APP_HANDLE: OnceLock<tauri::AppHandle> = OnceLock::new();
+    let _ = OBSERVER_APP_HANDLE.set(app);
 
     define_class!(
         #[unsafe(super(NSObject))]
@@ -286,12 +289,17 @@ pub fn install_macos_observers() {
         unsafe impl NSObjectProtocol for AnchorHotkeyDiagObserver {}
 
         impl AnchorHotkeyDiagObserver {
-            /// 统一接收系统通知并写入轻量诊断日志（兼容任意投递线程）
+            /// 统一接收系统通知并写入轻量诊断日志；显示器拓扑变更时触发闲置预热面板重建（F-046）
             #[unsafe(method(handleNotification:))]
             fn handle_notification(&self, notification: &NSNotification) {
                 objc2::rc::autoreleasepool(|_| {
                     let name = notification.name().to_string();
                     record_os_notification(&name);
+                    if name == "NSApplicationDidChangeScreenParametersNotification" {
+                        if let Some(app_handle) = OBSERVER_APP_HANDLE.get() {
+                            crate::on_macos_screen_parameters_changed(app_handle);
+                        }
+                    }
                 });
             }
         }
@@ -381,4 +389,4 @@ pub fn install_macos_observers() {
 
 /// 非 macOS 平台的占位实现
 #[cfg(not(target_os = "macos"))]
-pub fn install_macos_observers() {}
+pub fn install_macos_observers(_app: tauri::AppHandle) {}

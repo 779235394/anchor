@@ -623,7 +623,7 @@ export function DocHistoryModal({
                   <span className="inline-flex items-center gap-1">
                     <span
                       className="px-1 rounded-[3px] font-mono"
-                      style={{ background: 'var(--code-del-bg)', color: 'var(--code-variable)' }}
+                      style={{ background: 'var(--status-red-soft)', color: 'var(--status-red)' }}
                     >
                       -
                     </span>
@@ -632,21 +632,21 @@ export function DocHistoryModal({
                   <span className="inline-flex items-center gap-1">
                     <span
                       className="px-1 rounded-[3px] font-mono"
-                      style={{ background: 'var(--code-add-bg)', color: 'var(--code-string)' }}
+                      style={{ background: 'var(--status-green-soft)', color: 'var(--status-green)' }}
                     >
                       +
                     </span>
                     <span>{zh ? '恢复自历史快照' : 'Restored from snapshot'}</span>
                   </span>
                 </div>
-                <div className="tabular-nums font-mono shrink-0">
+                <div className="ap-din shrink-0">
                   {diffSummary.hunkCount === 0 ? (
                     <span>{zh ? '与当前内容完全一致' : 'Identical to current'}</span>
                   ) : (
                     <span>
-                      <span style={{ color: 'var(--code-string)' }}>+{diffSummary.addedCount}</span>
+                      <span style={{ color: 'var(--status-green)' }}>+{diffSummary.addedCount}</span>
                       {' / '}
-                      <span style={{ color: 'var(--code-variable)' }}>-{diffSummary.removedCount}</span>
+                      <span style={{ color: 'var(--status-red)' }}>-{diffSummary.removedCount}</span>
                     </span>
                   )}
                 </div>
@@ -716,12 +716,12 @@ export function DocHistoryModal({
                       let fg = 'var(--text-2)';
                       let prefix = ' ';
                       if (line.kind === 'del') {
-                        bg = 'var(--code-del-bg)';
-                        fg = 'var(--code-variable)';
+                        bg = 'var(--status-red-soft)';
+                        fg = 'var(--status-red)';
                         prefix = '-';
                       } else if (line.kind === 'add') {
-                        bg = 'var(--code-add-bg)';
-                        fg = 'var(--code-string)';
+                        bg = 'var(--status-green-soft)';
+                        fg = 'var(--status-green)';
                         prefix = '+';
                       }
                       const isActiveHunk = hunkIndex !== null && hunkIndex === safeActiveHunkIndex;
@@ -737,12 +737,12 @@ export function DocHistoryModal({
                           }}
                         >
                           <span
-                            className="w-8 shrink-0 text-right select-none tabular-nums opacity-45 text-[11px]"
+                            className="w-8 shrink-0 text-right select-none ap-din opacity-55 text-[11px]"
                           >
                             {line.oldLine ?? ''}
                           </span>
                           <span
-                            className="w-8 shrink-0 text-right select-none tabular-nums opacity-45 text-[11px]"
+                            className="w-8 shrink-0 text-right select-none ap-din opacity-55 text-[11px]"
                           >
                             {line.newLine ?? ''}
                           </span>

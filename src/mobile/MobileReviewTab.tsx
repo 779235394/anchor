@@ -11,7 +11,7 @@ import {
   Lightbulb,
   Loader2,
 } from 'lucide-react';
-import type { Lang, WorkspaceData } from '@/domain/types';
+import { isActive, type Lang, type WorkspaceData } from '@/domain/types';
 import {
   computeReview,
   generateReviewMarkdown,
@@ -25,10 +25,88 @@ import {
   stripMdExtension,
   type DocEntry,
 } from '@/domain/docs';
-import { shiftDate } from '@/domain/date';
+import { parseLocalDate, shiftDate } from '@/domain/date';
 import { markdownToPlainText } from '@/domain/markdown';
 import { getTaskDisplayTitle } from '@/domain/taskContent';
 import { formatMobileApiError, mobileApi } from './api';
+
+interface HeatmapDayCell {
+  ymd: string;
+  count: number;
+  level: 0 | 1 | 2 | 3 | 4;
+}
+
+/** 构造移动端复盘热力日历格子（近 28 天或当期月日格，按每日完成待办数划分 5 级水深） */
+function buildMobileHeatmapDays(
+  workspace: WorkspaceData,
+  granularity: ReviewGranularity,
+  startDate: string,
+  endDate: string,
+): HeatmapDayCell[] {
+  const counts = new Map<string, number>();
+  for (const t of workspace.tasks) {
+    if (!isActive(t)) continue;
+    if (!(t.done || t.status === 'done')) continue;
+    const ts = t.doneAt || t.updatedAt;
+    if (!ts) continue;
+    const d = new Date(ts);
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const dd = String(d.getDate()).padStart(2, '0');
+    const day = `${y}-${m}-${dd}`;
+    counts.set(day, (counts.get(day) || 0) + 1);
+  }
+
+  let rangeStart = startDate;
+  let rangeEnd = endDate;
+  const spanDays =
+    Math.round(
+      (parseLocalDate(endDate).getTime() - parseLocalDate(startDate).getTime()) / 86_400_000,
+    ) + 1;
+  if (granularity === 'day' || spanDays < 14) {
+    rangeStart = shiftDate(endDate, -27);
+    rangeEnd = endDate;
+  } else if (spanDays > 42) {
+    rangeStart = shiftDate(endDate, -34);
+    rangeEnd = endDate;
+  }
+
+  const raw: Array<{ ymd: string; count: number }> = [];
+  let cur = rangeStart;
+  let maxCount = 0;
+  while (cur <= rangeEnd && raw.length < 42) {
+    const c = counts.get(cur) || 0;
+    if (c > maxCount) maxCount = c;
+    raw.push({ ymd: cur, count: c });
+    cur = shiftDate(cur, 1);
+  }
+
+  return raw.map((item) => {
+    let level: 0 | 1 | 2 | 3 | 4 = 0;
+    if (item.count > 0 && maxCount > 0) {
+      const ratio = item.count / maxCount;
+      if (ratio >= 0.75) {
+        level = 4;
+      } else if (ratio >= 0.5) {
+        level = 3;
+      } else if (ratio >= 0.25) {
+        level = 2;
+      } else {
+        level = 1;
+      }
+    }
+    return { ymd: item.ymd, count: item.count, level };
+  });
+}
+
+/** 按 5 级水深返回热力格填充颜色 */
+function heatmapFill(level: 0 | 1 | 2 | 3 | 4): string {
+  if (level === 0) return 'var(--bg-subtle)';
+  if (level === 1) return 'color-mix(in srgb, var(--accent) 22%, transparent)';
+  if (level === 2) return 'color-mix(in srgb, var(--accent) 44%, transparent)';
+  if (level === 3) return 'color-mix(in srgb, var(--accent) 70%, transparent)';
+  return 'var(--accent)';
+}
 
 interface MobileReviewTabProps {
   lang: Lang;
@@ -94,6 +172,11 @@ export function MobileReviewTab({
     [workspace, period, today, docsTree],
   );
 
+  const heatmapDays = useMemo(
+    () => buildMobileHeatmapDays(workspace, granularity, period.startDate, period.endDate),
+    [workspace, granularity, period.startDate, period.endDate],
+  );
+
   const handleCopyMarkdown = async () => {
     const md = generateReviewMarkdown(review, workspace, today, lang);
     try {
@@ -118,7 +201,7 @@ export function MobileReviewTab({
       );
       await mobileApi.writeDocFile({ relPath, content: md });
       await onRefreshDocsTree();
-      onToast(zh ? `已保存至知识库：${relPath}` : `Saved to Docs: ${relPath}`, 'ok');
+      onToast(zh ? `已存为文档：${relPath}` : `Saved as doc: ${relPath}`, 'ok');
       onOpenDocInKnowledge(relPath);
     } catch (err) {
       onToast(formatMobileApiError(err, lang), 'err');
@@ -136,13 +219,7 @@ export function MobileReviewTab({
           borderBottom: '1px solid var(--hairline-soft)',
         }}
       >
-        <div
-          className="grid grid-cols-5 p-[3px] rounded-[10px]"
-          style={{
-            background: 'var(--bg-subtle)',
-            border: '1px solid var(--hairline-soft)',
-          }}
-        >
+        <div className="grid grid-cols-5 p-[3px] rounded-[11px] ap-lg ap-lg-field">
           {GRANULARITIES.map((g) => {
             const active = granularity === g.key;
             return (
@@ -153,11 +230,9 @@ export function MobileReviewTab({
                   setGranularity(g.key);
                   setOffset(0);
                 }}
-                className="py-1.5 rounded-[8px] text-[12.5px] font-semibold"
+                className={`py-1.5 rounded-[8px] text-[12.5px] font-semibold transition-colors ${active ? 'ap-lg ap-lg-lens' : ''}`}
                 style={{
-                  background: active ? 'var(--seg-active-bg)' : 'transparent',
                   color: active ? 'var(--text-1)' : 'var(--text-3)',
-                  boxShadow: active ? 'var(--seg-active-shadow)' : 'none',
                 }}
               >
                 {zh ? g.zh : g.en}
@@ -196,7 +271,7 @@ export function MobileReviewTab({
               <div className="text-[14px] font-semibold truncate" style={{ color: 'var(--text-1)' }}>
                 {period.label}
               </div>
-              <div className="text-[11px]" style={{ color: 'var(--text-3)' }}>
+              <div className="text-[11px] ap-din" style={{ color: 'var(--text-3)' }}>
                 {period.startDate} ~ {period.endDate}
               </div>
             </div>
@@ -229,60 +304,139 @@ export function MobileReviewTab({
             className="ap-btn-primary py-2 px-3 rounded-[10px] text-[12.5px] font-semibold inline-flex items-center justify-center gap-1.5"
           >
             {savingDoc ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <BookOpen className="w-3.5 h-3.5" />}
-            {zh ? '存入知识库' : 'Save to Docs'}
+            {zh ? '存为文档' : 'Save as Doc'}
           </button>
         </div>
       </div>
 
-      {/* Scrollable Review Details */}
-      <div className="flex-1 overflow-y-auto m-scroll px-4 py-3 pb-24 space-y-3.5">
-        {/* KPI Grid */}
-        <div className="grid grid-cols-2 gap-2.5">
+      {/* Scrollable Review Details（航海日志：仪表读数条 + 月热力日历 + 明细） */}
+      <div className="flex-1 overflow-y-auto m-scroll px-4 py-3 pb-28 space-y-3.5">
+        {/* Horizontal Instrument Gauge Strip */}
+        <div
+          className="rounded-[14px] grid grid-cols-4 overflow-hidden"
+          style={{
+            background: 'var(--surface)',
+            border: '0.5px solid var(--line)',
+          }}
+        >
           {[
             {
-              label: zh ? '完成待办' : 'Done Tasks',
+              label: zh ? '完成' : 'Done',
               val: review.personal.doneCount,
-              sub: zh
-                ? `新建 ${review.personal.createdCount} · 完成率 ${review.personal.completionRate}%`
-                : `New ${review.personal.createdCount} · ${review.personal.completionRate}%`,
+              barPct: Math.min(100, Math.max(8, review.personal.completionRate)),
               color: 'var(--accent)',
             },
             {
-              label: zh ? '知识库记录' : 'Docs Updated',
+              label: zh ? '文档' : 'Docs',
               val: review.personal.docsCount,
-              sub: zh ? '篇文档更新' : 'markdown docs',
+              barPct: Math.min(100, review.personal.docsCount > 0 ? 60 : 8),
               color: 'var(--status-green)',
             },
             {
-              label: zh ? '灵感捕获' : 'Notes Captured',
+              label: zh ? '灵感' : 'Notes',
               val: review.personal.notesCount,
-              sub: zh ? '条碎片灵感' : 'quick notes',
+              barPct: Math.min(100, review.personal.notesCount > 0 ? 55 : 8),
               color: 'var(--status-orange)',
             },
             {
-              label: zh ? '待跟进/逾期' : 'Blockers',
+              label: zh ? '阻滞' : 'Blockers',
               val: review.blockers.totalCount,
-              sub: zh
-                ? `待确认 ${review.blockers.confirmTasks.length} · 逾期 ${review.blockers.overdueTasks.length}`
-                : `${review.blockers.confirmTasks.length} confirm · ${review.blockers.overdueTasks.length} overdue`,
+              barPct: Math.min(100, review.blockers.totalCount > 0 ? 75 : 8),
               color: review.blockers.totalCount > 0 ? 'var(--status-red)' : 'var(--text-3)',
             },
-          ].map((card) => (
+          ].map((gauge, idx) => (
             <div
-              key={card.label}
-              className="ap-card p-3"
+              key={gauge.label}
+              className="px-2.5 py-3 flex flex-col justify-between"
+              style={{
+                borderLeft: idx > 0 ? '0.5px solid var(--hairline-soft)' : 'none',
+              }}
             >
-              <div className="text-[11.5px] font-medium" style={{ color: 'var(--text-3)' }}>
-                {card.label}
+              <div className="ap-din text-[24px] font-bold leading-none" style={{ color: gauge.color }}>
+                {gauge.val}
               </div>
-              <div className="mt-1 text-[22px] font-bold leading-none" style={{ color: card.color }}>
-                {card.val}
+              <div className="mt-1.5 text-[11px] font-medium truncate" style={{ color: 'var(--text-3)' }}>
+                {gauge.label}
               </div>
-              <div className="mt-1.5 text-[11px] truncate" style={{ color: 'var(--text-3)' }}>
-                {card.sub}
+              <div className="mt-2 h-[3px] w-full rounded-full overflow-hidden" style={{ background: 'var(--bg-subtle)' }}>
+                <div
+                  className="h-full rounded-full"
+                  style={{ width: `${gauge.barPct}%`, background: gauge.color }}
+                />
               </div>
             </div>
           ))}
+        </div>
+
+        {/* SVG Heatmap Calendar（基于完成记录的 5 级水深热力日历） */}
+        <div
+          className="rounded-[14px] p-3.5 space-y-2.5"
+          style={{
+            background: 'var(--surface)',
+            border: '0.5px solid var(--line)',
+          }}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[13px] font-semibold" style={{ color: 'var(--text-1)' }}>
+              {zh ? '完成热力日历' : 'Completion Heatmap'}
+            </span>
+            <span className="text-[11.5px] ap-din" style={{ color: 'var(--text-3)' }}>
+              {zh
+                ? `完成率 ${review.personal.completionRate}% · 新建 ${review.personal.createdCount}`
+                : `${review.personal.completionRate}% · ${review.personal.createdCount} new`}
+            </span>
+          </div>
+          {(() => {
+            const cols = 7;
+            const cellSize = 36;
+            const gap = 5;
+            const rowCount = Math.ceil(heatmapDays.length / cols);
+            const width = cols * cellSize + (cols - 1) * gap;
+            const height = rowCount * cellSize + Math.max(0, rowCount - 1) * gap;
+            return (
+              <svg
+                viewBox={`0 0 ${width} ${height}`}
+                className="w-full h-auto block"
+                role="img"
+                aria-label={zh ? '周期完成热力日历' : 'Completion heatmap'}
+              >
+                {heatmapDays.map((cell, idx) => {
+                  const col = idx % cols;
+                  const row = Math.floor(idx / cols);
+                  const x = col * (cellSize + gap);
+                  const y = row * (cellSize + gap);
+                  const dayNum = cell.ymd.slice(8);
+                  const textFill = cell.level >= 3 ? 'var(--accent-ink)' : 'var(--text-3)';
+                  return (
+                    <g key={cell.ymd}>
+                      <rect
+                        x={x}
+                        y={y}
+                        width={cellSize}
+                        height={cellSize}
+                        rx={7}
+                        fill={heatmapFill(cell.level)}
+                      />
+                      <text
+                        x={x + cellSize / 2}
+                        y={y + cellSize / 2 + 4}
+                        textAnchor="middle"
+                        className="ap-din"
+                        fontSize="11"
+                        fontWeight={cell.count > 0 ? '700' : '500'}
+                        fill={textFill}
+                      >
+                        {dayNum}
+                      </text>
+                      <title>
+                        {cell.ymd}: {cell.count}
+                      </title>
+                    </g>
+                  );
+                })}
+              </svg>
+            );
+          })()}
         </div>
 
         {/* Project Effort Bars */}
@@ -298,12 +452,12 @@ export function MobileReviewTab({
                     <span style={{ color: 'var(--text-2)' }}>
                       {item.name || (zh ? '未归类' : 'Uncategorized')}
                     </span>
-                    <span style={{ color: 'var(--text-3)' }}>
+                    <span className="ap-din" style={{ color: 'var(--text-3)' }}>
                       {item.count} ({item.share}%)
                     </span>
                   </div>
                   <div
-                    className="h-2 rounded-full overflow-hidden"
+                    className="h-1 rounded-full overflow-hidden"
                     style={{ background: 'var(--bg-subtle)' }}
                   >
                     <div
@@ -337,7 +491,7 @@ export function MobileReviewTab({
                   className="text-[13px] flex items-start gap-1.5"
                   style={{ color: 'var(--text-2)' }}
                 >
-                  <span className="font-semibold shrink-0" style={{ color: 'var(--text-3)' }}>
+                  <span className="font-semibold shrink-0 ap-din" style={{ color: 'var(--text-3)' }}>
                     P{t.prio}
                   </span>
                   <span className="flex-1 break-words">{getTaskDisplayTitle(t, lang)}</span>

@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useShallow } from 'zustand/react/shallow';
 import {
   Check,
@@ -30,6 +31,7 @@ import { isTauriRuntime } from '@/services/storage';
 import { useWorkbenchStore } from '@/store/workbenchStore';
 import { useDialogA11y } from '@/hooks/useDialogA11y';
 import { EmptyState } from '@/components/EmptyState';
+import { PageHeader } from '@/components/PageHeader';
 import { ConfirmDialog } from '@/components/Dialogs';
 import { RichTextEditor } from '@/components/RichTextEditor';
 import { SegmentedControl } from '@/components/SegmentedControl';
@@ -146,53 +148,48 @@ export function StickiesView() {
 
   return (
     <div className="relative h-full flex flex-col overflow-hidden">
-      {/* Scroll-Behind Frosted Header (Skeleton D) */}
-      <header
-        data-tauri-drag-region="deep"
-        className="absolute top-0 inset-x-0 z-20 shrink-0 px-7 pt-5 pb-3.5 flex items-end justify-between gap-4 select-none ap-header-glass"
-      >
-        <div className="min-w-0">
-          <h1
-            className="text-[22px] font-semibold tracking-[-0.025em] leading-[1.25]"
-            style={{ color: 'var(--text-1)' }}
-          >
-            {t.stickiesTitle}
-          </h1>
-          <p className="text-[12.5px] mt-0.5" style={{ color: 'var(--text-2)' }}>
-            {t.stickiesSub(activeStickies.length, openActiveCount)}
-          </p>
-        </div>
-
-        <div className="flex items-center gap-2 shrink-0">
-          {desktop && openActiveCount > 0 && (
+      <PageHeader
+        floating
+        title={t.stickiesTitle}
+        metrics={[
+          { value: activeStickies.length, label: lang === 'zh' ? '张' : 'notes' },
+          ...(desktop && openActiveCount > 0
+            ? [{ value: openActiveCount, label: lang === 'zh' ? '桌面打开' : 'open' }]
+            : []),
+        ]}
+        actions={
+          <>
+            {desktop && openActiveCount > 0 && (
+              <button
+                type="button"
+                onClick={() => void closeAllStickyWindows()}
+                className="ap-lg h-[36px] px-3.5 rounded-full inline-flex items-center gap-1.5 text-[12.5px] font-medium ap-ease hover:opacity-90"
+                style={{ color: 'var(--text-1)' }}
+              >
+                <Layers className="w-3.5 h-3.5" />
+                {t.stickiesCloseAllBtn}
+              </button>
+            )}
             <button
+              id="sticky-new-btn"
               type="button"
-              onClick={() => void closeAllStickyWindows()}
-              className="ap-btn ap-btn-sm"
+              onClick={() => void handleCreateSticky()}
+              title={
+                stickyShortcutEnabled && stickyShortcut
+                  ? `${t.stickiesNewBtn} (${stickyShortcut})`
+                  : t.stickiesNewBtn
+              }
+              className="ap-btn ap-btn-primary h-[36px] px-4 rounded-full"
             >
-              <Layers className="w-3.5 h-3.5" />
-              {t.stickiesCloseAllBtn}
+              <Plus className="w-3.5 h-3.5" />
+              {t.stickiesNewBtn}
             </button>
-          )}
-          <button
-            id="sticky-new-btn"
-            type="button"
-            onClick={() => void handleCreateSticky()}
-            title={
-              stickyShortcutEnabled && stickyShortcut
-                ? `${t.stickiesNewBtn} (${stickyShortcut})`
-                : t.stickiesNewBtn
-            }
-            className="ap-btn ap-btn-primary ap-btn-sm"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            {t.stickiesNewBtn}
-          </button>
-        </div>
-      </header>
+          </>
+        }
+      />
 
       {/* Scrollable Body */}
-      <div className="flex-1 min-h-0 overflow-y-auto px-7 pt-[96px] pb-8 space-y-5">
+      <div className="flex-1 min-h-0 overflow-y-auto px-7 pt-[68px] pb-8 space-y-5">
         {!desktop && (
           <div
             className="px-3.5 py-2.5 rounded-[10px] text-[12.5px]"
@@ -295,7 +292,7 @@ export function StickiesView() {
             {t.stickiesNoMatch}
           </div>
         ) : (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4 pb-6">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-4 pb-6">
             {filtered.map((sticky) => (
               <StickyHistoryCard
                 key={sticky.id}
@@ -478,31 +475,27 @@ function StickyHistoryCard({
 
   return (
     <div
-      className="rounded-[14px] flex flex-col overflow-hidden ap-ease group relative hover:-translate-y-[1px]"
+      className="rounded-[14px] flex flex-col overflow-hidden ap-ease group relative"
       style={{
         background: bg,
         border: `1px solid ${border}`,
-        boxShadow: 'var(--shadow-card), inset 0 1px 0 var(--sticky-specular)',
         minHeight: 204,
       }}
       onMouseLeave={() => setPaletteOpen(false)}
     >
-      {/* Card Top Accent Strip */}
+      {/* Card Top Accent Strip（状态改为小图标 + 文字，不用彩色胶囊） */}
       <div
         className="px-3 py-2 flex items-center justify-between gap-2 shrink-0"
         style={{
           background: bar,
-          borderBottom: `1px solid ${border}`,
+          borderBottom: `0.5px solid ${border}`,
         }}
       >
-        <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+        <div className="flex items-center gap-2.5 flex-wrap min-w-0">
           {isOpen && (
             <span
-              className="inline-flex items-center gap-1 px-1.5 py-[1px] rounded-full text-[10.5px] font-semibold"
-              style={{
-                background: 'var(--status-green-soft)',
-                color: 'var(--status-green)',
-              }}
+              className="inline-flex items-center gap-1 text-[11px] font-medium"
+              style={{ color: 'var(--status-green)' }}
             >
               <span
                 className="w-1.5 h-1.5 rounded-full"
@@ -513,25 +506,19 @@ function StickyHistoryCard({
           )}
           {sticky.pinned && (
             <span
-              className="inline-flex items-center gap-0.5 px-1.5 py-[1px] rounded-full text-[10.5px] font-medium"
-              style={{
-                background: 'color-mix(in srgb, currentColor 11%, transparent)',
-                color: accent,
-              }}
+              className="inline-flex items-center gap-1 text-[11px] font-medium"
+              style={{ color: accent }}
             >
-              <Pin className="w-2.5 h-2.5" fill="currentColor" />
+              <Pin className="w-3 h-3" fill="currentColor" />
               {t.stickyBadgePinned}
             </span>
           )}
           {sticky.autoOpen && (
             <span
-              className="inline-flex items-center gap-0.5 px-1.5 py-[1px] rounded-full text-[10.5px] font-medium"
-              style={{
-                background: 'var(--status-orange-soft)',
-                color: 'var(--status-orange)',
-              }}
+              className="inline-flex items-center gap-1 text-[11px] font-medium"
+              style={{ color: 'var(--status-orange)' }}
             >
-              <Zap className="w-2.5 h-2.5" />
+              <Zap className="w-3 h-3" />
               {t.stickyBadgeAutoOpen}
             </span>
           )}
@@ -590,7 +577,7 @@ function StickyHistoryCard({
         </div>
         {checklist.total > 0 && (
           <div
-            className="mt-auto pt-1 inline-flex items-center gap-1 text-[11px] font-medium"
+            className="mt-auto pt-1 inline-flex items-center gap-1 text-[11px] font-medium ap-din"
             style={{ color: accent }}
           >
             <CheckSquare className="w-3 h-3" />
@@ -647,7 +634,7 @@ function StickyHistoryCard({
               </button>
             )
           ) : (
-            <span className="text-[11px] truncate" style={{ color: 'var(--text-3)' }}>
+            <span className="text-[11px] ap-din truncate" style={{ color: 'var(--text-3)' }}>
               {formatStickyTime(sticky.updatedAt, lang)}
             </span>
           )}
@@ -700,7 +687,7 @@ function StickyHistoryCard({
       {/* Subtle timestamp sub-row in desktop mode */}
       {desktop && (
         <div
-          className="px-3 pb-1.5 text-[10.5px]"
+          className="px-3 pb-1.5 text-[10.5px] ap-din"
           style={{ color: 'var(--text-3)' }}
         >
           {formatStickyTime(sticky.updatedAt, lang)}
@@ -780,7 +767,7 @@ function StickyInlineEditModal({
     onCommit(draft);
   };
 
-  return (
+  return createPortal(
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-4"
       style={{ background: 'var(--backdrop-mask)' }}
@@ -933,6 +920,7 @@ function StickyInlineEditModal({
         }}
         onCancel={() => setConfirmDiscard(false)}
       />
-    </div>
+    </div>,
+    document.body,
   );
 }

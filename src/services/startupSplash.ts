@@ -1,19 +1,20 @@
-import type { AccentColor, Lang, ThemeMode } from '@/domain/types';
+import { isAccentColor, type AccentColor, type Lang, type ThemeMode } from '@/domain/types';
 import { isWebsiteDemoMode } from '@/services/demoMode';
 
 /** 本地持久化外观与开场动画偏好的存储键（供 index.html 首帧同步读取防暗色闪白） */
-export const BOOT_VISUAL_STORAGE_KEY = 'anchor_boot_visual_v1';
+export const BOOT_VISUAL_STORAGE_KEY = 'anchor_boot_visual_v2';
+const LEGACY_BOOT_VISUAL_STORAGE_KEY = 'anchor_boot_visual_v1';
 
 export interface BootVisualSnapshot {
   theme: ThemeMode;
-  accent: AccentColor;
+  uiAccent: AccentColor;
   lang: Lang;
   startupAnimation: boolean;
 }
 
 const DEFAULT_SNAPSHOT: BootVisualSnapshot = {
   theme: 'system',
-  accent: 'blue',
+  uiAccent: 'brass',
   lang: 'zh',
   startupAnimation: true,
 };
@@ -27,6 +28,7 @@ const prefListeners = new Set<(enabled: boolean) => void>();
 export function readBootVisualSnapshot(): BootVisualSnapshot {
   if (typeof window === 'undefined') return { ...DEFAULT_SNAPSHOT };
   try {
+    window.localStorage.removeItem(LEGACY_BOOT_VISUAL_STORAGE_KEY);
     const raw = window.localStorage.getItem(BOOT_VISUAL_STORAGE_KEY);
     if (!raw) return { ...DEFAULT_SNAPSHOT };
     const parsed = JSON.parse(raw) as Partial<BootVisualSnapshot>;
@@ -34,21 +36,15 @@ export function readBootVisualSnapshot(): BootVisualSnapshot {
     if (parsed.theme === 'light' || parsed.theme === 'dark' || parsed.theme === 'system') {
       theme = parsed.theme;
     }
-    let accent: AccentColor = DEFAULT_SNAPSHOT.accent;
-    if (
-      parsed.accent === 'blue' ||
-      parsed.accent === 'indigo' ||
-      parsed.accent === 'teal' ||
-      parsed.accent === 'graphite'
-    ) {
-      accent = parsed.accent;
-    }
+    const uiAccent: AccentColor = isAccentColor(parsed.uiAccent)
+      ? parsed.uiAccent
+      : DEFAULT_SNAPSHOT.uiAccent;
     const lang: Lang = parsed.lang === 'en' ? 'en' : 'zh';
     const startupAnimation =
       typeof parsed.startupAnimation === 'boolean'
         ? parsed.startupAnimation
         : DEFAULT_SNAPSHOT.startupAnimation;
-    return { theme, accent, lang, startupAnimation };
+    return { theme, uiAccent, lang, startupAnimation };
   } catch {
     return { ...DEFAULT_SNAPSHOT };
   }

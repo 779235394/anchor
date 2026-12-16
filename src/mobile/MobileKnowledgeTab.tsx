@@ -742,7 +742,7 @@ export function MobileKnowledgeTab({
         <div
           role="dialog"
           aria-modal="true"
-          className="w-full max-w-[360px] rounded-[16px] p-4 space-y-3.5 ap-glass-modal"
+          className="w-full max-w-[360px] rounded-[18px] p-4 space-y-3.5 ap-lg ap-lg-thick"
           onClick={(e) => e.stopPropagation()}
         >
           <div className="text-[15px] font-semibold" style={{ color: 'var(--text-1)' }}>
@@ -876,7 +876,7 @@ export function MobileKnowledgeTab({
                     onClick={() => setDocMenuOpen(false)}
                   />
                   <div
-                    className="absolute right-0 top-full mt-1.5 z-40 w-[164px] rounded-[10px] py-1.5 ap-glass-float"
+                    className="absolute right-0 top-full mt-1.5 z-40 w-[164px] rounded-[12px] py-1.5 ap-lg ap-lg-thick"
                   >
                     <button
                       type="button"
@@ -935,15 +935,9 @@ export function MobileKnowledgeTab({
           )}
         </div>
 
-        {/* Editing quick Markdown toolbar */}
+        {/* Editing quick Markdown toolbar (G2 玻璃工具条) */}
         {editing && editTab === 'source' && (
-          <div
-            className="px-3 py-1.5 space-y-1.5 shrink-0"
-            style={{
-              background: 'var(--bg-subtle)',
-              borderBottom: '1px solid var(--hairline-soft)',
-            }}
-          >
+          <div className="px-3 py-1.5 space-y-1.5 shrink-0 ap-lg ap-lg-field" style={{ borderRadius: 0 }}>
             <div className="flex items-center gap-1.5 overflow-x-auto">
               {[
                 { label: 'H2', val: '\n## ' },
@@ -957,8 +951,8 @@ export function MobileKnowledgeTab({
                   key={btn.label}
                   type="button"
                   onClick={() => insertMarkdownSnippet(btn.val)}
-                  className="px-2.5 py-1 rounded-[7px] text-[12px] font-semibold shrink-0"
-                  style={{ background: 'var(--bg-card)', color: 'var(--text-1)' }}
+                  className="px-2.5 min-h-[32px] rounded-[8px] text-[12px] font-semibold shrink-0 ap-lg ap-lg-lens"
+                  style={{ color: 'var(--text-1)' }}
                 >
                   {btn.label}
                 </button>
@@ -1052,27 +1046,36 @@ export function MobileKnowledgeTab({
           </div>
         )}
 
-        {/* Document Body */}
+        {/* Document Body（源码为深色仪表面板，阅读为 16px 纸面） */}
         {editing && editTab === 'source' ? (
           <textarea
             ref={textareaRef}
             value={draftContent}
             onChange={(e) => setDraftContent(e.target.value)}
             placeholder={zh ? '开始书写 Markdown…' : 'Write Markdown…'}
-            className="flex-1 w-full p-4 text-[15px] leading-relaxed font-mono resize-none outline-none"
+            className="flex-1 w-full p-4 pb-28 text-[14.5px] leading-relaxed font-mono resize-none outline-none"
             style={{
-              background: 'var(--bg-canvas)',
-              color: 'var(--text-1)',
+              background: 'var(--code-card-bg)',
+              color: '#e3e8eb',
+              caretColor: 'var(--accent)',
             }}
           />
         ) : (
-          <div className="flex-1 overflow-y-auto m-scroll px-4 py-4 pb-24">
+          <div className="flex-1 overflow-y-auto m-scroll px-3 py-3 pb-28">
             <div
-              ref={readProseRef}
-              className="m-md-prose"
-              onClick={(e) => void handleReadAreaClick(e)}
-              dangerouslySetInnerHTML={{ __html: renderedReadHtml }}
-            />
+              className="rounded-[14px] px-4 py-4"
+              style={{
+                background: 'var(--paper-edit)',
+                border: '0.5px solid var(--line)',
+              }}
+            >
+              <div
+                ref={readProseRef}
+                className="m-md-prose"
+                onClick={(e) => void handleReadAreaClick(e)}
+                dangerouslySetInnerHTML={{ __html: renderedReadHtml }}
+              />
+            </div>
           </div>
         )}
 
@@ -1173,7 +1176,7 @@ export function MobileKnowledgeTab({
       </div>
 
       {/* Tree / Search List */}
-      <div className="flex-1 overflow-y-auto m-scroll px-4 pb-24 space-y-2">
+      <div className="flex-1 overflow-y-auto m-scroll px-4 pb-28 space-y-2">
         {(() => {
           if (loadingDoc) {
             return (
@@ -1254,7 +1257,7 @@ export function MobileKnowledgeTab({
                     <div className="text-[14.5px] font-medium truncate" style={{ color: 'var(--text-1)' }}>
                       {entryDisplayName}
                     </div>
-                    <div className="text-[11.5px]" style={{ color: 'var(--text-3)' }}>
+                    <div className="text-[11.5px] ap-din" style={{ color: 'var(--text-3)' }}>
                       {formatUpdated(entry.updatedAt)}
                     </div>
                   </div>
@@ -1279,7 +1282,7 @@ export function MobileKnowledgeTab({
                       className="fixed inset-0 z-30"
                       onClick={() => setEntryMenuPath(null)}
                     />
-                    <div className="absolute right-3 top-12 z-40 w-[148px] rounded-[11px] py-1.5 ap-glass-float">
+                    <div className="absolute right-3 top-12 z-40 w-[148px] rounded-[12px] py-1.5 ap-lg ap-lg-thick">
                       <button
                         type="button"
                         onClick={() => {

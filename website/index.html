@@ -1,18 +1,18 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="dark" data-accent="blue">
+<html lang="zh-CN" data-theme="dark" data-accent="brass">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Anchor · 锚点 | 本地优先的个人桌面效率工作台</title>
+    <title>Anchor · 锚点 | 本地优先的个人工作台</title>
     <meta
       name="description"
-      content="Anchor（锚点）是一款基于 Tauri 2 与 Rust 打造的本地优先跨平台个人桌面工作台。集待办列表、四列任务看板、农历日程排期、专业级 Markdown & PDF 知识库（CodeMirror 6 / KaTeX / Mermaid / Typora 快捷键）、顶部悬链剪贴板、瞬时智能截图与离线 OCR 翻译、独立桌面便签、多维复盘与手机扫码协作于一体。"
+      content="Anchor（锚点）是一款基于 Tauri 2 与 Rust 打造的本地优先跨平台个人桌面工作台。采用深海与液态玻璃设计语言，提供待办、四列看板、农历排期、Markdown 与 PDF 知识库、悬链剪贴板、窗口截图与离线 OCR 翻译、桌面便签、复盘与手机扫码直连，数据以纯文本保存在本机。"
     />
-    <meta name="theme-color" content="#080A10" />
+    <meta name="theme-color" content="#12181C" />
     <meta property="og:title" content="Anchor · 锚点" />
     <meta
       property="og:description"
-      content="本地明文主权、专业级 Markdown & PDF 知识库、顶部悬链剪贴板、瞬时智能截图与离线 OCR 翻译、通用 Git 同步与 Porcelain & Obsidian 玻璃质感。"
+      content="本地明文工作台：深海与液态玻璃界面、海图室 Markdown 与 PDF 知识库、悬链剪贴板、截图离线 OCR 翻译与通用 Git 同步。"
     />
     <meta property="og:type" content="website" />
     <meta property="og:url" content="https://779235394.github.io/anchor/" />
@@ -22,13 +22,14 @@
         try {
           var savedTheme = localStorage.getItem('anchor_site_theme');
           var theme = savedTheme === 'light' || savedTheme === 'dark' ? savedTheme : 'dark';
-          var savedAccent = localStorage.getItem('anchor_site_accent');
-          var validAccents = { blue: 1, indigo: 1, teal: 1, graphite: 1 };
-          var accent = savedAccent && validAccents[savedAccent] ? savedAccent : 'blue';
+          try { localStorage.removeItem('anchor_site_accent'); } catch (e) {}
+          var savedAccent = localStorage.getItem('anchor_site_accent_v2');
+          var validAccents = { brass: 1, blue: 1, chart: 1, green: 1, graphite: 1 };
+          var accent = savedAccent && validAccents[savedAccent] ? savedAccent : 'brass';
           document.documentElement.setAttribute('data-theme', theme);
           document.documentElement.setAttribute('data-accent', accent);
           var meta = document.querySelector('meta[name="theme-color"]');
-          if (meta) meta.setAttribute('content', theme === 'light' ? '#E6ECF5' : '#080A10');
+          if (meta) meta.setAttribute('content', theme === 'light' ? '#E9F0F1' : '#12181C');
         } catch (e) {}
       })();
     </script>

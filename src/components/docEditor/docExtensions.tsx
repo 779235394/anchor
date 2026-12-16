@@ -1187,7 +1187,7 @@ function FrontmatterNodeView({ node, updateAttributes, editor, getPos }: NodeVie
     <NodeViewWrapper className="ap-frontmatter-card" contentEditable={false}>
       <div className="flex items-center justify-between mb-1.5">
         <span
-          className="text-[10.5px] font-semibold uppercase tracking-[0.06em]"
+          className="text-[11px] font-semibold"
           style={{ color: 'var(--text-4)' }}
         >
           {zh ? '文档属性 (YAML)' : 'Frontmatter (YAML)'}
@@ -2060,7 +2060,7 @@ function FootnotesNodeView({ node, updateAttributes, editor }: NodeViewProps) {
       <hr />
       <div className="flex items-center justify-between mb-1.5">
         <div
-          className="text-[11px] font-semibold uppercase tracking-[0.06em]"
+          className="text-[11px] font-semibold"
           style={{ color: 'var(--text-4)' }}
         >
           {zh ? '脚注定义' : 'Footnotes'}

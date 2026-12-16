@@ -38,8 +38,9 @@ fn default_storage_mode() -> String {
 fn default_theme() -> String {
     "system".to_string()
 }
-fn default_accent() -> String {
-    "blue".to_string()
+/// 默认系统强调色（v1.5.0 全员统一启用黄铜）
+fn default_ui_accent() -> String {
+    "brass".to_string()
 }
 fn default_lang() -> String {
     "zh".to_string()
@@ -104,8 +105,8 @@ pub struct AppConfig {
     pub data_dir: String,
     #[serde(default = "default_theme")]
     pub theme: String,
-    #[serde(default = "default_accent")]
-    pub accent: String,
+    #[serde(default = "default_ui_accent")]
+    pub ui_accent: String,
     #[serde(default = "default_lang")]
     pub lang: String,
     #[serde(default = "default_true")]
@@ -183,7 +184,7 @@ impl AppConfig {
             git_data_dir: git_str,
             data_dir: local_str,
             theme: "system".to_string(),
-            accent: "blue".to_string(),
+            ui_accent: "brass".to_string(),
             lang: "zh".to_string(),
             close_to_tray: true,
             quick_capture_enabled: true,
@@ -1913,6 +1914,7 @@ mod tests {
         assert_eq!(cfg.local_data_dir, "/tmp/anchor");
         assert_ne!(cfg.local_data_dir, cfg.git_data_dir);
         assert_eq!(cfg.data_dir, "/tmp/anchor");
+        assert_eq!(cfg.ui_accent, "brass");
         assert_eq!(cfg.ignored_update_version, "");
     }
 

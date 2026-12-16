@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
+import { createPortal } from 'react-dom';
 import { useShallow } from 'zustand/react/shallow';
 import {
   CalendarPlus,
@@ -17,11 +18,8 @@ import {
 } from 'lucide-react';
 import {
   isActive,
-  TASK_STATUS_ORDER,
   type Note,
-  type Priority,
   type Task,
-  type TaskStatus,
 } from '@/domain/types';
 import {
   formatClock,
@@ -49,9 +47,11 @@ import { getTaskDisplayTitle } from '@/domain/taskContent';
 import { getDict, taskStatusLabel } from '@/i18n';
 import { getProjectColorMeta } from '@/domain/projectColor';
 import { useWorkbenchStore, type CalendarModeKey } from '@/store/workbenchStore';
-import { isImeComposing, useDialogA11y } from '@/hooks/useDialogA11y';
+import { useDialogA11y } from '@/hooks/useDialogA11y';
 import { CircularCheck, PRIO_COLORS } from '@/components/CircularCheck';
+import { PageHeader } from '@/components/PageHeader';
 import { SegmentedControl } from '@/components/SegmentedControl';
+import { TaskComposerBody, type TaskComposerSubmitPayload } from '@/components/TaskComposerBody';
 import { STATUS_COLORS, TaskInspector } from '@/components/TaskInspector';
 
 type CalendarMode = CalendarModeKey;
@@ -218,33 +218,25 @@ export function ScheduleView() {
 
   // Day overflow popover & Quick Schedule create modal
   const [overflowDay, setOverflowDay] = useState<string | null>(null);
-  const [createDraft, setCreateDraft] = useState<{
-    title: string;
-    startDate: string;
+  const [createSeed, setCreateSeed] = useState<{
     due: string;
     startTime: string;
     endTime: string;
-    prio: Priority;
-    status: TaskStatus;
-    projectId: string;
+    nonce: number;
   } | null>(null);
 
   useDialogA11y(!!overflowDay, () => setOverflowDay(null));
-  useDialogA11y(!!createDraft, () => setCreateDraft(null));
+  useDialogA11y(!!createSeed, () => setCreateSeed(null));
 
-  // 响应 Cmd/Ctrl+N 语义新建事件，弹出快速日程创建框
+  // 响应 Cmd/Ctrl+N 语义新建事件，弹出统一风格日程创建框
   useEffect(() => {
     const onNewItem = () => {
       const curDate = useWorkbenchStore.getState().viewState.schedule.cursorDate || useWorkbenchStore.getState().today;
-      setCreateDraft({
-        title: '',
-        startDate: '',
+      setCreateSeed({
         due: curDate,
         startTime: '',
         endTime: '',
-        prio: 2,
-        status: 'todo',
-        projectId: '',
+        nonce: Date.now(),
       });
     };
     window.addEventListener('anchor:new-item', onNewItem);
@@ -431,42 +423,29 @@ export function ScheduleView() {
   };
 
   const openQuickCreate = (ymd: string, startTime = '', endTime = '') => {
-    setCreateDraft({
-      title: '',
-      startDate: '',
+    setCreateSeed({
       due: ymd,
       startTime,
       endTime,
-      prio: 2,
-      status: 'todo',
-      projectId: '',
+      nonce: Date.now(),
     });
   };
 
-  const submitQuickCreate = () => {
-    if (!createDraft || !createDraft.title.trim()) return;
-    if (
-      createDraft.startTime &&
-      createDraft.endTime &&
-      createDraft.endTime <= createDraft.startTime
-    ) {
-      pushToast(
-        zh ? '结束时间需晚于开始时间' : 'End time must be later than start time',
-        'err',
-      );
-      return;
-    }
+  /** 提交统一排期任务弹窗中的富文本任务并打开详情 */
+  const handleSubmitQuickCreate = (payload: TaskComposerSubmitPayload) => {
     const task = addTask({
-      title: createDraft.title,
-      startDate: createDraft.startDate,
-      due: createDraft.due,
-      startTime: createDraft.startTime,
-      endTime: createDraft.endTime,
-      prio: createDraft.prio,
-      status: createDraft.status,
-      projectId: createDraft.projectId,
+      title: payload.title,
+      note: payload.note,
+      startDate: payload.startDate,
+      due: payload.due,
+      startTime: payload.startTime,
+      endTime: payload.endTime,
+      prio: payload.prio,
+      status: payload.status,
+      projectId: payload.projectId,
+      attachments: payload.attachments,
     });
-    setCreateDraft(null);
+    setCreateSeed(null);
     openInspector({ kind: 'task', id: task.id });
   };
 
@@ -592,9 +571,10 @@ export function ScheduleView() {
       {/* Left Collapsible Mini Calendar & Layers Sidebar (L1 Frosted Panel) */}
       {sidebarOpen && (
         <aside
-          className="w-[228px] shrink-0 h-full flex flex-col overflow-hidden select-none ap-glass-l1"
+          className="w-[228px] shrink-0 h-full flex flex-col overflow-hidden select-none"
           style={{
-            borderRight: '1px solid var(--hairline)',
+            background: 'var(--surface)',
+            borderRight: '0.5px solid var(--line)',
           }}
         >
           {/* Search (Fixed Top Drag Region) */}
@@ -669,6 +649,15 @@ export function ScheduleView() {
                 const isToday = ymd === today;
                 const isSelected = ymd === cursorDate;
                 const hasItems = busyDates.has(ymd);
+                let miniDayBg = 'transparent';
+                let miniDayColor = inMiniMonth ? 'var(--text-1)' : 'var(--text-4)';
+                if (isToday) {
+                  miniDayBg = 'var(--accent)';
+                  miniDayColor = 'var(--accent-ink)';
+                } else if (isSelected) {
+                  miniDayBg = 'var(--accent-soft)';
+                  miniDayColor = 'var(--accent)';
+                }
                 return (
                   <button
                     key={ymd}
@@ -677,23 +666,10 @@ export function ScheduleView() {
                       setCursorDate(ymd);
                       setMiniMonthOffset(0);
                     }}
-                    className="relative h-7 w-7 mx-auto rounded-full text-[11.5px] font-medium inline-flex flex-col items-center justify-center ap-ease"
+                    className="ap-din relative h-7 w-7 mx-auto rounded-full text-[12px] font-semibold inline-flex flex-col items-center justify-center ap-ease"
                     style={{
-                      background: isToday
-                        ? 'var(--accent)'
-                        : isSelected
-                          ? 'var(--accent-soft)'
-                          : 'transparent',
-                      color: isToday
-                        ? '#ffffff'
-                        : isSelected
-                          ? 'var(--accent)'
-                          : inMiniMonth
-                            ? 'var(--text-1)'
-                            : 'var(--text-4)',
-                      boxShadow: isToday
-                        ? '0 2px 8px color-mix(in srgb, var(--accent) 42%, transparent)'
-                        : 'none',
+                      background: miniDayBg,
+                      color: miniDayColor,
                     }}
                   >
                     <span>{d.getDate()}</span>
@@ -701,7 +677,7 @@ export function ScheduleView() {
                       <span
                         className="w-1 h-1 rounded-full absolute bottom-0.5"
                         style={{
-                          background: isToday ? '#ffffff' : 'var(--accent)',
+                          background: isToday ? 'var(--accent-ink)' : 'var(--accent)',
                         }}
                       />
                     )}
@@ -717,7 +693,7 @@ export function ScheduleView() {
             style={{ borderTop: '1px solid var(--hairline-soft)' }}
           >
             <div
-              className="text-[11px] font-semibold uppercase tracking-wider px-1"
+              className="text-[11px] font-semibold px-1"
               style={{ color: 'var(--text-3)' }}
             >
               {t.scheduleLayerTitle}
@@ -757,7 +733,7 @@ export function ScheduleView() {
             style={{ borderTop: '1px solid var(--hairline-soft)' }}
           >
             <div
-              className="text-[11px] font-semibold uppercase tracking-wider px-1"
+              className="text-[11px] font-semibold px-1"
               style={{ color: 'var(--text-3)' }}
             >
               {t.scheduleProjectsTitle}
@@ -807,7 +783,7 @@ export function ScheduleView() {
               className="w-full flex items-center justify-between px-1"
             >
               <span
-                className="text-[11px] font-semibold uppercase tracking-wider"
+                className="text-[11px] font-semibold"
                 style={{ color: 'var(--text-3)' }}
               >
                 {t.scheduleUnscheduled} ({unscheduledTasks.length})
@@ -892,76 +868,71 @@ export function ScheduleView() {
           openInspector(null);
         }}
       >
-        {/* Top Calendar Bar (Fixed 54px Frosted Toolbar) */}
-        <div
-          data-tauri-drag-region="deep"
-          className="h-[54px] px-5 shrink-0 flex items-center justify-between gap-3 select-none ap-header-glass"
-        >
-          {/* Left: New Schedule CTA */}
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => openQuickCreate(cursorDate)}
-              className="ap-btn ap-btn-primary ap-btn-sm"
-            >
-              <CalendarPlus className="w-3.5 h-3.5" />
-              {t.scheduleNewBtn}
-            </button>
-          </div>
-
-          {/* Center: Period Title & Prev/Next */}
-          <div className="flex items-center gap-2 min-w-0">
-            <h1 className="text-[16px] font-semibold tracking-[-0.02em] select-none truncate">
-              {periodTitle}
-            </h1>
-            <div className="inline-flex items-center gap-0.5 shrink-0">
-              <button
-                type="button"
-                onClick={() => navigatePeriod(-1)}
-                className="w-7 h-7 rounded-[8px] inline-flex items-center justify-center ap-ease hover:bg-[var(--bg-subtle-hover)]"
-                style={{ color: 'var(--text-2)' }}
-              >
-                <ChevronLeft className="w-4 h-4" />
-              </button>
-              <button
-                type="button"
-                onClick={() => navigatePeriod(1)}
-                className="w-7 h-7 rounded-[8px] inline-flex items-center justify-center ap-ease hover:bg-[var(--bg-subtle-hover)]"
-                style={{ color: 'var(--text-2)' }}
-              >
-                <ChevronRight className="w-4 h-4" />
-              </button>
+        <PageHeader
+          title={periodTitle}
+          center={
+            <div className="inline-flex items-center gap-2">
+              <div className="ap-lg ap-lg-field h-[38px] px-1 rounded-full inline-flex items-center gap-0.5">
+                <button
+                  type="button"
+                  onClick={() => navigatePeriod(-1)}
+                  className="w-7 h-7 rounded-full inline-flex items-center justify-center ap-ease hover:bg-[var(--hover)]"
+                  style={{ color: 'var(--text-2)' }}
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={jumpToday}
+                  className="px-2.5 h-7 rounded-full text-[12.5px] font-medium ap-ease hover:bg-[var(--hover)]"
+                  style={{ color: 'var(--text-1)' }}
+                >
+                  {t.scheduleToday}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => navigatePeriod(1)}
+                  className="w-7 h-7 rounded-full inline-flex items-center justify-center ap-ease hover:bg-[var(--hover)]"
+                  style={{ color: 'var(--text-2)' }}
+                >
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+              </div>
+              <SegmentedControl<CalendarMode>
+                value={mode}
+                onChange={setMode}
+                options={[
+                  { value: 'day', label: t.scheduleDay },
+                  { value: 'week', label: t.scheduleWeek },
+                  { value: 'month', label: t.scheduleMonth },
+                ]}
+              />
             </div>
-          </div>
-
-          {/* Right: Today + Day/Week/Month + Sidebar toggle */}
-          <div className="flex items-center gap-2">
-            <button type="button" onClick={jumpToday} className="ap-btn ap-btn-sm">
-              {t.scheduleToday}
-            </button>
-            <SegmentedControl<CalendarMode>
-              value={mode}
-              onChange={setMode}
-              options={[
-                { value: 'day', label: t.scheduleDay },
-                { value: 'week', label: t.scheduleWeek },
-                { value: 'month', label: t.scheduleMonth },
-              ]}
-            />
-            <button
-              type="button"
-              onClick={() => setSidebarOpen((v) => !v)}
-              title="Toggle Sidebar"
-              className="w-8 h-8 rounded-[8px] inline-flex items-center justify-center ap-ease"
-              style={{
-                background: sidebarOpen ? 'var(--accent-soft)' : 'var(--bg-subtle)',
-                color: sidebarOpen ? 'var(--accent)' : 'var(--text-2)',
-              }}
-            >
-              <PanelLeft className="w-4 h-4" />
-            </button>
-          </div>
-        </div>
+          }
+          actions={
+            <>
+              <button
+                type="button"
+                onClick={() => openQuickCreate(cursorDate)}
+                className="ap-btn ap-btn-primary h-[36px] px-4 rounded-full"
+              >
+                <CalendarPlus className="w-3.5 h-3.5" />
+                {t.scheduleNewBtn}
+              </button>
+              <button
+                type="button"
+                onClick={() => setSidebarOpen((v) => !v)}
+                title="Toggle Sidebar"
+                className="ap-lg h-[36px] w-[36px] rounded-full inline-flex items-center justify-center ap-ease"
+                style={{
+                  color: sidebarOpen ? 'var(--accent)' : 'var(--text-2)',
+                }}
+              >
+                <PanelLeft className="w-4 h-4" />
+              </button>
+            </>
+          }
+        />
 
         {/* ===================== MONTH VIEW ===================== */}
         {mode === 'month' && (
@@ -1055,20 +1026,16 @@ export function ScheduleView() {
                                 setCursorDate(ymd);
                                 setMode('day');
                               }}
-                              className="inline-flex items-center justify-center rounded-full text-[12.5px] font-semibold ap-ease"
+                              className="ap-din inline-flex items-center justify-center rounded-full text-[13px] font-semibold ap-ease"
                               style={{
                                 width: isToday ? 24 : 'auto',
                                 height: 24,
                                 paddingInline: isToday ? 0 : 2,
                                 background: isToday ? 'var(--accent)' : 'transparent',
-                                color: isToday
-                                  ? '#ffffff'
-                                  : isCurrentMonth
-                                    ? 'var(--text-1)'
-                                    : 'var(--text-4)',
-                                boxShadow: isToday
-                                  ? '0 2px 10px color-mix(in srgb, var(--accent) 44%, transparent)'
-                                  : 'none',
+                                color: (() => {
+                                  if (isToday) return 'var(--accent-ink)';
+                                  return isCurrentMonth ? 'var(--text-1)' : 'var(--text-4)';
+                                })(),
                               }}
                             >
                               {dayDisplay}
@@ -1244,13 +1211,10 @@ export function ScheduleView() {
                     </div>
                     <div className="mt-1 flex items-center justify-center gap-1">
                       <span
-                        className="w-7 h-7 rounded-full inline-flex items-center justify-center text-[14px] font-semibold"
+                        className="ap-din w-7 h-7 rounded-full inline-flex items-center justify-center text-[14.5px] font-bold"
                         style={{
                           background: isToday ? 'var(--accent)' : 'transparent',
-                          color: isToday ? '#ffffff' : 'var(--text-1)',
-                          boxShadow: isToday
-                            ? '0 2px 10px color-mix(in srgb, var(--accent) 44%, transparent)'
-                            : 'none',
+                          color: isToday ? 'var(--accent-ink)' : 'var(--text-1)',
                         }}
                       >
                         {d.getDate()}
@@ -1374,8 +1338,8 @@ export function ScheduleView() {
                   {HOURS.map((h) => (
                     <div
                       key={h}
-                      className="pr-2 text-right text-[11px] -translate-y-2 select-none"
-                      style={{ height: HOUR_HEIGHT, color: 'var(--text-4)' }}
+                      className="ap-din pr-2 text-right text-[11.5px] -translate-y-2 select-none"
+                      style={{ height: HOUR_HEIGHT, color: 'var(--text-3)' }}
                     >
                       {h === 0 ? '' : `${String(h).padStart(2, '0')}:00`}
                     </div>
@@ -1418,19 +1382,29 @@ export function ScheduleView() {
                         />
                       ))}
 
-                      {/* Current Time Red Line */}
+                      {/* 当前时刻航线（1.5px 黄铜线 + 左端锚标） */}
                       {isToday && (
                         <div
                           className="pointer-events-none absolute inset-x-0 z-10 flex items-center"
-                          style={{ top: (nowMinutes / 60) * HOUR_HEIGHT }}
+                          style={{ top: (nowMinutes / 60) * HOUR_HEIGHT - 7 }}
                         >
-                          <span
-                            className="w-2 h-2 rounded-full -ml-1"
-                            style={{ background: 'var(--status-red)' }}
-                          />
+                          <svg
+                            viewBox="0 0 24 24"
+                            className="w-3.5 h-3.5 -ml-[7px] shrink-0"
+                            fill="none"
+                            stroke="var(--accent)"
+                            strokeWidth="2.2"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                          >
+                            <circle cx="12" cy="5.5" r="2.2" />
+                            <line x1="12" y1="7.7" x2="12" y2="19.5" />
+                            <line x1="8.5" y1="11" x2="15.5" y2="11" />
+                            <path d="M5.5 14.5C5.5 18 8.4 20 12 20C15.6 20 18.5 18 18.5 14.5" />
+                          </svg>
                           <div
                             className="flex-1 h-[1.5px]"
-                            style={{ background: 'var(--status-red)' }}
+                            style={{ background: 'var(--accent)' }}
                           />
                         </div>
                       )}
@@ -1531,7 +1505,7 @@ export function ScheduleView() {
                   }}
                 >
                   <div className="flex items-center justify-between">
-                    <span className="text-[11.5px] font-semibold uppercase tracking-wider" style={{ color: 'var(--text-3)' }}>
+                    <span className="text-[11.5px] font-semibold" style={{ color: 'var(--text-3)' }}>
                       {t.scheduleAllDay} ({allDayTasks.length})
                     </span>
                     <button
@@ -1636,18 +1610,29 @@ export function ScheduleView() {
                         />
                       ))}
 
+                      {/* 日视图当前时刻航线（1.5px 黄铜线 + 左端锚标） */}
                       {isToday && (
                         <div
                           className="pointer-events-none absolute inset-x-0 z-10 flex items-center"
-                          style={{ top: (nowMinutes / 60) * HOUR_HEIGHT }}
+                          style={{ top: (nowMinutes / 60) * HOUR_HEIGHT - 7 }}
                         >
-                          <span
-                            className="w-2.5 h-2.5 rounded-full -ml-1.5"
-                            style={{ background: 'var(--status-red)' }}
-                          />
+                          <svg
+                            viewBox="0 0 24 24"
+                            className="w-3.5 h-3.5 -ml-[7px] shrink-0"
+                            fill="none"
+                            stroke="var(--accent)"
+                            strokeWidth="2.2"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                          >
+                            <circle cx="12" cy="5.5" r="2.2" />
+                            <line x1="12" y1="7.7" x2="12" y2="19.5" />
+                            <line x1="8.5" y1="11" x2="15.5" y2="11" />
+                            <path d="M5.5 14.5C5.5 18 8.4 20 12 20C15.6 20 18.5 18 18.5 14.5" />
+                          </svg>
                           <div
                             className="flex-1 h-[1.5px]"
-                            style={{ background: 'var(--status-red)' }}
+                            style={{ background: 'var(--accent)' }}
                           />
                         </div>
                       )}
@@ -1722,7 +1707,7 @@ export function ScheduleView() {
                 {/* Completed on this day */}
                 <div className="space-y-2">
                   <div
-                    className="text-[11.5px] font-semibold uppercase tracking-wider flex items-center gap-1.5"
+                    className="text-[11.5px] font-semibold flex items-center gap-1.5"
                     style={{ color: 'var(--status-green)' }}
                   >
                     <CheckCircle2 className="w-3.5 h-3.5" />
@@ -1761,7 +1746,7 @@ export function ScheduleView() {
                 {/* Notes captured on this day */}
                 <div className="space-y-2">
                   <div
-                    className="text-[11.5px] font-semibold uppercase tracking-wider flex items-center gap-1.5"
+                    className="text-[11.5px] font-semibold flex items-center gap-1.5"
                     style={{ color: 'var(--status-sky)' }}
                   >
                     <Lightbulb className="w-3.5 h-3.5" />
@@ -1809,16 +1794,17 @@ export function ScheduleView() {
       {/* Shared Task Inspector (L3 overlay drawer) */}
       <TaskInspector task={selectedTask} overlay />
 
-      {/* Overflow Day Detail Popover Modal */}
-      {overflowDay && (() => {
-        const { tasksOnDay, doneExtra, notesOnDay } = getDayDetails(overflowDay);
-        const lunar = showLunar ? getLunarDate(overflowDay) : null;
-        return (
-          <div
-            className="fixed inset-0 z-50 flex items-center justify-center p-4"
-            style={{ background: 'var(--backdrop-mask)' }}
-            onClick={() => setOverflowDay(null)}
-          >
+      {/* Overflow Day Detail Popover Modal（经 Portal 挂载到顶层避免受主画布层叠上下文裁切） */}
+      {overflowDay &&
+        (() => {
+          const { tasksOnDay, doneExtra, notesOnDay } = getDayDetails(overflowDay);
+          const lunar = showLunar ? getLunarDate(overflowDay) : null;
+          return createPortal(
+            <div
+              className="fixed inset-0 z-50 flex items-center justify-center p-4"
+              style={{ background: 'var(--backdrop-mask)' }}
+              onClick={() => setOverflowDay(null)}
+            >
             <div
               role="dialog"
               aria-modal="true"
@@ -1941,171 +1927,59 @@ export function ScheduleView() {
                 ))}
               </div>
             </div>
-          </div>
-        );
-      })()}
+          </div>,
+            document.body,
+          );
+        })()}
 
-      {/* Quick Schedule Create Modal */}
-      {createDraft && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4"
-          style={{ background: 'var(--backdrop-mask)' }}
-          onClick={() => setCreateDraft(null)}
-        >
+      {/* Quick Schedule Create Modal（与待办录入 100% 风格同源的 G3 厚玻璃新建排期弹窗） */}
+      {createSeed &&
+        createPortal(
           <div
-            role="dialog"
-            aria-modal="true"
-            className="w-full max-w-[440px] rounded-[16px] p-5 space-y-4 ap-glass-modal"
-            onClick={(e) => e.stopPropagation()}
+            className="fixed inset-0 z-50 flex items-center justify-center p-4"
+            style={{ background: 'var(--backdrop-mask)' }}
+            onClick={() => setCreateSeed(null)}
           >
-            <div className="flex items-center justify-between">
-              <h3 className="text-[15.5px] font-semibold">{t.scheduleQuickCreateTitle}</h3>
-              <button
-                type="button"
-                aria-label={t.close}
-                onClick={() => setCreateDraft(null)}
-                className="w-7 h-7 rounded-[7px] inline-flex items-center justify-center hover:bg-[var(--bg-subtle-hover)]"
-                style={{ color: 'var(--text-3)' }}
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
+            <div
+              role="dialog"
+              aria-modal="true"
+              className="w-full max-w-[540px] rounded-[18px] p-5 space-y-3.5 ap-lg ap-lg-thick"
+              style={{ boxShadow: 'var(--shadow-modal)' }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between">
+                <h3 className="text-[15.5px] font-semibold" style={{ color: 'var(--text-1)' }}>
+                  {t.scheduleQuickCreateTitle}
+                </h3>
+                <button
+                  type="button"
+                  aria-label={t.close}
+                  onClick={() => setCreateSeed(null)}
+                  className="w-7 h-7 rounded-[8px] inline-flex items-center justify-center hover:bg-[var(--bg-subtle-hover)]"
+                  style={{ color: 'var(--text-3)' }}
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
 
-            <div className="space-y-3">
-              <input
-                type="text"
-                autoFocus
-                value={createDraft.title}
-                onChange={(e) => setCreateDraft({ ...createDraft, title: e.target.value })}
-                onKeyDown={(e) => {
-                  if (isImeComposing(e)) return;
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    submitQuickCreate();
-                  } else if (e.key === 'Escape') {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    setCreateDraft(null);
-                  }
-                }}
-                placeholder={t.quickTaskPh}
-                maxLength={140}
-                className="ap-input w-full"
+              <TaskComposerBody
+                key={createSeed.nonce}
+                lang={lang}
+                activeProjects={activeProjects}
+                initialStatus="todo"
+                showStatusSelect
+                showScheduleFields
+                defaultDue={createSeed.due}
+                defaultStartTime={createSeed.startTime}
+                defaultEndTime={createSeed.endTime}
+                onSubmit={handleSubmitQuickCreate}
+                onCancel={() => setCreateSeed(null)}
+                pushToast={pushToast}
               />
-
-              <div className="grid grid-cols-2 gap-2.5">
-                <div className="space-y-1">
-                  <label className="text-[11.5px]" style={{ color: 'var(--text-3)' }}>
-                    {t.startDateLabel}
-                  </label>
-                  <input
-                    type="date"
-                    value={createDraft.startDate}
-                    onChange={(e) => setCreateDraft({ ...createDraft, startDate: e.target.value })}
-                    className="ap-input w-full text-[12.5px] py-1.5"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-[11.5px]" style={{ color: 'var(--text-3)' }}>
-                    {t.dueDateLabel}
-                  </label>
-                  <input
-                    type="date"
-                    value={createDraft.due}
-                    onChange={(e) => setCreateDraft({ ...createDraft, due: e.target.value })}
-                    className="ap-input w-full text-[12.5px] py-1.5"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-2.5">
-                <div className="space-y-1">
-                  <label className="text-[11.5px]" style={{ color: 'var(--text-3)' }}>
-                    {t.timeRangeLabel}
-                  </label>
-                  <input
-                    type="time"
-                    value={createDraft.startTime}
-                    onChange={(e) => setCreateDraft({ ...createDraft, startTime: e.target.value })}
-                    className="ap-input w-full text-[12.5px] py-1.5"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-[11.5px]" style={{ color: 'var(--text-3)' }}>
-                    &nbsp;
-                  </label>
-                  <input
-                    type="time"
-                    disabled={!createDraft.startTime}
-                    value={createDraft.endTime}
-                    onChange={(e) => setCreateDraft({ ...createDraft, endTime: e.target.value })}
-                    className="ap-input w-full text-[12.5px] py-1.5 disabled:opacity-45"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-3 gap-2">
-                <select
-                  value={createDraft.prio}
-                  onChange={(e) =>
-                    setCreateDraft({ ...createDraft, prio: Number(e.target.value) as Priority })
-                  }
-                  className="ap-input text-[12.5px] py-1.5"
-                >
-                  <option value={1}>{t.prio1Short}</option>
-                  <option value={2}>{t.prio2Short}</option>
-                  <option value={3}>{t.prio3Short}</option>
-                  <option value={4}>{t.prio4Short}</option>
-                </select>
-                <select
-                  value={createDraft.status}
-                  onChange={(e) =>
-                    setCreateDraft({ ...createDraft, status: e.target.value as TaskStatus })
-                  }
-                  className="ap-input text-[12.5px] py-1.5"
-                >
-                  {TASK_STATUS_ORDER.map((st) => (
-                    <option key={st} value={st}>
-                      {taskStatusLabel(st, lang)}
-                    </option>
-                  ))}
-                </select>
-                <select
-                  value={createDraft.projectId}
-                  onChange={(e) => setCreateDraft({ ...createDraft, projectId: e.target.value })}
-                  className="ap-input text-[12.5px] py-1.5"
-                >
-                  <option value="">{t.noProject}</option>
-                  {activeProjects.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
             </div>
-
-            <div className="flex items-center justify-end gap-2 pt-1">
-              <button
-                type="button"
-                onClick={() => setCreateDraft(null)}
-                className="ap-btn ap-btn-sm"
-              >
-                {t.cancel}
-              </button>
-              <button
-                type="button"
-                disabled={!createDraft.title.trim()}
-                onClick={submitQuickCreate}
-                className="ap-btn ap-btn-primary ap-btn-sm disabled:opacity-50"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                {t.add}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }

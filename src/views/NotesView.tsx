@@ -19,6 +19,7 @@ import { useWorkbenchStore } from '@/store/workbenchStore';
 import { hasOpenDialog, isImeComposing } from '@/hooks/useDialogA11y';
 import { useProgressiveList } from '@/hooks/useProgressiveList';
 import { EmptyState } from '@/components/EmptyState';
+import { PageHeader } from '@/components/PageHeader';
 import { ConfirmDialog } from '@/components/Dialogs';
 import { ConsolidateNotesModal } from '@/components/ConsolidateNotesModal';
 import { AttachmentPanel } from '@/components/AttachmentPanel';
@@ -31,30 +32,39 @@ interface NoteCaptureCardProps {
 }
 
 /**
- * 顶部灵感快速录入卡片：独立托管输入正文、标签与草稿附件，
- * 避免编辑器每次击键触发下方灵感网格整体重渲染。
+ * 顶部灵感快速录入卡片：默认一行起步，聚焦弹簧展开富文本与附件区，
+ * 避免编辑器每次击键触发下方灵感瀑布流整体重渲染。
  */
 const NoteCaptureCard = memo(function NoteCaptureCard({
   lang,
   onCreateNote,
 }: NoteCaptureCardProps) {
   const t = getDict(lang);
+  const [expanded, setExpanded] = useState(false);
   const [text, setText] = useState('');
   const [tags, setTags] = useState('');
   const [draftAttachments, setDraftAttachments] = useState<Attachment[]>([]);
   const formRef = useRef<HTMLFormElement | null>(null);
 
-  // 响应 Cmd/Ctrl+N 语义新建事件，直接聚焦顶部灵感编辑器
-  useEffect(() => {
-    const onNewItem = () => {
+  /** 展开并聚焦顶部灵感富文本编辑器 */
+  const openCapture = useCallback(() => {
+    setExpanded(true);
+    requestAnimationFrame(() => {
       const editable = formRef.current?.querySelector<HTMLElement>('.ProseMirror');
       editable?.focus();
+    });
+  }, []);
+
+  // 响应 Cmd/Ctrl+N 语义新建事件，直接展开并聚焦顶部灵感编辑器
+  useEffect(() => {
+    const onNewItem = () => {
+      openCapture();
     };
     window.addEventListener('anchor:new-item', onNewItem);
     return () => window.removeEventListener('anchor:new-item', onNewItem);
-  }, []);
+  }, [openCapture]);
 
-  /** 提交新建灵感 */
+  /** 提交新建灵感并收回到一行态 */
   const submitNew = useCallback(
     (e?: React.FormEvent) => {
       if (e) e.preventDefault();
@@ -63,17 +73,51 @@ const NoteCaptureCard = memo(function NoteCaptureCard({
       setText('');
       setTags('');
       setDraftAttachments([]);
+      setExpanded(false);
     },
     [draftAttachments, onCreateNote, tags, text],
   );
 
+  const isOpen = expanded || text.trim().length > 0 || draftAttachments.length > 0;
+
+  if (!isOpen) {
+    return (
+      <button
+        type="button"
+        onClick={openCapture}
+        className="w-full h-[44px] px-4 rounded-[12px] flex items-center gap-2.5 text-left ap-ease hover:border-[var(--accent)]"
+        style={{
+          background: 'var(--bg-card)',
+          border: '0.5px solid var(--hairline)',
+          color: 'var(--text-3)',
+        }}
+      >
+        <Plus className="w-4 h-4 shrink-0" style={{ color: 'var(--accent)' }} />
+        <span className="text-[13.5px] truncate">{t.notePh}</span>
+      </button>
+    );
+  }
+
   return (
-    <form ref={formRef} onSubmit={submitNew} className="ap-card p-4 space-y-3">
+    <form
+      ref={formRef}
+      onSubmit={submitNew}
+      onKeyDown={(e) => {
+        if (e.key === 'Escape' && !text.trim() && draftAttachments.length === 0) {
+          e.preventDefault();
+          setExpanded(false);
+        }
+      }}
+      className="ap-card p-4 space-y-3"
+      style={{
+        borderColor: 'color-mix(in srgb, var(--accent) 42%, var(--hairline))',
+      }}
+    >
       <RichTextEditor
         value={text}
         onChange={setText}
         placeholder={t.notePh}
-        minHeight={74}
+        minHeight={72}
         maxHeight={220}
         submitOnEnter
         onSubmit={() => submitNew()}
@@ -90,7 +134,7 @@ const NoteCaptureCard = memo(function NoteCaptureCard({
       />
       <div
         className="flex flex-wrap items-center gap-2.5 pt-2.5"
-        style={{ borderTop: '1px solid var(--hairline-soft)' }}
+        style={{ borderTop: '0.5px solid var(--hairline-soft)' }}
       >
         <input
           type="text"
@@ -100,6 +144,15 @@ const NoteCaptureCard = memo(function NoteCaptureCard({
           maxLength={120}
           className="ap-input flex-1 min-w-[200px] py-1.5 text-[13px]"
         />
+        {!text.trim() && draftAttachments.length === 0 && (
+          <button
+            type="button"
+            onClick={() => setExpanded(false)}
+            className="ap-btn ap-btn-sm"
+          >
+            {t.cancel}
+          </button>
+        )}
         <button type="submit" className="ap-btn ap-btn-primary ap-btn-sm">
           <Plus className="w-3.5 h-3.5" />
           {t.noteSave}
@@ -161,16 +214,18 @@ const NoteCardItem = memo(function NoteCardItem({
 }: NoteCardItemProps) {
   const t = getDict(lang);
 
-  let cardStyle: React.CSSProperties | undefined;
+  let cardStyle: React.CSSProperties = {
+    borderWidth: '0.5px',
+  };
   if (isSelected) {
     cardStyle = {
       borderColor: 'var(--accent)',
-      boxShadow: '0 0 0 2px var(--accent-soft), var(--shadow-card)',
+      background: 'var(--sel)',
     };
   } else if (isHighlighted) {
     cardStyle = {
       borderColor: 'var(--accent)',
-      boxShadow: '0 0 0 3px color-mix(in srgb, var(--accent) 32%, transparent), var(--shadow-card)',
+      background: 'var(--sel)',
     };
   }
 
@@ -183,7 +238,7 @@ const NoteCardItem = memo(function NoteCardItem({
         if (target?.closest('button, a, input, textarea')) return;
         onToggleSelect(note.id);
       }}
-      className={`ap-list-item-cv group ap-card ap-card-interactive p-4 flex flex-col justify-between gap-3 ${
+      className={`ap-list-item-cv break-inside-avoid mb-3.5 group ap-card ap-card-interactive p-4 flex flex-col justify-between gap-3 ${
         batchMode ? 'cursor-pointer select-none' : ''
       }`}
       style={cardStyle}
@@ -240,7 +295,7 @@ const NoteCardItem = memo(function NoteCardItem({
                 style={{
                   border: `1.5px solid ${isSelected ? 'var(--accent)' : 'var(--text-3)'}`,
                   background: isSelected ? 'var(--accent)' : 'transparent',
-                  color: '#ffffff',
+                  color: 'var(--accent-ink)',
                 }}
               >
                 {isSelected && <Check className="w-3 h-3" strokeWidth={2.6} />}
@@ -286,36 +341,38 @@ const NoteCardItem = memo(function NoteCardItem({
 
             <div
               className="flex items-center justify-between gap-2 pt-2.5"
-              style={{ borderTop: '1px solid var(--hairline-soft)' }}
+              style={{ borderTop: '0.5px solid var(--hairline-soft)' }}
             >
-              <span className="text-[11.5px]" style={{ color: 'var(--text-3)' }}>
+              <span className="text-[11.5px] ap-din shrink-0" style={{ color: 'var(--text-3)' }}>
                 {formatClock(note.createdAt, lang, today)}
               </span>
               {!batchMode && (
-                <div className="flex items-center gap-1">
+                <div className="flex items-center gap-2 min-w-0">
                   <button
                     type="button"
                     onClick={() => onConsolidateSingle(note)}
                     title={t.noteConsolidateSingle}
-                    className="ap-btn ap-btn-sm py-1 px-2 text-[11.5px]"
+                    className="inline-flex items-center gap-1 text-[11.5px] font-medium hover:text-[var(--accent)] ap-ease shrink-0"
+                    style={{ color: 'var(--text-3)' }}
                   >
-                    <BookOpen className="w-3.5 h-3.5" />
-                    {t.noteConsolidateSingle}
+                    <BookOpen className="w-3 h-3" />
+                    <span>{t.noteConsolidateSingle}</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => onConvertToTask(note.id)}
                     title={t.convertToTask}
-                    className="w-7 h-7 rounded-[7px] inline-flex items-center justify-center ap-ease hover:bg-[var(--bg-subtle-hover)]"
-                    style={{ color: 'var(--text-2)' }}
+                    className="inline-flex items-center gap-1 text-[11.5px] font-medium hover:text-[var(--accent)] ap-ease shrink-0"
+                    style={{ color: 'var(--text-3)' }}
                   >
-                    <ArrowUpRight className="w-3.5 h-3.5" />
+                    <ArrowUpRight className="w-3 h-3" />
+                    <span>{t.convertToTask}</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => onRequestDelete(note.id)}
                     title={t.delete}
-                    className="w-7 h-7 rounded-[7px] inline-flex items-center justify-center opacity-0 group-hover:opacity-100 ap-ease hover:bg-[var(--status-red-soft)]"
+                    className="w-6 h-6 rounded-[6px] inline-flex items-center justify-center opacity-0 group-hover:opacity-100 ap-ease hover:bg-[var(--status-red-soft)] shrink-0"
                     style={{ color: 'var(--text-3)' }}
                   >
                     <Trash2 className="w-3.5 h-3.5" />
@@ -599,34 +656,31 @@ export function NotesView() {
 
   return (
     <div className="relative h-full flex flex-col overflow-hidden">
-      {/* Scroll-Behind Frosted Header (cards blur smoothly beneath on scroll) */}
-      <header
-        data-tauri-drag-region="deep"
-        className="absolute top-0 inset-x-0 z-20 shrink-0 px-7 pt-5 pb-3.5 select-none ap-header-glass"
-      >
-        <div className="max-w-[960px] mx-auto flex flex-wrap items-end justify-between gap-3">
-          <div>
-            <h1 className="text-[22px] font-semibold tracking-[-0.025em] leading-[1.25]">
-              {t.notesTitle}
-            </h1>
-            <p className="text-[12.5px] mt-0.5" style={{ color: 'var(--text-2)' }}>
-              {t.notesSub(activeNotes.length, tagCounts.length)}
-            </p>
-          </div>
-          <div className="flex items-center gap-2">
+      <PageHeader
+        floating
+        title={t.notesTitle}
+        metrics={[
+          { value: activeNotes.length, label: lang === 'zh' ? '条' : 'notes' },
+          { value: tagCounts.length, label: lang === 'zh' ? '个标签' : 'tags' },
+        ]}
+        actions={
+          <>
             {activeNotes.length > 0 && (
               <button
                 type="button"
                 onClick={toggleBatchMode}
-                className={`ap-btn ap-btn-sm ${batchMode ? 'ap-btn-primary' : ''}`}
+                className={`h-[36px] px-3.5 rounded-full inline-flex items-center gap-1.5 text-[12.5px] font-medium ap-ease ${
+                  batchMode ? 'ap-btn ap-btn-primary' : 'ap-lg'
+                }`}
+                style={batchMode ? undefined : { color: 'var(--text-1)' }}
               >
                 <CheckSquare className="w-3.5 h-3.5" />
                 {batchMode ? t.noteCancelSelect : t.noteBatchSelect}
               </button>
             )}
-            <div className="relative w-[220px]">
+            <div className="ap-lg ap-lg-field relative w-[220px] h-[36px] rounded-full flex items-center">
               <Search
-                className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                className="w-3.5 h-3.5 absolute left-3 pointer-events-none"
                 style={{ color: 'var(--text-3)' }}
               />
               <input
@@ -634,31 +688,33 @@ export function NotesView() {
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder={t.noteSearchPh}
-                className="ap-input w-full pl-8 py-1.5 text-[12.5px]"
+                className="w-full h-full bg-transparent border-0 outline-none pl-8 pr-3 text-[12.5px]"
+                style={{ color: 'var(--text-1)' }}
               />
             </div>
-          </div>
-        </div>
-      </header>
+          </>
+        }
+      />
 
-      <div className={`flex-1 min-h-0 overflow-y-auto px-7 pt-[96px] ${batchMode ? 'pb-24' : 'pb-8'}`}>
-        <div className="max-w-[960px] mx-auto space-y-5">
+      <div className={`flex-1 min-h-0 overflow-y-auto px-7 pt-[68px] ${batchMode ? 'pb-24' : 'pb-8'}`}>
+        <div className="space-y-5">
           {/* Capture Card */}
           <NoteCaptureCard lang={lang} onCreateNote={handleCreateNote} />
 
-          {/* Tag Filter Chips */}
+          {/* 单行横向滚动标签筛选胶囊 */}
           {tagCounts.length > 0 && (
-            <div className="flex items-center gap-1.5 flex-wrap">
+            <div className="flex items-center gap-1.5 flex-nowrap overflow-x-auto no-scrollbar pb-0.5">
               <button
                 type="button"
                 onClick={() => setTagFilter('')}
-                className="ap-pill ap-ease"
+                className="ap-pill ap-ease shrink-0 inline-flex items-center gap-1"
                 style={{
                   background: !tagFilter ? 'var(--accent)' : 'var(--bg-subtle)',
-                  color: !tagFilter ? '#fff' : 'var(--text-2)',
+                  color: !tagFilter ? 'var(--accent-ink)' : 'var(--text-2)',
                 }}
               >
-                {t.all} {activeNotes.length}
+                <span>{t.all}</span>
+                <span className="ap-din opacity-80">{activeNotes.length}</span>
               </button>
               {tagCounts.map(([tag, cnt]) => {
                 const on = tagFilter === tag;
@@ -667,20 +723,21 @@ export function NotesView() {
                     key={tag}
                     type="button"
                     onClick={() => setTagFilter(on ? '' : tag)}
-                    className="ap-pill ap-ease"
+                    className="ap-pill ap-ease shrink-0 inline-flex items-center gap-1"
                     style={{
                       background: on ? 'var(--accent)' : 'var(--bg-subtle)',
-                      color: on ? '#fff' : 'var(--text-2)',
+                      color: on ? 'var(--accent-ink)' : 'var(--text-2)',
                     }}
                   >
-                    #{tag} {cnt}
+                    <span>#{tag}</span>
+                    <span className="ap-din opacity-80">{cnt}</span>
                   </button>
                 );
               })}
             </div>
           )}
 
-          {/* Notes Grid */}
+          {/* 宽屏多列瀑布流（>=1600px 4 列，>=1200px 3 列，其余 2 列） */}
           {filtered.length === 0 ? (
             <div className="ap-card">
               <EmptyState
@@ -690,7 +747,7 @@ export function NotesView() {
             </div>
           ) : (
             <>
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
+              <div className="columns-1 md:columns-2 min-[1200px]:columns-3 min-[1600px]:columns-4 gap-3.5">
                 {visibleNotes.map((note) => {
                   const isEditing = !batchMode && editingId === note.id;
                   const isSelected = batchMode && selectedIdSet.has(note.id);
@@ -743,7 +800,7 @@ export function NotesView() {
       {/* L3 Floating Multi-Select Action Bar (outside scroll container for 60fps backdrop blur) */}
       {batchMode && (
         <div className="absolute bottom-5 inset-x-0 z-20 px-7 pointer-events-none">
-          <div className="max-w-[960px] mx-auto pointer-events-auto px-4 py-2.5 rounded-[14px] ap-glass-float flex flex-wrap items-center justify-between gap-3">
+          <div className="pointer-events-auto px-4 py-2.5 rounded-[14px] ap-lg ap-lg-thick flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2.5">
               <span className="text-[13px] font-semibold" style={{ color: 'var(--text-1)' }}>
                 {t.noteSelectedCount(selectedNotes.length)}

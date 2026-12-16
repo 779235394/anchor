@@ -32,7 +32,12 @@ import {
 } from 'lucide-react';
 import { tiptapJsonToMarkdown } from '@/domain/markdown';
 import { useWorkbenchStore } from '@/store/workbenchStore';
-import { getShortcutHint, withShortcutTitle } from './docShortcuts';
+import {
+  EditorToolbarBtn,
+  ToolbarTooltipPortal,
+  useToolbarTooltip,
+} from '@/components/EditorToolbarTooltip';
+import { getShortcutHint } from './docShortcuts';
 
 export interface DocSelectionBubbleAnchor {
   top: number;
@@ -59,11 +64,12 @@ export function DocSelectionBubble({
   const zh = lang !== 'en';
   const bubbleRef = useRef<HTMLDivElement | null>(null);
   const [coords, setCoords] = useState<{ top: number; left: number } | null>(null);
+  const toolbarTooltip = useToolbarTooltip('top');
 
   useLayoutEffect(() => {
     const el = bubbleRef.current;
-    const bubbleW = el?.offsetWidth || 312;
-    const bubbleH = el?.offsetHeight || 34;
+    const bubbleW = el?.offsetWidth || 384;
+    const bubbleH = el?.offsetHeight || 42;
     const vw = window.innerWidth;
     const vh = window.innerHeight;
     const margin = 12;
@@ -86,117 +92,130 @@ export function DocSelectionBubble({
     setCoords({ top: Math.max(margin, nextTop), left: clampedLeft });
   }, [pos.bottom, pos.centerX, pos.preferBelow, pos.top]);
 
+  /** 生成划词气泡图标按钮统一样式（与顶部工具栏热区对齐） */
   const btnCls = (active: boolean) =>
-    `w-6 h-6 rounded-[6px] inline-flex items-center justify-center ap-ease ${
+    `w-[30px] h-[30px] rounded-[7px] inline-flex items-center justify-center ap-ease ${
       active
         ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
         : 'text-[var(--text-2)] hover:bg-[var(--bg-subtle-hover)] hover:text-[var(--text-1)]'
     }`;
 
-  return createPortal(
-    <div
-      ref={bubbleRef}
-      style={{
-        position: 'fixed',
-        top: coords ? coords.top : -9999,
-        left: coords ? coords.left : -9999,
-        visibility: coords ? 'visible' : 'hidden',
-        zIndex: 44,
-      }}
-      onMouseDown={(e) => e.preventDefault()}
-      className="inline-flex items-center gap-0.5 px-1.5 py-1 rounded-[10px] ap-glass-float select-none"
-    >
-      <button
-        type="button"
-        title={withShortcutTitle(zh ? '加粗' : 'Bold', 'bold')}
-        onClick={() => editor.chain().focus().toggleBold().run()}
-        className={btnCls(editor.isActive('bold'))}
-      >
-        <Bold className="w-3.5 h-3.5" />
-      </button>
-      <button
-        type="button"
-        title={withShortcutTitle(zh ? '斜体' : 'Italic', 'italic')}
-        onClick={() => editor.chain().focus().toggleItalic().run()}
-        className={btnCls(editor.isActive('italic'))}
-      >
-        <Italic className="w-3.5 h-3.5" />
-      </button>
-      <button
-        type="button"
-        title={withShortcutTitle(zh ? '下划线' : 'Underline', 'underline')}
-        onClick={() => editor.chain().focus().toggleUnderline().run()}
-        className={btnCls(editor.isActive('underline'))}
-      >
-        <UnderlineIcon className="w-3.5 h-3.5" />
-      </button>
-      <button
-        type="button"
-        title={withShortcutTitle(zh ? '删除线' : 'Strikethrough', 'strike')}
-        onClick={() => editor.chain().focus().toggleStrike().run()}
-        className={btnCls(editor.isActive('strike'))}
-      >
-        <Strikethrough className="w-3.5 h-3.5" />
-      </button>
-      <button
-        type="button"
-        title={zh ? '高亮' : 'Highlight'}
-        onClick={() => editor.chain().focus().toggleHighlight().run()}
-        className={btnCls(editor.isActive('highlight'))}
-      >
-        <Highlighter className="w-3.5 h-3.5" />
-      </button>
-      <button
-        type="button"
-        title={withShortcutTitle(zh ? '行内代码' : 'Inline Code', 'code')}
-        onClick={() => editor.chain().focus().toggleCode().run()}
-        className={btnCls(editor.isActive('code'))}
-      >
-        <Code className="w-3.5 h-3.5" />
-      </button>
-      <button
-        type="button"
-        title={zh ? '快捷键标记 (<kbd>)' : 'Keyboard key (<kbd>)'}
-        onClick={() => editor.chain().focus().toggleMark('kbd').run()}
-        className={btnCls(editor.isActive('kbd'))}
-      >
-        <Keyboard className="w-3.5 h-3.5" />
-      </button>
-      <span className="w-px h-3.5 mx-0.5" style={{ background: 'var(--hairline)' }} />
-      <button
-        type="button"
-        title={zh ? '上标' : 'Superscript'}
-        onClick={() => editor.chain().focus().toggleSuperscript().run()}
-        className={btnCls(editor.isActive('superscript'))}
-      >
-        <SupIcon className="w-3.5 h-3.5" />
-      </button>
-      <button
-        type="button"
-        title={zh ? '下标' : 'Subscript'}
-        onClick={() => editor.chain().focus().toggleSubscript().run()}
-        className={btnCls(editor.isActive('subscript'))}
-      >
-        <SubIcon className="w-3.5 h-3.5" />
-      </button>
-      <button
-        type="button"
-        title={withShortcutTitle(zh ? '插入链接' : 'Link', 'link')}
-        onClick={onOpenLinkEditor}
-        className={btnCls(editor.isActive('link'))}
-      >
-        <Link2 className="w-3.5 h-3.5" />
-      </button>
-      <button
-        type="button"
-        title={withShortcutTitle(zh ? '清除格式' : 'Clear Formatting', 'clearFormat')}
-        onClick={() => editor.chain().focus().unsetAllMarks().run()}
-        className={btnCls(false)}
-      >
-        <Eraser className="w-3.5 h-3.5" />
-      </button>
-    </div>,
-    document.body,
+  return (
+    <>
+      {createPortal(
+        <div
+          ref={bubbleRef}
+          style={{
+            position: 'fixed',
+            top: coords ? coords.top : -9999,
+            left: coords ? coords.left : -9999,
+            visibility: coords ? 'visible' : 'hidden',
+            zIndex: 44,
+          }}
+          onMouseDown={(e) => e.preventDefault()}
+          className="inline-flex items-center gap-0.5 px-2 py-1.5 rounded-[12px] ap-glass-float select-none"
+        >
+          <EditorToolbarBtn
+            label={zh ? '加粗' : 'Bold'}
+            shortcutAction="bold"
+            tooltip={toolbarTooltip}
+            onClick={() => editor.chain().focus().toggleBold().run()}
+            className={btnCls(editor.isActive('bold'))}
+          >
+            <Bold className="w-[17px] h-[17px]" />
+          </EditorToolbarBtn>
+          <EditorToolbarBtn
+            label={zh ? '斜体' : 'Italic'}
+            shortcutAction="italic"
+            tooltip={toolbarTooltip}
+            onClick={() => editor.chain().focus().toggleItalic().run()}
+            className={btnCls(editor.isActive('italic'))}
+          >
+            <Italic className="w-[17px] h-[17px]" />
+          </EditorToolbarBtn>
+          <EditorToolbarBtn
+            label={zh ? '下划线' : 'Underline'}
+            shortcutAction="underline"
+            tooltip={toolbarTooltip}
+            onClick={() => editor.chain().focus().toggleUnderline().run()}
+            className={btnCls(editor.isActive('underline'))}
+          >
+            <UnderlineIcon className="w-[17px] h-[17px]" />
+          </EditorToolbarBtn>
+          <EditorToolbarBtn
+            label={zh ? '删除线' : 'Strikethrough'}
+            shortcutAction="strike"
+            tooltip={toolbarTooltip}
+            onClick={() => editor.chain().focus().toggleStrike().run()}
+            className={btnCls(editor.isActive('strike'))}
+          >
+            <Strikethrough className="w-[17px] h-[17px]" />
+          </EditorToolbarBtn>
+          <EditorToolbarBtn
+            label={zh ? '高亮' : 'Highlight'}
+            tooltip={toolbarTooltip}
+            onClick={() => editor.chain().focus().toggleHighlight().run()}
+            className={btnCls(editor.isActive('highlight'))}
+          >
+            <Highlighter className="w-[17px] h-[17px]" />
+          </EditorToolbarBtn>
+          <EditorToolbarBtn
+            label={zh ? '行内代码' : 'Inline Code'}
+            shortcutAction="code"
+            tooltip={toolbarTooltip}
+            onClick={() => editor.chain().focus().toggleCode().run()}
+            className={btnCls(editor.isActive('code'))}
+          >
+            <Code className="w-[17px] h-[17px]" />
+          </EditorToolbarBtn>
+          <EditorToolbarBtn
+            label={zh ? '快捷键标记 (<kbd>)' : 'Keyboard key (<kbd>)'}
+            tooltip={toolbarTooltip}
+            onClick={() => editor.chain().focus().toggleMark('kbd').run()}
+            className={btnCls(editor.isActive('kbd'))}
+          >
+            <Keyboard className="w-[17px] h-[17px]" />
+          </EditorToolbarBtn>
+          <span className="w-px h-4 mx-1" style={{ background: 'var(--hairline)' }} />
+          <EditorToolbarBtn
+            label={zh ? '上标' : 'Superscript'}
+            tooltip={toolbarTooltip}
+            onClick={() => editor.chain().focus().toggleSuperscript().run()}
+            className={btnCls(editor.isActive('superscript'))}
+          >
+            <SupIcon className="w-[17px] h-[17px]" />
+          </EditorToolbarBtn>
+          <EditorToolbarBtn
+            label={zh ? '下标' : 'Subscript'}
+            tooltip={toolbarTooltip}
+            onClick={() => editor.chain().focus().toggleSubscript().run()}
+            className={btnCls(editor.isActive('subscript'))}
+          >
+            <SubIcon className="w-[17px] h-[17px]" />
+          </EditorToolbarBtn>
+          <EditorToolbarBtn
+            label={zh ? '插入链接' : 'Link'}
+            shortcutAction="link"
+            tooltip={toolbarTooltip}
+            onClick={onOpenLinkEditor}
+            className={btnCls(editor.isActive('link'))}
+          >
+            <Link2 className="w-[17px] h-[17px]" />
+          </EditorToolbarBtn>
+          <EditorToolbarBtn
+            label={zh ? '清除格式' : 'Clear Formatting'}
+            shortcutAction="clearFormat"
+            tooltip={toolbarTooltip}
+            onClick={() => editor.chain().focus().unsetAllMarks().run()}
+            className={btnCls(false)}
+          >
+            <Eraser className="w-[17px] h-[17px]" />
+          </EditorToolbarBtn>
+        </div>,
+        document.body,
+      )}
+      <ToolbarTooltipPortal tip={toolbarTooltip.tip} />
+    </>
   );
 }
 
@@ -733,7 +752,7 @@ export function DocBlockHandle({
               <>
                 <div className="my-1.5" style={{ borderTop: '1px solid var(--hairline-soft)' }} />
                 <div
-                  className="px-2.5 pb-1 text-[10.5px] font-semibold uppercase tracking-[0.04em]"
+                  className="px-2.5 pb-1 text-[11px] font-medium"
                   style={{ color: 'var(--text-4)' }}
                 >
                   {zh ? '转为' : 'Turn into'}

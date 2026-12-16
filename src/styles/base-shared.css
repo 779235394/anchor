@@ -16,16 +16,21 @@
     height: 100%;
     overflow: hidden;
     background-color: var(--bg-canvas);
-    background-image: var(--bg-canvas-glow);
-    background-repeat: no-repeat;
     color: var(--text-1);
-    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC",
-      "Segoe UI Variable", "Microsoft YaHei UI", sans-serif;
+    font-family: var(--font-sans);
     font-size: 14px;
     line-height: 1.5;
     font-variant-numeric: tabular-nums;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
+  }
+
+  /* 启用原生窗口材质（macOS sidebar / Win11 mica）时，主窗根节点保持透明以透出系统桌面 */
+  html[data-vibrancy="native"],
+  html[data-vibrancy="native"] body,
+  html[data-vibrancy="native"] #root {
+    background: transparent;
+    background-color: transparent;
   }
 
   html.ap-sticky-root,
@@ -76,38 +81,118 @@
 @layer components {
   .ap-ease {
     transition:
-      background-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
-      border-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
-      color 180ms cubic-bezier(0.22, 1, 0.36, 1),
-      opacity 180ms cubic-bezier(0.22, 1, 0.36, 1),
-      box-shadow 180ms cubic-bezier(0.22, 1, 0.36, 1),
-      transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+      background-color 160ms var(--ease),
+      border-color 160ms var(--ease),
+      color 160ms var(--ease),
+      opacity 160ms var(--ease),
+      box-shadow 160ms var(--ease),
+      transform 160ms var(--ease);
+  }
+
+  /* 航海仪表 DIN 数字字体类（用于日期、计数、天数、时间、百分比、行号、快捷键） */
+  .ap-din {
+    font-family: var(--font-din);
+    font-variant-numeric: tabular-nums;
+    letter-spacing: 0.01em;
+  }
+
+  /* 静态等深线底纹画布（通过 mask-image 叠色，零运行时计算、深浅主题自动切换） */
+  .ap-contour-bg {
+    position: relative;
+    isolation: isolate;
+    background-color: var(--canvas);
+  }
+  .ap-contour-bg::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    z-index: 0;
+    background-color: var(--contour-color);
+    -webkit-mask-image: var(--contour-mask);
+    mask-image: var(--contour-mask);
+    -webkit-mask-size: 900px 900px;
+    mask-size: 900px 900px;
+    -webkit-mask-repeat: repeat;
+    mask-repeat: repeat;
+  }
+  .ap-contour-bg > * {
+    position: relative;
+    z-index: 1;
+  }
+
+  /* 液态玻璃三件套：backdrop-filter + 顶部高光与指针镜面反光 + 140° 折射渐变描边 */
+  .ap-lg {
+    position: relative;
+    isolation: isolate;
+    background: var(--lg-bg, var(--glass));
+    -webkit-backdrop-filter: var(--lg-blur);
+    backdrop-filter: var(--lg-blur);
+    box-shadow: var(--lg-shadow);
+  }
+  .ap-lg::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    pointer-events: none;
+    z-index: -1;
+    background: radial-gradient(
+      160px 120px at var(--mx, 20%) var(--my, -10%),
+      rgba(255, 255, 255, var(--lg-spec)),
+      transparent 70%
+    );
+  }
+  .ap-lg::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    pointer-events: none;
+    padding: 1px;
+    background: var(--lg-edge);
+    -webkit-mask:
+      linear-gradient(#000 0 0) content-box,
+      linear-gradient(#000 0 0);
+    -webkit-mask-composite: xor;
+    mask:
+      linear-gradient(#000 0 0) content-box exclude,
+      linear-gradient(#000 0 0);
+  }
+  .ap-lg-field {
+    --lg-bg: var(--field);
+  }
+  .ap-lg-lens {
+    --lg-bg: var(--lens);
+  }
+  .ap-lg-thick {
+    --lg-bg: var(--thick);
   }
 
   /* 浮层交互玻璃表面（抽屉、菜单、气泡工具栏、批量操作栏） */
   .ap-glass-float {
-    background: var(--bg-elevated);
-    -webkit-backdrop-filter: var(--glass-blur-lg);
-    backdrop-filter: var(--glass-blur-lg);
+    background: var(--thick);
+    -webkit-backdrop-filter: var(--lg-blur);
+    backdrop-filter: var(--lg-blur);
     border: 1px solid var(--hairline);
     box-shadow: var(--shadow-float);
   }
 
   /* 系统悬浮岛与弹窗玻璃表面 */
   .ap-glass-modal {
-    background: var(--bg-elevated);
-    -webkit-backdrop-filter: var(--glass-blur-lg);
-    backdrop-filter: var(--glass-blur-lg);
+    background: var(--thick);
+    -webkit-backdrop-filter: var(--lg-blur);
+    backdrop-filter: var(--lg-blur);
     border: 1px solid var(--hairline);
     box-shadow: var(--shadow-modal);
   }
 
-  /* 卡片瓷白与曜石表面（有意省略 backdrop-filter 以保障长列表 60fps 滚动流畅度） */
+  /* 卡片实色表面（静止无阴影，仅依赖细描边；禁用 backdrop-filter 保障长列表 60fps） */
   .ap-card {
     background: var(--bg-card);
     border: 1px solid var(--hairline);
     border-radius: 14px;
-    box-shadow: var(--shadow-card);
+    box-shadow: none;
   }
 
   /* 长列表单项原生视口跳过优化 */
@@ -116,17 +201,10 @@
     contain-intrinsic-size: auto 76px;
   }
 
-  /* 进度条轻光泽高光填充 */
+  /* 进度条容器 */
   .ap-progress-bar {
     position: relative;
     overflow: hidden;
-  }
-  .ap-progress-bar::after {
-    content: "";
-    position: absolute;
-    inset: 0;
-    background: linear-gradient(180deg, rgba(255, 255, 255, 0.28) 0%, transparent 65%);
-    pointer-events: none;
   }
 
   .ap-input {
@@ -192,31 +270,17 @@
   }
 
   .ap-btn-primary {
-    background: linear-gradient(
-      180deg,
-      color-mix(in srgb, #ffffff 10%, var(--accent)) 0%,
-      var(--accent) 100%
-    );
-    color: #ffffff;
-    border-color: color-mix(in srgb, #000000 8%, var(--accent));
-    box-shadow:
-      0 2px 6px color-mix(in srgb, var(--accent) 28%, transparent),
-      0 1px 2px color-mix(in srgb, var(--accent) 22%, transparent),
-      inset 0 1px 0 rgba(255, 255, 255, 0.26);
+    background: var(--accent);
+    color: var(--accent-ink);
+    border-color: transparent;
+    box-shadow: none;
     font-weight: 550;
   }
   .ap-btn-primary:hover {
-    background: linear-gradient(
-      180deg,
-      color-mix(in srgb, #ffffff 15%, var(--accent-hover)) 0%,
-      var(--accent-hover) 100%
-    );
-    color: #ffffff;
-    border-color: color-mix(in srgb, #000000 10%, var(--accent-hover));
-    box-shadow:
-      0 4px 12px color-mix(in srgb, var(--accent) 34%, transparent),
-      0 1px 2px color-mix(in srgb, var(--accent) 24%, transparent),
-      inset 0 1px 0 rgba(255, 255, 255, 0.30);
+    background: var(--accent-hover);
+    color: var(--accent-ink);
+    border-color: transparent;
+    box-shadow: none;
   }
 
   .ap-btn-danger {
@@ -258,211 +322,165 @@
     color: transparent;
   }
 
-  /* 桌面主窗口冷启动「星盘引力融合」开场动画样式（随 base-shared.css 首帧就绪，严守 @layer components） */
-  .ap-splash-root {
+  /* 桌面主窗口「抛锚」开场动画样式（严守 @layer components，无旧星盘极光与紫色残余） */
+  .ap-drop-splash {
     position: fixed;
     inset: 0;
     z-index: 9999;
-    pointer-events: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
     overflow: hidden;
+    border-radius: inherit;
+    background-color: var(--bg-canvas);
     user-select: none;
+    cursor: pointer;
+    opacity: 1;
+    transition: opacity 280ms var(--ease);
   }
-
-  .ap-splash-backdrop {
+  .ap-drop-splash-out {
+    opacity: 0;
+    pointer-events: none;
+  }
+  .ap-drop-splash-contour {
     position: absolute;
     inset: 0;
-    background-color: var(--bg-canvas);
-    background-image: var(--bg-canvas-glow);
-    overflow: hidden;
-    pointer-events: auto;
-    will-change: opacity;
+    pointer-events: none;
+    background-color: var(--contour-color);
+    -webkit-mask-image: var(--contour-mask);
+    mask-image: var(--contour-mask);
+    -webkit-mask-size: 960px 720px;
+    mask-size: 960px 720px;
+    -webkit-mask-position: center;
+    mask-position: center;
   }
-
-  .ap-splash-aurora-ribbon {
+  .ap-drop-stage {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    pointer-events: none;
+  }
+  .ap-drop-line {
+    position: absolute;
+    top: 0;
+    left: 50%;
+    width: 1.5px;
+    height: calc(50% - 28px);
+    margin-left: -0.75px;
+    background: linear-gradient(to bottom, transparent 0%, var(--accent) 100%);
+    transform-origin: top center;
+    animation: apDropLine 520ms var(--ease) both;
+  }
+  .ap-drop-center {
+    position: relative;
+    width: 56px;
+    height: 56px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .ap-drop-anchor-mark {
+    width: 44px;
+    height: 44px;
+    color: var(--accent);
+    opacity: 0;
+    transform: translateY(-28px) scale(0.84);
+    animation: apDropAnchorSettle 360ms var(--spring) 480ms forwards;
+  }
+  .ap-drop-wave {
     position: absolute;
     left: 50%;
     top: 50%;
-    width: 960px;
-    height: 960px;
-    transform: translate(-50%, -50%);
-    background: conic-gradient(
-      from 0deg at 50% 50%,
-      color-mix(in srgb, var(--accent) 22%, transparent) 0deg,
-      rgba(124, 92, 240, 0.16) 110deg,
-      rgba(14, 165, 233, 0.18) 215deg,
-      transparent 290deg,
-      color-mix(in srgb, var(--accent) 22%, transparent) 360deg
-    );
-    filter: blur(68px);
-    opacity: 0.72;
-    pointer-events: none;
-    will-change: transform;
-  }
-
-  .ap-splash-workspace-sheen {
-    position: absolute;
-    inset: -30%;
-    pointer-events: none;
-    background: linear-gradient(
-      112deg,
-      transparent 42%,
-      rgba(255, 255, 255, 0.56) 50%,
-      transparent 58%
-    );
-    transform: translateX(-110%);
+    width: 44px;
+    height: 44px;
+    margin: -22px 0 0 -22px;
+    border-radius: 50%;
+    border: 1px solid var(--accent);
     opacity: 0;
-    will-change: transform, opacity;
+    animation: apDropWave 1100ms var(--ease) 760ms forwards;
   }
-
-  .ap-splash-canvas {
-    position: absolute;
-    inset: 0;
-    width: 100%;
-    height: 100%;
-    pointer-events: none;
+  .ap-drop-wave-2 {
+    animation-delay: 900ms;
   }
-
-  .ap-splash-center-stage {
-    position: absolute;
-    inset: 0;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    pointer-events: none;
+  .ap-drop-wave-3 {
+    animation-delay: 1040ms;
   }
-
-  .ap-splash-center {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 16px;
+  .ap-drop-wordmark {
+    margin-top: 18px;
     opacity: 0;
-    transform: scale(0.72);
-    will-change: transform, opacity, filter;
+    transform: translateY(6px);
+    animation: apDropWordmark 340ms var(--ease) 740ms forwards;
   }
-
-  .ap-splash-badge-shell {
-    position: relative;
-    width: 88px;
-    height: 88px;
-    border-radius: 25px;
-    padding: 2px;
-    background: linear-gradient(
-      145deg,
-      color-mix(in srgb, var(--accent) 68%, rgba(255, 255, 255, 0.85)),
-      rgba(124, 92, 240, 0.45) 48%,
-      rgba(14, 165, 233, 0.55)
-    );
-    box-shadow:
-      0 22px 54px color-mix(in srgb, var(--accent) 32%, rgba(15, 23, 42, 0.24)),
-      0 4px 16px rgba(15, 23, 42, 0.14);
-  }
-
-  .ap-splash-badge-inner {
-    position: relative;
-    width: 100%;
-    height: 100%;
-    border-radius: 23px;
-    background: var(--bg-elevated);
-    -webkit-backdrop-filter: var(--glass-blur-md);
-    backdrop-filter: var(--glass-blur-md);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    overflow: hidden;
-    box-shadow: var(--glass-specular);
-  }
-
-  .ap-splash-logo-img {
-    width: 72px;
-    height: 72px;
-    border-radius: 18px;
-    object-fit: cover;
-    display: block;
-    position: relative;
-    z-index: 2;
-    opacity: 0;
-    transform: scale(0.84);
-    will-change: transform, opacity;
-  }
-
-  .ap-splash-anchor-svg {
-    position: absolute;
-    inset: 0;
-    width: 100%;
-    height: 100%;
-    padding: 18px;
-    z-index: 3;
-    pointer-events: none;
-  }
-
-  .ap-splash-anchor-svg path,
-  .ap-splash-anchor-svg circle,
-  .ap-splash-anchor-svg line {
-    fill: none;
-    stroke: var(--accent);
-    stroke-width: 2.2;
-    stroke-linecap: round;
-    stroke-linejoin: round;
-  }
-
-  .ap-splash-badge-sheen {
-    position: absolute;
-    inset: -40%;
-    z-index: 4;
-    background: linear-gradient(
-      115deg,
-      transparent 36%,
-      rgba(255, 255, 255, 0.85) 50%,
-      transparent 64%
-    );
-    transform: translateX(-140%);
-    opacity: 0;
-    pointer-events: none;
-    will-change: transform, opacity;
-  }
-
-  .ap-splash-wordmark {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 4px;
-    opacity: 0;
-    transform: translateY(10px);
-    will-change: transform, opacity;
-  }
-
-  .ap-splash-wordmark-main {
-    font-size: 17px;
-    font-weight: 700;
+  .ap-drop-wordmark-main {
+    font-size: 13px;
+    font-weight: 600;
     letter-spacing: 0.34em;
-    padding-left: 0.22em;
-    color: var(--text-1);
-    will-change: letter-spacing;
+    padding-left: 0.34em;
+    color: var(--text-2);
   }
+}
 
-  .ap-splash-wordmark-sub {
-    font-size: 11px;
-    font-weight: 500;
-    letter-spacing: 0.28em;
-    padding-left: 0.28em;
-    color: var(--text-3);
+@keyframes apDropLine {
+  0% {
+    transform: scaleY(0);
+    opacity: 0.35;
   }
+  100% {
+    transform: scaleY(1);
+    opacity: 0.92;
+  }
+}
 
-  .ap-splash-status-pill {
-    position: absolute;
-    bottom: 26px;
-    left: 50%;
-    transform: translateX(-50%);
-    font-size: 11px;
-    color: var(--text-3);
-    padding: 4px 12px;
-    border-radius: 999px;
-    background: var(--bg-subtle);
+@keyframes apDropAnchorSettle {
+  0% {
     opacity: 0;
-    transition: opacity 220ms ease;
-    pointer-events: none;
+    transform: translateY(-28px) scale(0.84);
   }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes apDropWave {
+  0% {
+    opacity: 0.65;
+    transform: scale(0.85);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(5.6);
+  }
+}
+
+@keyframes apDropWordmark {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes apPaletteIn {
+  from {
+    opacity: 0;
+    transform: translateY(-8px) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.ap-palette-enter {
+  animation: apPaletteIn 220ms var(--spring) both;
 }
 
 @keyframes toastUp {
@@ -480,9 +498,64 @@
   animation: toastUp 200ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
+@media (prefers-reduced-transparency: reduce) {
+  html[data-vibrancy="native"],
+  html[data-vibrancy="native"] body,
+  html[data-vibrancy="native"] #root {
+    background: var(--bg-canvas);
+    background-color: var(--bg-canvas);
+  }
+  .ap-lg {
+    box-shadow: none;
+    border: 1px solid var(--line);
+  }
+  .ap-lg::before,
+  .ap-lg::after {
+    display: none;
+  }
+}
+
+@keyframes apSonar {
+  0% {
+    opacity: 0.9;
+    transform: scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(4.1);
+  }
+}
+
+.ap-sonar-ring {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 18px;
+  height: 18px;
+  margin: -9px 0 0 -9px;
+  border-radius: 50%;
+  border: 1.5px solid var(--accent);
+  pointer-events: none;
+  animation: apSonar 900ms var(--ease) forwards;
+}
+.ap-sonar-ring-2 {
+  animation-delay: 140ms;
+  opacity: 0;
+}
+.ap-sonar-ring-3 {
+  animation-delay: 280ms;
+  opacity: 0;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .ap-ease,
-  .ap-toast-enter {
+  .ap-toast-enter,
+  .ap-sonar-ring,
+  .ap-palette-enter,
+  .ap-drop-line,
+  .ap-drop-anchor-mark,
+  .ap-drop-wave,
+  .ap-drop-wordmark {
     animation: none !important;
     transition: none !important;
     transform: none !important;

@@ -5,13 +5,13 @@ import {
   ChevronRight,
   Clock,
   Columns2,
+  Compass,
   FileText,
   Folder,
   FolderOpen,
   History,
   Layers,
   Search,
-  Sparkles,
   Star,
   X,
 } from 'lucide-react';
@@ -528,7 +528,7 @@ export function SecondaryDocPicker({
   };
 
   const tabItems: Array<{ id: PickerTab; label: string; icon: React.ReactNode }> = [
-    { id: 'recommended', label: zh ? '推荐' : 'For you', icon: <Sparkles className="w-3 h-3" /> },
+    { id: 'recommended', label: zh ? '推荐' : 'For you', icon: <Compass className="w-3 h-3" /> },
     { id: 'open', label: zh ? '已打开' : 'Open', icon: <Layers className="w-3 h-3" /> },
     { id: 'pinned', label: zh ? '收藏' : 'Pinned', icon: <Star className="w-3 h-3" /> },
     { id: 'tree', label: zh ? '按目录' : 'Folders', icon: <Folder className="w-3 h-3" /> },
@@ -716,7 +716,7 @@ export function SecondaryDocPicker({
           return groupedSections.map((group) => (
             <div key={group.id} className="space-y-0.5">
               <div
-                className="px-2 py-0.5 text-[10.5px] font-semibold uppercase tracking-[0.05em] flex items-center gap-1"
+                className="px-2 py-0.5 text-[11px] font-medium flex items-center gap-1"
                 style={{ color: 'var(--text-4)' }}
               >
                 {group.id === 'rec-recent' && <Clock className="w-3 h-3 opacity-70" />}

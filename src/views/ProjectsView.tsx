@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useShallow } from 'zustand/react/shallow';
 import {
   CheckSquare,
@@ -28,9 +29,10 @@ import { humanDate } from '@/domain/date';
 import { getTaskDisplayTitle } from '@/domain/taskContent';
 import { getDict, taskStatusLabel } from '@/i18n';
 import { useWorkbenchStore, type ProjectViewModeKey } from '@/store/workbenchStore';
-import { isImeComposing } from '@/hooks/useDialogA11y';
+import { isImeComposing, useDialogA11y } from '@/hooks/useDialogA11y';
 import { CircularCheck, PRIO_COLORS } from '@/components/CircularCheck';
 import { InspectorDrawer } from '@/components/InspectorDrawer';
+import { PageHeader } from '@/components/PageHeader';
 import { STATUS_COLORS, TaskInspector } from '@/components/TaskInspector';
 import { SegmentedControl } from '@/components/SegmentedControl';
 import { EmptyState } from '@/components/EmptyState';
@@ -56,7 +58,6 @@ export function ProjectsView() {
     addProject,
     updateProject,
     deleteProject,
-    addTask,
     updateTask,
     toggleTask,
   } = useWorkbenchStore(
@@ -74,7 +75,6 @@ export function ProjectsView() {
       addProject: s.addProject,
       updateProject: s.updateProject,
       deleteProject: s.deleteProject,
-      addTask: s.addTask,
       updateTask: s.updateTask,
       toggleTask: s.toggleTask,
     })),
@@ -94,14 +94,11 @@ export function ProjectsView() {
     patchViewState('projects', { showDone: resolved });
   };
 
-  // Lightweight inline project creator
+  // Project create modal state
   const [creatingProject, setCreatingProject] = useState(false);
   const [newName, setNewName] = useState('');
   const [newColor, setNewColor] = useState<ProjectColor>('blue');
-
-  // Inline task creation inside a project column / card
-  const [inlineTaskFor, setInlineTaskFor] = useState<string | null>(null);
-  const [inlineTaskTitle, setInlineTaskTitle] = useState('');
+  useDialogA11y(creatingProject, () => setCreatingProject(false));
 
   // Cross-project drag-and-drop state
   const [draggingTaskId, setDraggingTaskId] = useState<string | null>(null);
@@ -213,19 +210,6 @@ export function ProjectsView() {
     addProject({ name: newName, color: newColor });
     setNewName('');
     setCreatingProject(false);
-  };
-
-  const handleQuickAddTask = (projectId: string) => {
-    const trimmed = inlineTaskTitle.trim();
-    if (!trimmed) return;
-    addTask({
-      title: trimmed,
-      prio: 2,
-      due: today,
-      projectId: projectId === '__none' ? '' : projectId,
-    });
-    setInlineTaskTitle('');
-    setInlineTaskFor(null);
   };
 
   const askDelete = (project: Project) => {
@@ -351,159 +335,78 @@ export function ProjectsView() {
           openInspector(null);
         }}
       >
-        {/* Top Header + Dedicated Persistent Search & Filter Toolbar */}
-        <div className="px-7 pb-3.5 space-y-3 shrink-0 ap-header-glass">
-          {/* Row 1: Title & Primary Create Button */}
-          <div
-            data-tauri-drag-region="deep"
-            className="pt-5 flex items-center justify-between gap-3 select-none"
-          >
-            <div className="min-w-0">
-              <h1 className="text-[22px] font-semibold tracking-[-0.025em] leading-[1.25]">
-                {t.projectsTitle}
-              </h1>
-              <p className="text-[12.5px] mt-0.5 truncate" style={{ color: 'var(--text-2)' }}>
-                {t.projectsSub(activeProjects.length, linkedTasksCount)}
-              </p>
-            </div>
-
-            <button
-              type="button"
-              onClick={openCreator}
-              className="ap-btn ap-btn-primary ap-btn-sm shrink-0"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              {t.newProject}
-            </button>
-          </div>
-
-          {/* Row 2: Always-Visible Left-Aligned Search & View Toolbar (Never Jumps on Inspector Toggle) */}
-          <div className="flex flex-wrap items-center gap-2">
-            {/* Search */}
-            <div className="relative w-[220px]">
-              <Search
-                className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
-                style={{ color: 'var(--text-3)' }}
-              />
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder={t.projSearchPh}
-                className="ap-input w-full pl-8 pr-7 py-1.5 text-[12.5px]"
-              />
-              {searchQuery && (
-                <button
-                  type="button"
-                  onClick={() => setSearchQuery('')}
-                  className="absolute right-2 top-1/2 -translate-y-1/2"
-                  style={{ color: 'var(--text-3)' }}
-                >
-                  <X className="w-3 h-3" />
-                </button>
-              )}
-            </div>
-
-            {/* Show Done Toggle */}
-            <button
-              type="button"
-              onClick={() => setShowDone((v) => !v)}
-              className="ap-btn ap-btn-sm"
-              style={{
-                background: showDone ? 'var(--accent-soft)' : 'var(--bg-subtle)',
-                color: showDone ? 'var(--accent)' : 'var(--text-2)',
-              }}
-            >
-              <CheckSquare className="w-3.5 h-3.5" />
-              {t.projShowDone}
-            </button>
-
-            {/* View Mode Toggle: Board Columns vs Compact Grid */}
+        <PageHeader
+          title={t.projectsTitle}
+          metrics={[
+            { value: activeProjects.length, label: lang === 'zh' ? '个项目' : 'projects' },
+            { value: linkedTasksCount, label: lang === 'zh' ? '条待办' : 'tasks' },
+          ]}
+          center={
             <SegmentedControl<ProjectViewMode>
               value={viewMode}
               onChange={setViewMode}
               options={[
-                {
-                  value: 'board',
-                  label: t.projViewBoard,
-                },
-                {
-                  value: 'grid',
-                  label: t.projViewGrid,
-                },
+                { value: 'board', label: t.projViewBoard },
+                { value: 'grid', label: t.projViewGrid },
               ]}
             />
-          </div>
-
-          {/* Lightweight Inline Project Creator (Name + Color Dots only) */}
-          {creatingProject && (
-            <form
-              onSubmit={handleCreateProject}
-              className="ap-card px-4 py-3 flex flex-wrap items-center gap-3"
-              style={{ borderColor: 'var(--accent)' }}
+          }
+          actions={
+            <button
+              type="button"
+              onClick={openCreator}
+              className="ap-btn ap-btn-primary h-[36px] px-4 rounded-full shrink-0"
             >
-              <input
-                type="text"
-                value={newName}
-                onChange={(e) => setNewName(e.target.value)}
-                onKeyDown={(e) => {
-                  if (isImeComposing(e)) return;
-                  if (e.key === 'Escape') {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    setCreatingProject(false);
-                  }
+              <Plus className="w-3.5 h-3.5" />
+              {t.newProject}
+            </button>
+          }
+          subbar={
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative w-[220px]">
+                <Search
+                  className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                  style={{ color: 'var(--text-3)' }}
+                />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder={t.projSearchPh}
+                  className="ap-input w-full pl-8 pr-7 py-1.5 text-[12.5px] rounded-full"
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchQuery('')}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2"
+                    style={{ color: 'var(--text-3)' }}
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setShowDone((v) => !v)}
+                className="ap-btn ap-btn-sm rounded-full"
+                style={{
+                  background: showDone ? 'var(--accent-soft)' : 'var(--bg-subtle)',
+                  color: showDone ? 'var(--accent)' : 'var(--text-2)',
                 }}
-                placeholder={t.projNamePh}
-                maxLength={80}
-                className="ap-input flex-1 min-w-[200px] py-1.5 text-[13.5px]"
-                autoFocus
-              />
-
-              <div className="flex items-center gap-1.5" aria-label={t.projColorLabel}>
-                {PROJECT_COLOR_PALETTE.map((c) => {
-                  const active = newColor === c.key;
-                  return (
-                    <button
-                      key={c.key}
-                      type="button"
-                      title={lang === 'zh' ? c.labelZh : c.labelEn}
-                      onClick={() => setNewColor(c.key)}
-                      className="w-5 h-5 rounded-full transition-transform hover:scale-110"
-                      style={{
-                        background: c.dot,
-                        outline: active ? '2px solid var(--text-1)' : 'none',
-                        outlineOffset: '2px',
-                      }}
-                    />
-                  );
-                })}
-              </div>
-
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="submit"
-                  disabled={!newName.trim()}
-                  className="ap-btn ap-btn-primary ap-btn-sm disabled:opacity-45"
-                >
-                  {t.create}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setCreatingProject(false)}
-                  className="ap-btn ap-btn-sm"
-                >
-                  {t.cancel}
-                </button>
-              </div>
-            </form>
-          )}
-        </div>
+              >
+                <CheckSquare className="w-3.5 h-3.5" />
+                {t.projShowDone}
+              </button>
+            </div>
+          }
+        />
 
         {/* Main Content: Board Columns OR Compact Overview Grid */}
         {activeProjects.length === 0 ? (
           <div className="flex-1 p-7">
-            <div className="max-w-[760px] mx-auto ap-card">
+            <div className="ap-card">
               <EmptyState
                 icon={<FolderKanban className="w-8 h-8" strokeWidth={1.5} />}
                 title={t.emptyProjects}
@@ -562,31 +465,23 @@ export function ProjectsView() {
                       }
                     }}
                     onDrop={(e) => handleDropOnProject(project.id, e)}
-                    className="w-[316px] shrink-0 max-h-full flex flex-col rounded-[14px] overflow-hidden ap-ease ap-glass-col"
+                    className="w-[316px] shrink-0 max-h-full flex flex-col rounded-[14px] overflow-hidden ap-ease"
                     style={{
-                      background: isDropTarget ? 'var(--accent-soft)' : 'var(--bg-column)',
+                      background: isDropTarget
+                        ? 'color-mix(in srgb, var(--accent) 8%, transparent)'
+                        : 'var(--surface)',
                       border: isDropTarget
                         ? '1.5px dashed var(--accent)'
                         : isSelectedProj
                           ? `1px solid ${c.dot}`
-                          : '1px solid var(--hairline)',
+                          : '0.5px solid var(--line)',
                     }}
                   >
-                    {/* Colored Top Accent Stripe */}
-                    <div
-                      className="h-[3.5px] w-full shrink-0"
-                      style={{
-                        background: `linear-gradient(90deg, ${c.dot} 0%, color-mix(in srgb, ${c.dot} 65%, #ffffff) 100%)`,
-                      }}
-                    />
+                    {/* 2px 项目色纯色顶线（去渐变） */}
+                    <div className="h-[2px] w-full shrink-0" style={{ background: c.dot }} />
 
-                    {/* Column Header */}
-                    <div
-                      className="px-3.5 pt-3 pb-2.5 space-y-2 shrink-0"
-                      style={{
-                        background: `linear-gradient(180deg, color-mix(in srgb, ${c.dot} 8%, transparent) 0%, transparent 100%)`,
-                      }}
-                    >
+                    {/* 列头：名称 + DIN 完成/总数 + 水位进度条（去渐变底与发光点） */}
+                    <div className="px-3.5 pt-3 pb-2.5 space-y-2 shrink-0">
                       <div className="flex items-center justify-between gap-2">
                         <button
                           type="button"
@@ -594,21 +489,18 @@ export function ProjectsView() {
                           className="flex items-center gap-2 min-w-0 flex-1 text-left group"
                         >
                           <span
-                            className="w-2.5 h-2.5 rounded-full shrink-0"
-                            style={{
-                              background: c.dot,
-                              boxShadow: `0 0 8px color-mix(in srgb, ${c.dot} 52%, transparent)`,
-                            }}
+                            className="w-[8px] h-[8px] rounded-[2px] shrink-0"
+                            style={{ background: c.dot }}
                           />
-                          <h3 className="text-[14.5px] font-semibold truncate group-hover:underline">
+                          <h3 className="text-[14px] font-semibold truncate group-hover:underline">
                             {project.name}
                           </h3>
                         </button>
 
-                        <div className="flex items-center gap-1 shrink-0">
+                        <div className="flex items-center gap-1.5 shrink-0">
                           <span
-                            className="text-[11.5px] font-medium px-2 py-0.5 rounded-full"
-                            style={{ background: c.soft, color: c.dot }}
+                            className="ap-din text-[12.5px] font-semibold"
+                            style={{ color: 'var(--text-2)' }}
                           >
                             {doneCnt}/{totalCnt}
                           </span>
@@ -616,7 +508,7 @@ export function ProjectsView() {
                             type="button"
                             title={t.edit}
                             onClick={() => openInspector({ kind: 'project', id: project.id })}
-                            className="w-6 h-6 rounded-[6px] inline-flex items-center justify-center hover:bg-[var(--bg-subtle-hover)]"
+                            className="w-6 h-6 rounded-[6px] inline-flex items-center justify-center hover:bg-[var(--hover)]"
                             style={{ color: 'var(--text-3)' }}
                           >
                             <SlidersHorizontal className="w-3.5 h-3.5" />
@@ -624,68 +516,19 @@ export function ProjectsView() {
                         </div>
                       </div>
 
-                      {/* Thin Progress Bar */}
+                      {/* 水位进度条 */}
                       <div
-                        className="h-1 w-full rounded-full overflow-hidden"
-                        style={{ background: 'var(--bg-card)' }}
+                        className="h-[3px] w-full rounded-full overflow-hidden"
+                        style={{ background: 'var(--line)' }}
                       >
                         <div
-                          className="h-full rounded-full ap-ease ap-progress-bar"
+                          className="h-full rounded-full transition-[width] duration-300"
                           style={{
                             width: `${pct}%`,
                             background: pct === 100 && totalCnt > 0 ? 'var(--status-green)' : c.dot,
                           }}
                         />
                       </div>
-
-                      {/* Quick Add Input Inside Column */}
-                      {inlineTaskFor === project.id ? (
-                        <form
-                          onSubmit={(e) => {
-                            e.preventDefault();
-                            handleQuickAddTask(project.id);
-                          }}
-                          className="flex items-center gap-1.5 pt-0.5"
-                        >
-                          <input
-                            type="text"
-                            value={inlineTaskTitle}
-                            onChange={(e) => setInlineTaskTitle(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (isImeComposing(e)) return;
-                              if (e.key === 'Escape') {
-                                e.preventDefault();
-                                e.stopPropagation();
-                                setInlineTaskFor(null);
-                                setInlineTaskTitle('');
-                              }
-                            }}
-                            placeholder={t.quickTaskPh}
-                            className="ap-input flex-1 py-1 text-[12.5px]"
-                            autoFocus
-                          />
-                          <button
-                            type="submit"
-                            disabled={!inlineTaskTitle.trim()}
-                            className="ap-btn ap-btn-primary ap-btn-sm disabled:opacity-45"
-                          >
-                            {t.add}
-                          </button>
-                        </form>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setInlineTaskFor(project.id);
-                            setInlineTaskTitle('');
-                          }}
-                          className="w-full py-1.5 px-2.5 rounded-[8px] text-[12px] font-medium flex items-center gap-1.5 hover:bg-[var(--bg-card)] ap-ease"
-                          style={{ color: 'var(--text-2)' }}
-                        >
-                          <Plus className="w-3.5 h-3.5" />
-                          {t.projAddTask}
-                        </button>
-                      )}
                     </div>
 
                     {/* Scrollable Cards */}
@@ -756,7 +599,7 @@ export function ProjectsView() {
           /* MODE B: COMPACT MULTI-PROJECT OVERVIEW GRID */
           <div className="flex-1 min-h-0 overflow-y-auto px-7 py-4">
             {visibleProjects.length === 0 ? (
-              <div className="max-w-[760px] mx-auto ap-card">
+              <div className="ap-card">
                 <EmptyState
                   icon={<Search className="w-8 h-8" strokeWidth={1.5} />}
                   title={lang === 'zh' ? '没有匹配的项目或待办' : 'No matching projects or tasks'}
@@ -774,7 +617,7 @@ export function ProjectsView() {
                 />
               </div>
             ) : (
-            <div className="max-w-[1160px] mx-auto grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 pb-6">
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-4 pb-6">
               {visibleProjects.map((project) => {
                 const c = getProjectColorMeta(project);
                 const allProjTasks = tasksByProject.get(project.id) || [];
@@ -825,47 +668,68 @@ export function ProjectsView() {
                         </div>
                         <div className="text-right shrink-0">
                           <span
-                            className="text-[17px] font-semibold tracking-[-0.02em]"
+                            className="ap-din text-[22px] font-bold leading-none"
                             style={{ color: pct === 100 && totalCnt > 0 ? 'var(--status-green)' : 'var(--text-1)' }}
                           >
                             {pct}%
                           </span>
-                          <span className="text-[11.5px] ml-1.5" style={{ color: 'var(--text-3)' }}>
+                          <span className="ap-din text-[12px] ml-1.5" style={{ color: 'var(--text-3)' }}>
                             {doneCnt}/{totalCnt}
                           </span>
                         </div>
                       </div>
 
-                      {/* Progress Bar */}
+                      {/* 四态分布细条 */}
                       <div
-                        className="h-1.5 w-full rounded-full overflow-hidden"
-                        style={{ background: 'var(--bg-subtle)' }}
+                        className="h-[4px] w-full rounded-full overflow-hidden flex gap-[1px]"
+                        style={{ background: 'var(--line)' }}
                       >
-                        <div
-                          className="h-full rounded-full ap-ease ap-progress-bar"
-                          style={{
-                            width: `${pct}%`,
-                            background: pct === 100 && totalCnt > 0 ? 'var(--status-green)' : c.dot,
-                          }}
-                        />
+                        {totalCnt > 0 && (
+                          <>
+                            {doneCnt > 0 && (
+                              <div
+                                style={{
+                                  width: `${(doneCnt / totalCnt) * 100}%`,
+                                  background: 'var(--status-green)',
+                                }}
+                              />
+                            )}
+                            {confirmCnt > 0 && (
+                              <div
+                                style={{
+                                  width: `${(confirmCnt / totalCnt) * 100}%`,
+                                  background: 'var(--status-orange)',
+                                }}
+                              />
+                            )}
+                            {doingCnt > 0 && (
+                              <div
+                                style={{
+                                  width: `${(doingCnt / totalCnt) * 100}%`,
+                                  background: 'var(--status-sky)',
+                                }}
+                              />
+                            )}
+                          </>
+                        )}
                       </div>
 
-                      {/* 4-Stage Count Pills + Overdue */}
-                      <div className="flex flex-wrap items-center gap-1.5 text-[11.5px]">
-                        <span className="ap-pill" style={{ background: 'var(--bg-subtle)', color: 'var(--text-2)' }}>
-                          {t.statusTodo} {todoCnt}
+                      {/* 四态 DIN 计数与逾期红字 */}
+                      <div className="flex flex-wrap items-center gap-3 text-[12px]" style={{ color: 'var(--text-3)' }}>
+                        <span>
+                          {t.statusTodo} <b className="ap-din" style={{ color: 'var(--text-2)' }}>{todoCnt}</b>
                         </span>
-                        <span className="ap-pill" style={{ background: STATUS_COLORS.doing.soft, color: STATUS_COLORS.doing.color }}>
-                          {t.statusDoing} {doingCnt}
+                        <span>
+                          {t.statusDoing} <b className="ap-din" style={{ color: 'var(--status-sky)' }}>{doingCnt}</b>
                         </span>
                         {confirmCnt > 0 && (
-                          <span className="ap-pill" style={{ background: STATUS_COLORS.confirm.soft, color: STATUS_COLORS.confirm.color }}>
-                            {t.statusConfirm} {confirmCnt}
+                          <span>
+                            {t.statusConfirm} <b className="ap-din" style={{ color: 'var(--status-orange)' }}>{confirmCnt}</b>
                           </span>
                         )}
                         {overdueCnt > 0 && (
-                          <span className="ap-pill" style={{ background: 'var(--status-red-soft)', color: 'var(--status-red)' }}>
-                            {t.segOverdue} {overdueCnt}
+                          <span className="ml-auto font-semibold" style={{ color: 'var(--status-red)' }}>
+                            {t.segOverdue} <b className="ap-din">{overdueCnt}</b>
                           </span>
                         )}
                       </div>
@@ -909,78 +773,33 @@ export function ProjectsView() {
 
                       {/* Card Footer Actions */}
                       <div
-                        className="pt-2.5 flex items-center justify-between gap-2"
+                        className="pt-2.5 flex items-center justify-end gap-1.5"
                         style={{ borderTop: '1px solid var(--hairline-soft)' }}
                         onClick={(e) => e.stopPropagation()}
                       >
                         <button
                           type="button"
                           onClick={() => {
-                            setInlineTaskFor(inlineTaskFor === project.id ? null : project.id);
-                            setInlineTaskTitle('');
+                            setTaskProjectFilter(project.id);
+                            setView('kanban');
                           }}
                           className="ap-btn ap-btn-sm py-1 px-2 text-[11.5px]"
                         >
-                          <Plus className="w-3 h-3" />
-                          {t.projAddTask}
+                          <Kanban className="w-3 h-3" />
+                          {t.projOpenKanban}
                         </button>
-                        <div className="flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setTaskProjectFilter(project.id);
-                              setView('kanban');
-                            }}
-                            className="ap-btn ap-btn-sm py-1 px-2 text-[11.5px]"
-                          >
-                            <Kanban className="w-3 h-3" />
-                            {t.projOpenKanban}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setTaskProjectFilter(project.id);
-                              setView('tasks');
-                            }}
-                            className="text-[12px] font-medium px-1.5"
-                            style={{ color: 'var(--accent)' }}
-                          >
-                            {t.projOpenTasks} →
-                          </button>
-                        </div>
-                      </div>
-
-                      {inlineTaskFor === project.id && (
-                        <form
-                          onSubmit={(e) => {
-                            e.preventDefault();
-                            handleQuickAddTask(project.id);
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setTaskProjectFilter(project.id);
+                            setView('tasks');
                           }}
-                          onClick={(e) => e.stopPropagation()}
-                          className="flex gap-1.5"
+                          className="text-[12px] font-medium px-1.5 hover:opacity-80"
+                          style={{ color: 'var(--accent)' }}
                         >
-                          <input
-                            type="text"
-                            value={inlineTaskTitle}
-                            onChange={(e) => setInlineTaskTitle(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (isImeComposing(e)) return;
-                              if (e.key === 'Escape') {
-                                e.preventDefault();
-                                e.stopPropagation();
-                                setInlineTaskFor(null);
-                                setInlineTaskTitle('');
-                              }
-                            }}
-                            placeholder={t.quickTaskPh}
-                            className="ap-input flex-1 py-1 text-[12.5px]"
-                            autoFocus
-                          />
-                          <button type="submit" className="ap-btn ap-btn-primary ap-btn-sm">
-                            {t.add}
-                          </button>
-                        </form>
-                      )}
+                          {t.projOpenTasks}
+                        </button>
+                      </div>
                     </div>
                   </div>
                 );
@@ -1077,6 +896,147 @@ export function ProjectsView() {
           </div>
         </InspectorDrawer>
       )}
+
+      {/* 统一 G3 厚玻璃新建项目弹窗（与看板 / 日程新建风格一致） */}
+      {creatingProject &&
+        createPortal(
+          (() => {
+            const activeColorMeta =
+              PROJECT_COLOR_PALETTE.find((c) => c.key === newColor) ?? PROJECT_COLOR_PALETTE[0];
+            return (
+              <div
+                className="fixed inset-0 z-50 flex items-center justify-center p-4"
+                style={{ background: 'var(--backdrop-mask)' }}
+                onClick={() => setCreatingProject(false)}
+              >
+                <div
+                  role="dialog"
+                  aria-modal="true"
+                  className="w-full max-w-[440px] rounded-[18px] p-5 space-y-4 ap-lg ap-lg-thick"
+                  style={{ boxShadow: 'var(--shadow-modal)' }}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-2">
+                      <span
+                        className="w-[9px] h-[9px] rounded-[2.5px] transition-colors duration-150"
+                        style={{ background: activeColorMeta.dot }}
+                      />
+                      <h3 className="text-[15.5px] font-semibold" style={{ color: 'var(--text-1)' }}>
+                        {t.newProject}
+                      </h3>
+                    </div>
+                    <button
+                      type="button"
+                      aria-label={t.close}
+                      onClick={() => setCreatingProject(false)}
+                      className="w-7 h-7 rounded-[8px] inline-flex items-center justify-center hover:bg-[var(--bg-subtle-hover)]"
+                      style={{ color: 'var(--text-3)' }}
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  <form onSubmit={handleCreateProject} className="space-y-4">
+                    <div className="space-y-1.5">
+                      <label className="text-[12px] font-medium block" style={{ color: 'var(--text-2)' }}>
+                        {lang === 'zh' ? '项目名称' : 'Project Name'}
+                      </label>
+                      <div
+                        className="rounded-[12px] overflow-hidden transition-[border-color,box-shadow] duration-200"
+                        style={{
+                          background: 'var(--surface)',
+                          border: '0.5px solid color-mix(in srgb, var(--accent) 52%, var(--line))',
+                          boxShadow: '0 0 0 3px color-mix(in srgb, var(--accent) 12%, transparent)',
+                        }}
+                      >
+                        <div
+                          className="h-[2.5px] w-full transition-colors duration-200"
+                          style={{ background: activeColorMeta.dot }}
+                        />
+                        <input
+                          type="text"
+                          value={newName}
+                          onChange={(e) => setNewName(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (isImeComposing(e)) return;
+                            if (e.key === 'Escape') {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              setCreatingProject(false);
+                            }
+                          }}
+                          placeholder={t.projNamePh}
+                          maxLength={80}
+                          autoFocus
+                          className="w-full px-3.5 py-2.5 bg-transparent border-0 outline-none text-[14px] font-medium placeholder:text-[var(--text-4)]"
+                          style={{ color: 'var(--text-1)' }}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between text-[12px]">
+                        <span className="font-medium" style={{ color: 'var(--text-2)' }}>
+                          {t.projColorLabel}
+                        </span>
+                        <span className="text-[11.5px]" style={{ color: 'var(--text-3)' }}>
+                          {lang === 'zh' ? activeColorMeta.labelZh : activeColorMeta.labelEn}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-2.5 flex-wrap" role="radiogroup" aria-label={t.projColorLabel}>
+                        {PROJECT_COLOR_PALETTE.map((c) => {
+                          const active = newColor === c.key;
+                          return (
+                            <button
+                              key={c.key}
+                              type="button"
+                              role="radio"
+                              aria-checked={active}
+                              aria-label={lang === 'zh' ? c.labelZh : c.labelEn}
+                              onClick={() => setNewColor(c.key)}
+                              className="w-7 h-7 rounded-full inline-flex items-center justify-center transition-transform duration-150 cursor-pointer hover:scale-105"
+                              style={{
+                                background: active
+                                  ? `color-mix(in srgb, ${c.dot} 18%, transparent)`
+                                  : 'transparent',
+                                border: active ? `1.5px solid ${c.dot}` : '1.5px solid transparent',
+                              }}
+                            >
+                              <span
+                                className="w-[15px] h-[15px] rounded-full"
+                                style={{ background: c.dot }}
+                              />
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center justify-end gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => setCreatingProject(false)}
+                        className="ap-btn h-[32px] px-3.5 rounded-full text-[12.5px]"
+                      >
+                        {t.cancel}
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={!newName.trim()}
+                        className="ap-btn ap-btn-primary h-[32px] px-4 rounded-full text-[12.5px] disabled:opacity-45"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        {t.create}
+                      </button>
+                    </div>
+                  </form>
+                </div>
+              </div>
+            );
+          })(),
+          document.body,
+        )}
 
       {/* Cascade Delete Dialog */}
       {deleteTarget && deleteTarget.linkedCount > 0 && (

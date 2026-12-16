@@ -101,7 +101,7 @@ pub struct MobileShardUpdateEvent {
 #[serde(rename_all = "camelCase")]
 pub struct MobileUiPrefs {
     pub lang: String,
-    pub accent: String,
+    pub ui_accent: String,
     pub theme: String,
 }
 
@@ -3162,7 +3162,7 @@ mod tests {
             data_dir: Arc::new(move || dir.clone()),
             ui_prefs: Arc::new(|| MobileUiPrefs {
                 lang: "zh".into(),
-                accent: "blue".into(),
+                ui_accent: "brass".into(),
                 theme: "system".into(),
             }),
             tracker: SelfWriteTracker::default(),

@@ -87,7 +87,7 @@ export function StickyNoteWindow({
     const mq = window.matchMedia('(prefers-color-scheme: dark)');
     const resolved = cfg.theme === 'system' ? (mq.matches ? 'dark' : 'light') : cfg.theme;
     root.dataset.theme = resolved;
-    root.dataset.accent = cfg.accent;
+    root.dataset.accent = cfg.uiAccent;
     root.lang = cfg.lang === 'en' ? 'en' : 'zh-CN';
   }, []);
 
@@ -235,7 +235,7 @@ export function StickyNoteWindow({
         if (!active) return;
         setConfig((prev) => {
           if (!prev) return prev;
-          const next = { ...prev, theme: prefs.theme, accent: prefs.accent, lang: prefs.lang };
+          const next = { ...prev, theme: prefs.theme, uiAccent: prefs.uiAccent, lang: prefs.lang };
           applyTheme(next);
           return next;
         });
@@ -662,7 +662,7 @@ export function StickyNoteWindow({
                           key={preset}
                           type="button"
                           onClick={() => void handleSetOpacity(preset)}
-                          className="py-1 rounded-[6px] text-[11px] font-medium ap-ease"
+                          className="py-1 rounded-[6px] text-[11px] font-medium ap-din ap-ease"
                           style={{
                             background: activePreset ? 'var(--accent-soft)' : 'var(--bg-subtle)',
                             color: activePreset ? 'var(--accent)' : 'var(--text-2)',
@@ -802,12 +802,12 @@ export function StickyNoteWindow({
         </div>
       )}
 
-      {/* Subtle Bottom Status Strip */}
+      {/* Subtle Bottom Status Strip (24px，DIN 计数与简洁状态) */}
       <footer
         className="h-[24px] shrink-0 px-3 flex items-center justify-between text-[10.5px]"
         style={{
           color: 'var(--text-3)',
-          borderTop: `1px solid color-mix(in srgb, ${vars.border} 65%, transparent)`,
+          borderTop: `0.5px solid color-mix(in srgb, ${vars.border} 65%, transparent)`,
         }}
       >
         <div className="flex items-center gap-2 min-w-0">
@@ -821,15 +821,12 @@ export function StickyNoteWindow({
               {lang === 'zh' ? '保存失败，点击重试' : 'Save failed, retry'}
             </button>
           ) : (
-            <span>{saving ? t.stickySavingLabel : t.stickySavedLabel}</span>
+            <span className="ap-din">{saving ? t.stickySavingLabel : t.stickySavedLabel}</span>
           )}
           {sticky.autoOpen && (
             <span
-              className="inline-flex items-center gap-0.5 px-1.5 py-[0.5px] rounded-full text-[10px] font-medium"
-              style={{
-                background: 'var(--status-orange-soft)',
-                color: 'var(--status-orange)',
-              }}
+              className="inline-flex items-center gap-0.5 text-[10px] font-medium"
+              style={{ color: 'var(--status-orange)' }}
             >
               <Zap className="w-2.5 h-2.5" />
               {t.stickyBadgeAutoOpen}
@@ -837,7 +834,7 @@ export function StickyNoteWindow({
           )}
         </div>
         {checklistStats.total > 0 && (
-          <span className="inline-flex items-center gap-1 tabular-nums">
+          <span className="inline-flex items-center gap-1 ap-din">
             <CheckSquare className="w-3 h-3" />
             {checklistStats.done}/{checklistStats.total}
           </span>

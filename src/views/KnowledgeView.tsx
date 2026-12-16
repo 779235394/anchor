@@ -14,6 +14,7 @@ import { createPortal } from 'react-dom';
 import { useShallow } from 'zustand/react/shallow';
 import {
   AlertTriangle,
+  AlignLeft,
   ArrowUpDown,
   BookOpen,
   Check,
@@ -47,7 +48,6 @@ import {
   Plus,
   Search,
   SlidersHorizontal,
-  Sparkles,
   Star,
   Trash2,
   UnfoldVertical,
@@ -79,6 +79,7 @@ import {
 } from '@/components/docEditor/SecondaryDocPane';
 import type { DocCodeMirrorHandle } from '@/components/DocCodeMirrorEditor';
 import { EmptyState } from '@/components/EmptyState';
+import { GlassSelect } from '@/components/GlassSelect';
 import { SegmentedControl } from '@/components/SegmentedControl';
 import { todayStr } from '@/domain/date';
 import {
@@ -300,6 +301,12 @@ function HeaderAnchoredPortal({
   );
 }
 
+/** 知识库顶栏 4 个平级镜头模式键（映射到既有 displayMode + editSourceMode，零数据变更） */
+type KbModeKey = 'read' | 'edit' | 'source' | 'split';
+
+/** 会话级格式工具条展开记忆（D4 / D8 真机修订：默认展开，点击顶栏 Aa 可在当前会话按需收起，不落盘） */
+let kbFormatBarSessionOpen = true;
+
 export function KnowledgeView() {
   const {
     lang,
@@ -356,9 +363,6 @@ export function KnowledgeView() {
     () => readKnowledgeWorkspaceSession(`${storageMode}:${dataDir}`)?.expandedDirs ?? {},
   );
   const sessionHydratedKeyRef = useRef<string | null>(null);
-  const [viewportWidth, setViewportWidth] = useState<number>(() =>
-    typeof window !== 'undefined' ? window.innerWidth : 1440,
-  );
   const searchQuery = knowledgeViewState.treeQuery;
   const setSearchQuery = useCallback(
     (next: string) => patchViewState('knowledge', { treeQuery: next }),
@@ -411,8 +415,46 @@ export function KnowledgeView() {
   /** 当前预览模式左栏是否切换为 CodeMirror 6 源码子态 */
   const isPreviewSource = isPreviewMode && editSourceMode;
   const isThreePane = isPreviewMode && isSecondaryPaneOpen;
-  const autoFloatingLocked = isThreePane && viewportWidth < 1440;
+  /** 同时开启分屏与双文档对照（1:1:1 三栏）时，水深计大纲自动收为 0px 占宽悬浮迷你横杠 */
+  const autoFloatingLocked = isThreePane;
   const effectiveTocFloating = tocFloating || autoFloatingLocked;
+
+  // 会话级格式工具条开关、源码光标行列、PDF 底栏状态与分屏黄铜航线坐标
+  const [formatBarOpen, setFormatBarOpen] = useState(kbFormatBarSessionOpen);
+  const [cursorPos, setCursorPos] = useState<{ line: number; col: number }>({ line: 1, col: 1 });
+  const [pdfStatus, setPdfStatus] = useState<{
+    currentPage: number;
+    pageCount: number;
+    scalePercent: number;
+  }>({ currentPage: 1, pageCount: 0, scalePercent: 100 });
+  const [canvasWidth, setCanvasWidth] = useState<number>(1200);
+  const [splitCourseTick, setSplitCourseTick] = useState(0);
+  const splitCourseSvgRef = useRef<SVGSVGElement | null>(null);
+  const [splitCourseGeom, setSplitCourseGeom] = useState<{
+    y1: number;
+    y2: number;
+    width: number;
+    height: number;
+  } | null>(null);
+
+  /** 切换会话级常驻格式工具条（Aa）展开态 */
+  const toggleFormatBarOpen = useCallback(() => {
+    setFormatBarOpen((prev) => {
+      const next = !prev;
+      kbFormatBarSessionOpen = next;
+      return next;
+    });
+  }, []);
+
+  /** 计算顶栏 4 个平级镜头入口当前激活值 */
+  let activeKbMode: KbModeKey = 'read';
+  if (displayMode === 'preview') {
+    activeKbMode = 'split';
+  } else if (displayMode === 'edit' && editSourceMode) {
+    activeKbMode = 'source';
+  } else if (displayMode === 'edit') {
+    activeKbMode = 'edit';
+  }
 
   const setFocusMode = useCallback(
     (next: boolean | ((prev: boolean) => boolean)) => {
@@ -446,6 +488,10 @@ export function KnowledgeView() {
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [editorPrefsOpen, setEditorPrefsOpen] = useState(false);
   const [statsPopoverOpen, setStatsPopoverOpen] = useState(false);
+  /** 阅读态顶栏自动收起状态（向下滚动隐藏，向上滚动或移至顶缘唤回） */
+  const [readingHeaderHidden, setReadingHeaderHidden] = useState(false);
+  /** 上一次阅读态滚动位置，用于判定上下滚动方向 */
+  const lastViewerScrollTopRef = useRef(0);
   const newBtnRef = useRef<HTMLButtonElement | null>(null);
   const importBtnRef = useRef<HTMLButtonElement | null>(null);
   const statsBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -769,7 +815,7 @@ export function KnowledgeView() {
     [captureCurrentScrollRatio, hasVisualEditor, patchViewState],
   );
 
-  // 进入源码子态时标记本篇已挂载源码实例以保活撤销栈；退回查看态或切文档时释放
+  // 进入源码或源码分屏时按需保活 CodeMirror 6 实例；允许分屏态自由选择「左可视化编辑 + 右预览」或「左源码 + 右预览」
   useEffect(() => {
     if (editSourceMode && (displayMode === 'edit' || displayMode === 'preview') && activeDocScopeKey) {
       setSourceMountedScopeKey(activeDocScopeKey);
@@ -777,6 +823,125 @@ export function KnowledgeView() {
       setSourceMountedScopeKey(null);
     }
   }, [activeDocScopeKey, displayMode, editSourceMode]);
+
+  /** 响应 4 模式平级镜头切换（阅读 / 编辑 / 源码 / 分屏；进入分屏时保留当前编辑或源码子态） */
+  const handleSelectKbMode = useCallback(
+    (mode: KbModeKey) => {
+      if (mode === 'read') {
+        switchDocDisplayMode('view', false);
+      } else if (mode === 'edit') {
+        switchDocDisplayMode('edit', false);
+      } else if (mode === 'source') {
+        switchDocDisplayMode('edit', true);
+      } else {
+        switchDocDisplayMode('preview', editSourceMode);
+      }
+    },
+    [editSourceMode, switchDocDisplayMode],
+  );
+
+  // 监听主多栏画布宽度变化（用于分屏航线带 < 1100px 自动收窄为 12px 以及重算航线坐标）
+  useEffect(() => {
+    const el = multiPaneHostRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const sync = () => {
+      setCanvasWidth(el.clientWidth || 1200);
+      setSplitCourseTick((v) => v + 1);
+    };
+    sync();
+    const ro = new ResizeObserver(sync);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [activeDocPath, displayMode, isSecondaryPaneOpen]);
+
+  // 源码分屏态实时计算黄铜航线坐标并高亮右侧对应渲染块（编辑分屏态保持纯净同步滚动）
+  useEffect(() => {
+    const previewEl = splitPreviewRef.current;
+    if (!isPreviewSource || !previewEl) {
+      setSplitCourseGeom(null);
+      return;
+    }
+    let rafId = 0;
+    let highlightedEl: HTMLElement | null = null;
+
+    const clearHighlight = () => {
+      if (highlightedEl) {
+        highlightedEl.classList.remove('ap-split-highlight');
+        highlightedEl = null;
+      }
+    };
+
+    const recomputeCourse = () => {
+      rafId = 0;
+      const svgEl = splitCourseSvgRef.current;
+      const rightHost = splitPreviewRef.current;
+      if (!svgEl || !rightHost) {
+        clearHighlight();
+        setSplitCourseGeom(null);
+        return;
+      }
+      const svgRect = svgEl.getBoundingClientRect();
+      if (svgRect.height <= 0 || svgRect.width <= 0) {
+        clearHighlight();
+        setSplitCourseGeom(null);
+        return;
+      }
+
+      const leftViewportY = activeCmRef.current?.getLineViewportY(cursorPos.line) ?? null;
+      const blocks = Array.from(rightHost.querySelectorAll<HTMLElement>('[data-source-line]'));
+      let matchedBlock: HTMLElement | null = null;
+      let bestLine = -1;
+      for (const blk of blocks) {
+        const lineAttr = Number(blk.getAttribute('data-source-line'));
+        if (!Number.isFinite(lineAttr)) continue;
+        if (lineAttr <= cursorPos.line && lineAttr >= bestLine) {
+          bestLine = lineAttr;
+          matchedBlock = blk;
+        }
+      }
+      if (!matchedBlock && blocks.length > 0) {
+        matchedBlock = blocks[0];
+      }
+
+      if (highlightedEl && highlightedEl !== matchedBlock) {
+        highlightedEl.classList.remove('ap-split-highlight');
+      }
+      if (matchedBlock) {
+        matchedBlock.classList.add('ap-split-highlight');
+        highlightedEl = matchedBlock;
+      } else {
+        highlightedEl = null;
+      }
+
+      if (leftViewportY === null || !matchedBlock) {
+        setSplitCourseGeom(null);
+        return;
+      }
+      const blkRect = matchedBlock.getBoundingClientRect();
+      const rightViewportY = blkRect.top + Math.min(blkRect.height / 2, 42);
+      const y1 = Math.max(8, Math.min(svgRect.height - 8, leftViewportY - svgRect.top));
+      const y2 = Math.max(8, Math.min(svgRect.height - 8, rightViewportY - svgRect.top));
+      setSplitCourseGeom({ y1, y2, width: svgRect.width, height: svgRect.height });
+    };
+
+    const scheduleRecompute = () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(recomputeCourse);
+    };
+
+    scheduleRecompute();
+    const ro = new ResizeObserver(scheduleRecompute);
+    ro.observe(previewEl);
+    const mo = new MutationObserver(scheduleRecompute);
+    mo.observe(previewEl, { childList: true, subtree: true });
+
+    return () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      ro.disconnect();
+      mo.disconnect();
+      clearHighlight();
+    };
+  }, [isPreviewSource, cursorPos.line, splitCourseTick, content, splitPaneRatio, threePaneRatios]);
 
   // 切换查看 / 编辑 / 预览或源码子态时清理旧划选字数，并在目标视图首帧自动恢复切换前的滚动进度
   useEffect(() => {
@@ -874,7 +1039,6 @@ export function KnowledgeView() {
 
   useEffect(() => {
     const onResize = () => {
-      setViewportWidth(window.innerWidth);
       setSidebarWidth((prev) => clampDocsSidebarWidth(prev, window.innerWidth));
     };
     window.addEventListener('resize', onResize);
@@ -1458,7 +1622,7 @@ export function KnowledgeView() {
     }
   }, [exportingAsset, lang, pushToast, resolveDocImagesForExport, zh]);
 
-  /** 导出高清长图 PNG（支持白瓷浅色或曜石深色纸面） */
+  /** 导出高清长图 PNG（支持海图白浅色或深海石墨深色纸面） */
   const handleExportLongPng = useCallback(
     async (pngTheme: 'light' | 'dark') => {
       const curPath = activePathRef.current;
@@ -3316,16 +3480,65 @@ export function KnowledgeView() {
     [tocItems],
   );
 
-  /** 阅读态滚动时实时上报阅读进度并高亮当前可视区所在章节（触底自动锁定文末章节防回弹） */
+  /** 离开阅读态或打开顶栏弹窗时自动恢复顶栏显示 */
+  useEffect(() => {
+    if (
+      isActivePdf ||
+      displayMode !== 'view' ||
+      focusMode ||
+      moreMenuOpen ||
+      editorPrefsOpen ||
+      statsPopoverOpen ||
+      findState.open
+    ) {
+      setReadingHeaderHidden(false);
+    }
+  }, [
+    displayMode,
+    editorPrefsOpen,
+    findState.open,
+    focusMode,
+    isActivePdf,
+    moreMenuOpen,
+    statsPopoverOpen,
+  ]);
+
+  /** 切换文档时归零滚动基准并恢复顶栏显示 */
+  useEffect(() => {
+    lastViewerScrollTopRef.current = 0;
+    setReadingHeaderHidden(false);
+  }, [activeDocPath]);
+
+  /** 阅读态滚动时实时上报阅读进度、随滚动方向显隐顶栏并高亮当前可视区所在章节（触底自动锁定文末章节防回弹） */
   const handleViewerScroll = useCallback(() => {
     const root = viewerScrollRef.current;
     if (!root) return;
+    const curTop = root.scrollTop;
+    const prevTop = lastViewerScrollTopRef.current;
+    lastViewerScrollTopRef.current = curTop;
+
+    const canAutoHideHeader =
+      !isActivePdf &&
+      displayMode === 'view' &&
+      !focusMode &&
+      !moreMenuOpen &&
+      !editorPrefsOpen &&
+      !statsPopoverOpen &&
+      !findState.open;
+    if (canAutoHideHeader) {
+      if (curTop <= 28 || curTop - prevTop < -6) {
+        setReadingHeaderHidden(false);
+      } else if (curTop > 56 && curTop - prevTop > 6) {
+        setReadingHeaderHidden(true);
+      }
+    }
+
     const maxScroll = Math.max(0, root.scrollHeight - root.clientHeight);
-    const ratio = maxScroll > 0 ? Math.min(1, Math.max(0, root.scrollTop / maxScroll)) : 0;
+    const ratio = maxScroll > 0 ? Math.min(1, Math.max(0, curTop / maxScroll)) : 0;
     updateScrollProgress(ratio);
     syncSecondaryScroll('primary', ratio);
     if (tocItems.length === 0) return;
-    if (maxScroll > 0 && maxScroll - root.scrollTop <= 12) {
+    if (maxScroll > 0 && maxScroll - curTop <= 12) {
       setActiveTocIndex(tocItems.length - 1);
       return;
     }
@@ -3340,7 +3553,18 @@ export function KnowledgeView() {
       }
     }
     setActiveTocIndex(activeIdx);
-  }, [syncSecondaryScroll, tocItems, updateScrollProgress]);
+  }, [
+    displayMode,
+    editorPrefsOpen,
+    findState.open,
+    focusMode,
+    isActivePdf,
+    moreMenuOpen,
+    statsPopoverOpen,
+    syncSecondaryScroll,
+    tocItems,
+    updateScrollProgress,
+  ]);
 
   /** 根据预览右栏当前可视区顶部对应标题同步右侧大纲高亮（触底自动锁定末章） */
   const syncTocIndexFromPreview = useCallback(() => {
@@ -3397,6 +3621,7 @@ export function KnowledgeView() {
         syncTocIndexFromPreview();
         syncSecondaryScroll('primary', ratio);
       }
+      setSplitCourseTick((v) => v + 1);
 
       if (splitScrollRafRef.current !== null) {
         cancelAnimationFrame(splitScrollRafRef.current);
@@ -4153,11 +4378,11 @@ export function KnowledgeView() {
               : '1.5px solid var(--accent)',
           }}
         >
-          <span className="w-3.5 shrink-0 inline-flex items-center justify-center">
+          <span className="w-4 shrink-0 inline-flex items-center justify-center">
             {isFolderInput ? (
-              <Folder className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent)' }} />
+              <Folder className="w-4 h-4 shrink-0" style={{ color: 'var(--accent)' }} />
             ) : (
-              <FileText className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent)' }} />
+              <FileText className="w-4 h-4 shrink-0" style={{ color: 'var(--accent)' }} />
             )}
           </span>
           <input
@@ -4185,7 +4410,7 @@ export function KnowledgeView() {
               void commitInlineEdit(true);
             }}
             placeholder={placeholderText}
-            className="flex-1 min-w-0 bg-transparent border-0 outline-none text-[12.5px] font-medium"
+            className="flex-1 min-w-0 bg-transparent border-0 outline-none text-[13px] font-medium"
             style={{ color: 'var(--text-1)' }}
           />
         </div>
@@ -4237,25 +4462,29 @@ export function KnowledgeView() {
       const folderDocCount = entry.isDir ? (folderDocCounts.get(entry.relPath) ?? 0) : 0;
 
       let rowStateClass = 'hover:bg-[var(--bg-subtle)]';
-      if ((isSelected || isMultiSelected) && !isDropTarget) {
-        rowStateClass = 'ap-nav-active';
+      let rowBg: string | undefined;
+      if (isDropTarget) {
+        rowBg = 'var(--accent-soft)';
+      } else if (isSelected || isMultiSelected) {
+        rowStateClass = '';
+        rowBg = 'var(--sel)';
       }
 
       let leadingIcons: React.ReactNode;
       if (entry.isDir) {
         leadingIcons = (
           <>
-            <span className="w-3.5 h-3.5 inline-flex items-center justify-center shrink-0 opacity-60">
+            <span className="w-4 h-4 inline-flex items-center justify-center shrink-0 opacity-60">
               {isExpanded ? (
-                <ChevronDown className="w-3 h-3" />
+                <ChevronDown className="w-3.5 h-3.5" />
               ) : (
-                <ChevronRight className="w-3 h-3" />
+                <ChevronRight className="w-3.5 h-3.5" />
               )}
             </span>
             {isExpanded ? (
-              <FolderOpen className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent)' }} />
+              <FolderOpen className="w-4 h-4 shrink-0" style={{ color: 'var(--accent)' }} />
             ) : (
-              <Folder className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--text-3)' }} />
+              <Folder className="w-4 h-4 shrink-0" style={{ color: 'var(--text-3)' }} />
             )}
           </>
         );
@@ -4268,8 +4497,8 @@ export function KnowledgeView() {
         }
         leadingIcons = (
           <>
-            <span className="w-3.5 shrink-0" />
-            <FileText className="w-3.5 h-3.5 shrink-0" style={{ color: fileIconColor }} />
+            <span className="w-4 shrink-0" />
+            <FileText className="w-4 h-4 shrink-0" style={{ color: fileIconColor }} />
           </>
         );
       }
@@ -4333,26 +4562,38 @@ export function KnowledgeView() {
               setFocusedTreePath(entry.relPath);
               setContextMenu({ entry, x: e.clientX, y: e.clientY });
             }}
-            className={`group flex items-center gap-1.5 pr-1.5 py-[6px] rounded-[8px] cursor-pointer ap-ease select-none ${rowStateClass} ${
+            className={`relative group flex items-center gap-1.5 pr-1.5 py-[7px] rounded-[8px] cursor-pointer ap-ease select-none ${rowStateClass} ${
               isFocusedRow ? 'ap-doc-tree-focused' : ''
             } ${isLocatedFlash ? 'ap-doc-tree-located' : ''}`}
             style={{
               paddingLeft: `${8 + depth * 14}px`,
               opacity: isDraggingSelf ? 0.45 : 1,
-              background: isDropTarget ? 'var(--accent-soft)' : undefined,
+              background: rowBg,
               color: isSelected ? 'var(--accent)' : 'var(--text-1)',
               outline: isDropTarget ? '1.5px dashed var(--accent)' : 'none',
             }}
           >
+            {(isSelected || isMultiSelected) && !isDropTarget && (
+              <span
+                aria-hidden="true"
+                className="pointer-events-none absolute left-0 top-1.5 bottom-1.5 w-[2px] rounded-full"
+                style={{ background: 'var(--accent)' }}
+              />
+            )}
             {leadingIcons}
 
-            <span title={displayName} className="flex-1 min-w-0 truncate text-[12.5px] font-medium">
+            <span
+              title={displayName}
+              className={`flex-1 min-w-0 truncate text-[13.5px] ${
+                entry.isDir ? 'font-semibold' : 'font-medium'
+              }`}
+            >
               {displayName}
             </span>
 
             {entry.isDir && folderDocCount > 0 && (
               <span
-                className="text-[10.5px] tabular-nums shrink-0 group-hover:hidden"
+                className="text-[11.5px] ap-din shrink-0 group-hover:hidden"
                 style={{ color: 'var(--text-4)' }}
               >
                 {folderDocCount}
@@ -4361,7 +4602,7 @@ export function KnowledgeView() {
 
             {isPdfEntry && (
               <span
-                className="text-[9px] px-1 rounded-[4px] shrink-0 font-semibold uppercase"
+                className="text-[10.5px] px-1 rounded-[4px] shrink-0 font-semibold ap-din"
                 style={{ background: 'var(--status-red-soft)', color: 'var(--status-red)' }}
               >
                 PDF
@@ -4370,7 +4611,7 @@ export function KnowledgeView() {
 
             {isSecondaryDoc && (
               <span
-                className="text-[9.5px] px-1 rounded-[4px] shrink-0 font-medium"
+                className="text-[10.5px] px-1 rounded-[4px] shrink-0 font-medium"
                 style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
               >
                 {zh ? '对照' : '2nd'}
@@ -4525,7 +4766,7 @@ export function KnowledgeView() {
         label: zh ? '一键排版美化' : 'Format Markdown',
         description: zh ? '自动整理标题、列表与表格间距' : 'Normalize headings, lists & tables',
         keywords: ['format', 'prettier', 'pb', 'paiban', '排版', '格式化', '美化'],
-        icon: <Sparkles className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />,
+        icon: <AlignLeft className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />,
         disabled: !hasActiveDoc,
         run: () => handleFormatDocument(),
       },
@@ -4732,7 +4973,7 @@ export function KnowledgeView() {
         category: 'view',
         label: zh ? '排版自动补充中英文空格' : 'Auto Space CJK & Latin on Format',
         keywords: ['pangu', 'cjk', 'space', 'kg', '空格', '中英文'],
-        icon: <Sparkles className="w-3.5 h-3.5" />,
+        icon: <AlignLeft className="w-3.5 h-3.5" />,
         active: formatSpaceCjkLatin,
         run: () => patchViewState('knowledge', { formatSpaceCjkLatin: !formatSpaceCjkLatin }),
       },
@@ -4864,7 +5105,7 @@ export function KnowledgeView() {
       {
         id: 'export-png-light',
         category: 'export',
-        label: zh ? '导出高清长图（白瓷浅色）' : 'Export Long PNG (Light)',
+        label: zh ? '导出高清长图（海图白浅色）' : 'Export Long PNG (Light)',
         keywords: ['export', 'png', 'image', 'light', 'ct', '长图', '图片'],
         icon: <ImageIcon className="w-3.5 h-3.5" />,
         disabled: !hasActiveDoc || exportingPdf || exportingAsset,
@@ -4873,7 +5114,7 @@ export function KnowledgeView() {
       {
         id: 'export-png-dark',
         category: 'export',
-        label: zh ? '导出高清长图（曜石深色）' : 'Export Long PNG (Dark)',
+        label: zh ? '导出高清长图（深海石墨深色）' : 'Export Long PNG (Dark)',
         keywords: ['export', 'png', 'image', 'dark', 'ct', '长图', '深色'],
         icon: <ImageIcon className="w-3.5 h-3.5" />,
         disabled: !hasActiveDoc || exportingPdf || exportingAsset,
@@ -4912,7 +5153,7 @@ export function KnowledgeView() {
           label: zh ? `新建自定义模板：${cleanName}` : `New Custom: ${cleanName}`,
           description: tplEntry.relPath,
           keywords: ['template', 'custom', 'mb', 'moban', '模板', cleanName.toLowerCase()],
-          icon: <Sparkles className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />,
+          icon: <FileText className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />,
           run: () => void startInlineNewDocFromCustomTemplate(activeParentDir, tplEntry),
         };
       }),
@@ -4987,10 +5228,10 @@ export function KnowledgeView() {
                 void handleBrowserExternalDrop(e);
               }
             }}
-            className="shrink-0 h-full flex flex-col overflow-hidden relative ap-glass-l1"
+            className="shrink-0 h-full flex flex-col overflow-hidden relative"
             style={{
               width: `${sidebarWidth}px`,
-              borderRight: '1px solid var(--hairline)',
+              borderRight: '0.5px solid var(--hairline-soft)',
               outline:
                 externalDropHover && externalDropDir === ''
                   ? '2px dashed var(--accent)'
@@ -5182,7 +5423,7 @@ export function KnowledgeView() {
                       style={{ borderTop: '1px solid var(--hairline-soft)' }}
                     />
                     <div
-                      className="px-3 pt-1 pb-0.5 text-[10.5px] font-semibold uppercase tracking-[0.04em]"
+                      className="px-3 pt-1 pb-0.5 text-[11px] font-semibold"
                       style={{ color: 'var(--text-4)' }}
                     >
                       {zh ? '自定义模板 (_templates)' : 'Custom (_templates)'}
@@ -5198,7 +5439,7 @@ export function KnowledgeView() {
                         className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-subtle)] flex items-center gap-2"
                         style={{ color: 'var(--text-1)' }}
                       >
-                        <Sparkles className="w-3.5 h-3.5 opacity-70 shrink-0" style={{ color: 'var(--accent)' }} />
+                        <FileText className="w-3.5 h-3.5 opacity-70 shrink-0" style={{ color: 'var(--accent)' }} />
                         <span className="truncate">{stripMdExtension(tplEntry.name)}</span>
                       </button>
                     ))}
@@ -5224,7 +5465,7 @@ export function KnowledgeView() {
                   }
                 }}
                 placeholder={t.kbSearchPh}
-                className="ap-input w-full pl-8 pr-7 py-1 text-[12px]"
+                className="ap-input w-full pl-8 pr-7 py-1.5 text-[13px]"
               />
               {searchQuery && (
                 <button
@@ -5265,7 +5506,7 @@ export function KnowledgeView() {
             {pinnedEntries.length > 0 && !searchQuery.trim() && (
               <div>
                 <div
-                  className="px-2 pb-1 text-[10.5px] font-semibold uppercase tracking-wider"
+                  className="px-2 pb-1 text-[12px] font-semibold"
                   style={{ color: 'var(--text-4)' }}
                 >
                   {t.kbPinned}
@@ -5286,17 +5527,17 @@ export function KnowledgeView() {
                             void selectDoc(entry.relPath);
                           }
                         }}
-                        className="w-full flex items-center gap-2 px-2 py-1 rounded-[7px] text-left ap-ease"
+                        className="w-full flex items-center gap-2 px-2 py-1.5 rounded-[7px] text-left ap-ease"
                         style={{
                           background: selected ? 'var(--accent-soft)' : 'transparent',
                           color: selected ? 'var(--accent)' : 'var(--text-1)',
                         }}
                       >
                         <Star
-                          className="w-3 h-3 shrink-0 fill-current"
+                          className="w-3.5 h-3.5 shrink-0 fill-current"
                           style={{ color: 'var(--status-orange)' }}
                         />
-                        <span className="truncate text-[12.5px] font-medium">{pinTitle}</span>
+                        <span className="truncate text-[13.5px] font-medium">{pinTitle}</span>
                       </button>
                     );
                   })}
@@ -5343,7 +5584,7 @@ export function KnowledgeView() {
                     {/* 上半区：文件名匹配目录树 */}
                     <div className="space-y-1">
                       <div
-                        className="px-2 text-[10.5px] font-semibold uppercase tracking-wider"
+                        className="px-2 text-[12px] font-semibold"
                         style={{ color: 'var(--text-4)' }}
                       >
                         {t.kbTreeFilenameMatches(filenameMatchCount)}
@@ -5363,12 +5604,12 @@ export function KnowledgeView() {
                       style={{ borderTop: '1px solid var(--hairline-soft)' }}
                     >
                       <div
-                        className="px-2 text-[10.5px] font-semibold uppercase tracking-wider flex items-center justify-between"
+                        className="px-2 text-[12px] font-semibold flex items-center justify-between"
                         style={{ color: 'var(--text-4)' }}
                       >
                         <span>{t.kbTreeContentMatches(contentSearchHits.length)}</span>
                         {contentSearching && (
-                          <span className="text-[10px] font-normal normal-case">
+                          <span className="text-[10px] font-normal">
                             {t.kbTreeSearchingContent}
                           </span>
                         )}
@@ -5395,10 +5636,18 @@ export function KnowledgeView() {
                                     void handleOpenFullTextHit(hit);
                                   }
                                 }}
-                                className={`w-full text-left px-2 py-1.5 rounded-[8px] ap-ease space-y-0.5 ${
-                                  isActiveHit ? 'ap-nav-active' : 'hover:bg-[var(--bg-subtle)]'
+                                className={`relative w-full text-left px-2.5 py-1.5 rounded-[8px] ap-ease space-y-0.5 ${
+                                  isActiveHit ? '' : 'hover:bg-[var(--bg-subtle)]'
                                 }`}
+                                style={isActiveHit ? { background: 'var(--sel)' } : undefined}
                               >
+                                {isActiveHit && (
+                                  <span
+                                    aria-hidden="true"
+                                    className="pointer-events-none absolute left-0 top-1.5 bottom-1.5 w-[2px] rounded-full"
+                                    style={{ background: 'var(--accent)' }}
+                                  />
+                                )}
                                 <div className="flex items-center gap-1.5 min-w-0">
                                   <FileText
                                     className="w-3.5 h-3.5 shrink-0"
@@ -5493,28 +5742,27 @@ export function KnowledgeView() {
                 </button>
               </div>
               <div className="flex items-center gap-1">
-                <select
+                <GlassSelect
                   value={batchMoveTargetDir}
-                  onChange={(e) => setBatchMoveTargetDir(e.target.value)}
+                  onChange={setBatchMoveTargetDir}
                   disabled={batchBusy}
-                  className="ap-input flex-1 min-w-0 py-1 px-1.5 text-[11px]"
-                  aria-label={zh ? '选择目标文件夹' : 'Target folder'}
-                >
-                  <option value="">{zh ? '根目录' : 'Root folder'}</option>
-                  {entries
-                    .filter(
-                      (e) =>
-                        e.isDir &&
-                        !selectedTreePaths.some(
-                          (p) => e.relPath === p || e.relPath.startsWith(`${p}/`),
-                        ),
-                    )
-                    .map((dir) => (
-                      <option key={dir.relPath} value={dir.relPath}>
-                        {dir.relPath}
-                      </option>
-                    ))}
-                </select>
+                  size="xs"
+                  menuMinWidth={168}
+                  className="flex-1 min-w-0"
+                  ariaLabel={zh ? '选择目标文件夹' : 'Target folder'}
+                  options={[
+                    { value: '', label: zh ? '根目录' : 'Root folder' },
+                    ...entries
+                      .filter(
+                        (e) =>
+                          e.isDir &&
+                          !selectedTreePaths.some(
+                            (p) => e.relPath === p || e.relPath.startsWith(`${p}/`),
+                          ),
+                      )
+                      .map((dir) => ({ value: dir.relPath, label: dir.relPath })),
+                  ]}
+                />
                 <button
                   type="button"
                   disabled={batchBusy}
@@ -5569,7 +5817,7 @@ export function KnowledgeView() {
       )}
 
       {/* Center Document Area */}
-      <div className="flex-1 min-w-0 h-full flex flex-col overflow-hidden">
+      <div className="relative flex-1 min-w-0 h-full flex flex-col overflow-hidden">
         {!activeDocPath ? (
           <div
             data-tauri-drag-region="deep"
@@ -5632,7 +5880,7 @@ export function KnowledgeView() {
                         style={{ borderTop: '1px solid var(--hairline-soft)' }}
                       >
                         <div
-                          className="px-1.5 text-[10.5px] font-semibold uppercase tracking-[0.05em]"
+                          className="px-1.5 text-[11px] font-semibold"
                           style={{ color: 'var(--text-4)' }}
                         >
                           {t.kbRecentDocs}
@@ -5676,10 +5924,24 @@ export function KnowledgeView() {
           </div>
         ) : (
           <>
-            {/* Top Document Header (Compact 52px Frosted Bar；下拉浮层走 Portal 防毛玻璃层叠遮挡) */}
+            {/* 顶部透明拖拽带 + 海图室玻璃胶囊（阅读态向下滚动平滑收起、向上滚动或移至顶缘唤回） */}
+            <div
+              className="shrink-0 grid"
+              style={{
+                gridTemplateRows: readingHeaderHidden ? '0fr' : '1fr',
+                opacity: readingHeaderHidden ? 0 : 1,
+                transition:
+                  typeof window !== 'undefined' &&
+                  window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+                    ? 'none'
+                    : 'grid-template-rows 240ms var(--ease), opacity 200ms var(--ease)',
+              }}
+            >
+              <div className="overflow-hidden min-h-0">
             <header
               data-tauri-drag-region="deep"
-              className="relative z-20 h-[52px] px-4 flex items-center justify-between gap-3 shrink-0 ap-header-glass"
+              className="relative z-20 h-[52px] px-4 flex items-center justify-between gap-3 shrink-0"
+              style={{ borderBottom: '0.5px solid var(--hairline-soft)' }}
             >
               <div className="flex items-center gap-2 min-w-0 flex-1">
                 <button
@@ -5758,64 +6020,47 @@ export function KnowledgeView() {
               <div className="flex items-center gap-1.5 shrink-0">
                 {!isActivePdf && (
                   <>
-                {/* 精细写作统计触发按钮（浮层经 Portal 挂载防毛玻璃层叠遮挡） */}
-                <button
-                  ref={statsBtnRef}
-                  data-kb-popover-trigger="1"
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    const next = !statsPopoverOpen;
-                    closeAllPopovers();
-                    setStatsPopoverOpen(next);
-                  }}
-                  className="text-[11.5px] inline-flex items-center px-2 py-0.5 rounded-[6px] tabular-nums whitespace-nowrap hover:bg-[var(--bg-subtle-hover)]"
-                  style={{ color: selectionStats ? 'var(--accent)' : 'var(--text-4)' }}
-                  title={zh ? '查看详细字数统计' : 'View detailed document stats'}
-                >
-                  {statsTriggerLabel}
-                </button>
                 <HeaderAnchoredPortal
                   open={statsPopoverOpen}
                   anchorRef={statsBtnRef}
                   width={224}
-                  className="w-56 p-3 rounded-[11px] space-y-1.5 text-[12px] ap-glass-float"
+                  className="w-56 p-3 rounded-[12px] space-y-1.5 text-[12px] ap-glass-float"
                 >
                   <div
-                    className="text-[11px] font-semibold uppercase tracking-[0.05em]"
-                    style={{ color: 'var(--text-4)' }}
+                    className="text-[11.5px] font-semibold"
+                    style={{ color: 'var(--text-3)' }}
                   >
                     {zh ? '文档统计详情' : 'Document Statistics'}
                   </div>
                   <div className="flex justify-between">
                     <span style={{ color: 'var(--text-3)' }}>{zh ? '总字数 / 词数' : 'Words'}</span>
-                    <span className="font-medium tabular-nums">{docStats.words}</span>
+                    <span className="font-medium ap-din">{docStats.words}</span>
                   </div>
                   <div className="flex justify-between">
                     <span style={{ color: 'var(--text-3)' }}>{zh ? '中文字符' : 'CJK chars'}</span>
-                    <span className="tabular-nums">{docStats.cjkChars}</span>
+                    <span className="ap-din">{docStats.cjkChars}</span>
                   </div>
                   <div className="flex justify-between">
                     <span style={{ color: 'var(--text-3)' }}>{zh ? '英文单词' : 'Latin words'}</span>
-                    <span className="tabular-nums">{docStats.latinWords}</span>
+                    <span className="ap-din">{docStats.latinWords}</span>
                   </div>
                   <div className="flex justify-between">
                     <span style={{ color: 'var(--text-3)' }}>
                       {zh ? '字符数（不含空白）' : 'Chars (no spaces)'}
                     </span>
-                    <span className="tabular-nums">{docStats.chars}</span>
+                    <span className="ap-din">{docStats.chars}</span>
                   </div>
                   <div className="flex justify-between">
                     <span style={{ color: 'var(--text-3)' }}>
                       {zh ? '字符数（含空白）' : 'Chars (with spaces)'}
                     </span>
-                    <span className="tabular-nums">{docStats.charsWithSpaces}</span>
+                    <span className="ap-din">{docStats.charsWithSpaces}</span>
                   </div>
                   <div className="flex justify-between">
                     <span style={{ color: 'var(--text-3)' }}>
                       {zh ? '段落 / 行数' : 'Paragraphs / Lines'}
                     </span>
-                    <span className="tabular-nums">
+                    <span className="ap-din">
                       {docStats.paragraphs} / {docStats.lines}
                     </span>
                   </div>
@@ -5823,15 +6068,15 @@ export function KnowledgeView() {
                     <span style={{ color: 'var(--text-3)' }}>
                       {zh ? '预计阅读时长' : 'Read time'}
                     </span>
-                    <span className="tabular-nums">
+                    <span className="ap-din">
                       {zh ? `约 ${docStats.readMinutes} 分钟` : `~${docStats.readMinutes} min`}
                     </span>
                   </div>
                   {selectionStats && (
-                    <div className="pt-1.5 mt-1" style={{ borderTop: '1px solid var(--hairline-soft)' }}>
+                    <div className="pt-1.5 mt-1" style={{ borderTop: '0.5px solid var(--hairline-soft)' }}>
                       <div className="flex justify-between" style={{ color: 'var(--accent)' }}>
                         <span>{zh ? '当前选区字数' : 'Selection words'}</span>
-                        <span className="font-semibold tabular-nums">{selectionStats.words}</span>
+                        <span className="font-semibold ap-din">{selectionStats.words}</span>
                       </div>
                     </div>
                   )}
@@ -5839,7 +6084,7 @@ export function KnowledgeView() {
 
                 {exportingAssetLabel && (
                   <span
-                    className="text-[11px] px-2 py-0.5 rounded-full font-medium inline-flex items-center gap-1 shrink-0"
+                    className="text-[11px] px-2.5 py-0.5 rounded-full font-medium inline-flex items-center gap-1 shrink-0"
                     style={{
                       background: 'var(--accent-soft)',
                       color: 'var(--accent)',
@@ -5850,33 +6095,71 @@ export function KnowledgeView() {
                   </span>
                 )}
 
-                <span
-                  className="text-[11px] px-2 py-0.5 rounded-full font-medium hidden md:inline-block min-w-[66px] text-center"
-                  style={{
-                    background:
-                      saveState === 'dirty' ? 'var(--status-orange-soft)' : 'var(--bg-subtle)',
-                    color: saveState === 'dirty' ? 'var(--status-orange)' : 'var(--text-3)',
-                  }}
-                >
-                  {saveStateLabel}
-                </span>
-
-                {/* 三档核心主视图（查看 | 编辑 | 预览） */}
-                <SegmentedControl<DocDisplayMode>
-                  value={displayMode}
-                  onChange={(nextMode) => switchDocDisplayMode(nextMode)}
+                {/* 四个平级模式镜头入口：阅读 | 编辑 | 源码 | 分屏 */}
+                <SegmentedControl<KbModeKey>
+                  size="sm"
+                  value={activeKbMode}
+                  onChange={handleSelectKbMode}
                   options={[
-                    { value: 'view', label: t.kbModeView },
-                    { value: 'edit', label: t.kbModeEdit },
-                    { value: 'preview', label: t.kbModePreview },
+                    { value: 'read', label: zh ? '阅读' : 'Read' },
+                    { value: 'edit', label: zh ? '编辑' : 'Edit' },
+                    { value: 'source', label: zh ? '源码' : 'Source' },
+                    { value: 'split', label: zh ? '分屏' : 'Split' },
                   ]}
                 />
+
+                {/* 分屏左栏编辑形态微切换（支持左可视化编辑 ⇄ 左源码自由切换，同步 ⌘/ 快捷键） */}
+                {isPreviewMode && (() => {
+                  let splitModeTip = zh ? '分屏左栏切换为 Markdown 源码' : 'Switch split editor to source';
+                  let splitModeLabel = zh ? '可视化' : 'Visual';
+                  if (editSourceMode) {
+                    splitModeTip = zh ? '分屏左栏切换为可视化编辑' : 'Switch split editor to visual';
+                    splitModeLabel = zh ? '源码' : 'Source';
+                  }
+                  return (
+                    <button
+                      type="button"
+                      title={withShortcutTitle(splitModeTip, 'toggleSource')}
+                      onClick={() => switchDocDisplayMode('preview', !editSourceMode)}
+                      className="h-7 px-2 rounded-full inline-flex items-center gap-1 text-[11.5px] font-medium ap-ease shrink-0"
+                      style={{
+                        background: editSourceMode ? 'var(--accent-soft)' : 'var(--bg-subtle)',
+                        color: editSourceMode ? 'var(--accent)' : 'var(--text-2)',
+                      }}
+                    >
+                      <span className="font-mono text-[10.5px]">&lt;/&gt;</span>
+                      <span>{splitModeLabel}</span>
+                    </button>
+                  );
+                })()}
+
+                {/* 会话级格式工具条开关（D4 / D8：编辑/源码/分屏下按需显隐） */}
+                {displayMode !== 'view' && (() => {
+                  let formatToggleTip = zh ? '展开格式工具条' : 'Show formatting bar';
+                  if (formatBarOpen) {
+                    formatToggleTip = zh ? '收起格式工具条' : 'Hide formatting bar';
+                  }
+                  return (
+                    <button
+                      type="button"
+                      title={formatToggleTip}
+                      onClick={toggleFormatBarOpen}
+                      className="h-7 px-2 rounded-full inline-flex items-center justify-center text-[12px] font-semibold ap-ease shrink-0"
+                      style={{
+                        background: formatBarOpen ? 'var(--accent-soft)' : 'transparent',
+                        color: formatBarOpen ? 'var(--accent)' : 'var(--text-3)',
+                      }}
+                    >
+                      Aa
+                    </button>
+                  );
+                })()}
                   </>
                 )}
 
                 {isActivePdf && (
                   <span
-                    className="text-[11px] px-2 py-0.5 rounded-full font-semibold uppercase"
+                    className="text-[11px] px-2.5 py-0.5 rounded-full font-semibold ap-din"
                     style={{
                       background: 'var(--status-red-soft)',
                       color: 'var(--status-red)',
@@ -6114,7 +6397,7 @@ export function KnowledgeView() {
                     }}
                     className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-subtle)] flex items-center gap-2"
                   >
-                    <Sparkles className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
+                    <AlignLeft className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
                     <span>{zh ? '一键排版美化' : 'Format Markdown'}</span>
                   </button>
                   <button
@@ -6205,7 +6488,7 @@ export function KnowledgeView() {
                     className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-subtle)] flex items-center gap-2 disabled:opacity-50"
                   >
                     <ImageIcon className="w-3.5 h-3.5 opacity-70" />
-                    <span>{zh ? '导出高清长图（白瓷浅色）' : 'Export PNG (Light)'}</span>
+                    <span>{zh ? '导出高清长图（海图白浅色）' : 'Export PNG (Light)'}</span>
                   </button>
                   <button
                     type="button"
@@ -6217,7 +6500,7 @@ export function KnowledgeView() {
                     className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-subtle)] flex items-center gap-2 disabled:opacity-50"
                   >
                     <ImageIcon className="w-3.5 h-3.5 opacity-70" />
-                    <span>{zh ? '导出高清长图（曜石深色）' : 'Export PNG (Dark)'}</span>
+                    <span>{zh ? '导出高清长图（深海石墨深色）' : 'Export PNG (Dark)'}</span>
                   </button>
                   <div className="my-1" style={{ borderTop: '1px solid var(--hairline-soft)' }} />
                     </>
@@ -6249,6 +6532,15 @@ export function KnowledgeView() {
                 </HeaderAnchoredPortal>
               </div>
             </header>
+              </div>
+            </div>
+            {readingHeaderHidden && (
+              <div
+                aria-hidden="true"
+                onMouseEnter={() => setReadingHeaderHidden(false)}
+                className="absolute top-0 inset-x-0 h-4 z-30"
+              />
+            )}
 
             {/* 多文档标签栏（支持历史前进/后退、固定标签与收起隐藏） */}
             {!tabsHidden && (
@@ -6356,11 +6648,8 @@ export function KnowledgeView() {
 
             {/* Main Document Body + Optional Side-by-Side Secondary Doc + Optional TOC */}
             <div className="relative flex-1 min-h-0 flex overflow-hidden">
-              {/* 主内容多栏画布：主文档栏统一固定在首槽位，切编辑/预览/源码与开关对照均原地保活不丢撤销栈 */}
-              <div
-                className="flex-1 min-w-0 h-full overflow-x-auto overflow-y-hidden"
-                style={{ background: 'var(--bg-card)' }}
-              >
+              {/* 主内容多栏画布（透明透出等深线海图画布；切模式原地保活不丢撤销栈） */}
+              <div className="flex-1 min-w-0 h-full overflow-x-auto overflow-y-hidden">
                 {(() => {
                   let multiPaneCls = 'h-full w-full flex overflow-hidden';
                   if (isPreviewMode && isSecondaryPaneOpen) {
@@ -6386,6 +6675,77 @@ export function KnowledgeView() {
 
                   const renderVerticalSplitter = (splitterIdx: 0 | 1) => {
                     const active = resizingPaneIdx === splitterIdx;
+                    const isCourseBand = isPreviewSource && splitterIdx === 0;
+                    if (isCourseBand) {
+                      const bandWidth = canvasWidth < 1100 ? 12 : 34;
+                      let coursePath = '';
+                      if (splitCourseGeom) {
+                        const midX = splitCourseGeom.width / 2;
+                        coursePath = `M 2 ${splitCourseGeom.y1} C ${midX} ${splitCourseGeom.y1}, ${midX} ${splitCourseGeom.y2}, ${splitCourseGeom.width - 2} ${splitCourseGeom.y2}`;
+                      }
+                      return (
+                        <div
+                          role="separator"
+                          aria-orientation="vertical"
+                          title={
+                            zh
+                              ? '拖动调节分栏宽度（双击恢复等分）'
+                              : 'Drag to resize panes (double-click to reset)'
+                          }
+                          onPointerDown={(e) => startPaneSplitterDrag(e, splitterIdx)}
+                          onDoubleClick={() => {
+                            if (isThreePane) {
+                              setThreePaneRatios([1 / 3, 1 / 3, 1 / 3]);
+                            } else {
+                              setSplitPaneRatio(0.5);
+                            }
+                          }}
+                          style={{ width: `${bandWidth}px` }}
+                          className="shrink-0 h-full cursor-col-resize z-20 group relative select-none"
+                        >
+                          <div
+                            className="w-px h-full mx-auto opacity-45"
+                            style={{ background: 'var(--hairline-soft)' }}
+                          />
+                          <div
+                            className={`pointer-events-none absolute inset-y-0 left-1/2 -translate-x-1/2 w-[2px] transition-opacity duration-150 ${
+                              active ? 'opacity-100' : 'opacity-0 group-hover:opacity-75'
+                            }`}
+                            style={{ background: 'var(--accent)' }}
+                          />
+                          <svg
+                            ref={splitCourseSvgRef}
+                            aria-hidden="true"
+                            className="pointer-events-none absolute inset-0 w-full h-full overflow-visible"
+                          >
+                            {splitCourseGeom && (
+                              <>
+                                <path
+                                  d={coursePath}
+                                  fill="none"
+                                  stroke="var(--accent)"
+                                  strokeWidth={1.6}
+                                  strokeLinecap="round"
+                                  opacity={0.92}
+                                />
+                                <circle
+                                  cx={2.5}
+                                  cy={splitCourseGeom.y1}
+                                  r={2.5}
+                                  fill="var(--accent)"
+                                />
+                                <circle
+                                  cx={splitCourseGeom.width - 2.5}
+                                  cy={splitCourseGeom.y2}
+                                  r={2.5}
+                                  fill="var(--accent)"
+                                />
+                              </>
+                            )}
+                          </svg>
+                        </div>
+                      );
+                    }
                     return (
                       <div
                         role="separator"
@@ -6420,7 +6780,12 @@ export function KnowledgeView() {
                   };
 
                   const mainPaneCls = 'relative min-w-0 h-full overflow-hidden flex';
-                  const previewPadCls = isThreePane ? 'pl-7 pr-4 py-4' : 'pl-8 pr-6 py-5';
+                  let previewPadCls = 'p-4';
+                  if (isThreePane) {
+                    previewPadCls = 'p-3';
+                  } else if (isPreviewMode) {
+                    previewPadCls = isPreviewSource ? 'py-3 pr-3 pl-0' : 'py-3 pr-3 pl-2';
+                  }
                   const shouldMountSource =
                     editSourceMode || sourceMountedScopeKey === activeDocScopeKey;
 
@@ -6549,6 +6914,7 @@ export function KnowledgeView() {
                                   onScrollRatioChange={(ratio) =>
                                     syncSecondaryScroll('primary', ratio)
                                   }
+                                  onStatusChange={setPdfStatus}
                                 />
                               </Suspense>
                             );
@@ -6570,9 +6936,11 @@ export function KnowledgeView() {
                                   ref={viewerScrollRef}
                                   tabIndex={-1}
                                   onScroll={handleViewerScroll}
-                                  className={`flex-1 min-h-0 overflow-y-auto outline-none ${isSecondaryPaneOpen ? 'pl-7 pr-5 py-5' : 'px-8 py-6'}`}
+                                  className={`flex-1 min-h-0 overflow-y-auto outline-none ${isSecondaryPaneOpen ? 'px-4 py-4' : 'px-6 py-5'}`}
                                 >
-                                  <div className={wideWidth ? 'max-w-none' : 'max-w-[780px] mx-auto'}>
+                                  <div
+                                    className={`ap-paper-glass px-8 py-8 ${wideWidth ? 'max-w-none' : 'max-w-[760px] mx-auto'}`}
+                                  >
                                     <DocMarkdownViewer
                                       markdown={content}
                                       imageDataMap={imageDataMap}
@@ -6599,116 +6967,126 @@ export function KnowledgeView() {
 
                               {(displayMode === 'edit' || isPreviewMode) && (
                               <>
-                                {/* 所见即所得编辑器槽位（切源码子态时隐藏保活，切预览时原地复用不丢撤销栈） */}
+                                {/* 所见即所得编辑器槽位（压在等深线上的磨砂玻璃纸 + 左缘 2px 黄铜页边线） */}
                                 <div
-                                  className={editSourceMode ? 'hidden' : 'flex-1 min-w-0 h-full'}
+                                  className={
+                                    editSourceMode
+                                      ? 'hidden'
+                                      : `flex-1 min-w-0 h-full ${isPreviewMode ? 'py-3 pl-3 pr-2' : 'p-3.5'}`
+                                  }
                                 >
-                                  <DocMarkdownEditor
-                                    key={activeDocScopeKey ?? activeDocPath}
-                                    docRelPath={activeDocPath}
-                                    value={content}
-                                    docEntries={entries}
-                                    recentDocPaths={openTabs}
-                                    imageDataMap={imageDataMap}
-                                    onChange={handleContentChange}
-                                    onDirty={() => {
-                                      docDirtyRef.current = true;
-                                      setSaveState('dirty');
-                                    }}
-                                    onManualSave={(latestMd) =>
-                                      void flushSave(activeDocPath, latestMd)
-                                    }
-                                    onImageStored={(mdSrc, dataUrl) =>
-                                      setImageDataMap((prev) => ({ ...prev, [mdSrc]: dataUrl }))
-                                    }
-                                    onPastedPlainText={inspectPastedMarkdownForAssets}
-                                    onNavigateDocLink={(href) => void handleNavigateDocLink(href)}
-                                    onSelectionTextChange={setSelectedText}
-                                    onActiveHeadingChange={setActiveTocIndex}
-                                    onScrollProgressChange={(ratio) => {
-                                      if (isPreviewMode) {
-                                        handleSplitScrollSync('editor', ratio);
-                                      } else {
-                                        updateScrollProgress(ratio);
+                                  <div
+                                    className={`ap-paper-glass ap-paper-editing h-full w-full overflow-hidden flex flex-col ${
+                                      wideWidth || isSecondaryPaneOpen || isPreviewMode
+                                        ? 'max-w-none'
+                                        : 'max-w-[760px] mx-auto'
+                                    }`}
+                                  >
+                                    <DocMarkdownEditor
+                                      key={activeDocScopeKey ?? activeDocPath}
+                                      docRelPath={activeDocPath}
+                                      value={content}
+                                      docEntries={entries}
+                                      recentDocPaths={openTabs}
+                                      imageDataMap={imageDataMap}
+                                      onChange={handleContentChange}
+                                      onDirty={() => {
+                                        docDirtyRef.current = true;
+                                        setSaveState('dirty');
+                                      }}
+                                      onManualSave={(latestMd) =>
+                                        void flushSave(activeDocPath, latestMd)
                                       }
-                                      syncSecondaryScroll('primary', ratio);
-                                    }}
-                                    findQuery={editSourceMode ? null : effectiveFindQuery}
-                                    onFindMatchCountChange={
-                                      editSourceMode ? undefined : setFindMatchCount
-                                    }
-                                    typewriterMode={typewriterMode}
-                                    focusParagraphMode={focusParagraphMode}
-                                    wideWidth={isPreviewMode ? true : wideWidth}
-                                    compactPadding={isPreviewMode || isSecondaryPaneOpen}
-                                    isVisible={!editSourceMode}
-                                    onToggleSourceMode={() =>
-                                      switchDocDisplayMode(displayMode, true)
-                                    }
-                                    onLocalizeExternalImage={handleLocalizeExternalImage}
-                                    onOcrImage={handleOcrDocImage}
-                                    controlRef={editorControlRef}
-                                  />
+                                      onImageStored={(mdSrc, dataUrl) =>
+                                        setImageDataMap((prev) => ({ ...prev, [mdSrc]: dataUrl }))
+                                      }
+                                      onPastedPlainText={inspectPastedMarkdownForAssets}
+                                      onNavigateDocLink={(href) => void handleNavigateDocLink(href)}
+                                      onSelectionTextChange={setSelectedText}
+                                      onActiveHeadingChange={setActiveTocIndex}
+                                      onScrollProgressChange={(ratio) => {
+                                        if (isPreviewMode) {
+                                          handleSplitScrollSync('editor', ratio);
+                                        } else {
+                                          updateScrollProgress(ratio);
+                                        }
+                                        syncSecondaryScroll('primary', ratio);
+                                      }}
+                                      findQuery={editSourceMode ? null : effectiveFindQuery}
+                                      onFindMatchCountChange={
+                                        editSourceMode ? undefined : setFindMatchCount
+                                      }
+                                      typewriterMode={typewriterMode}
+                                      focusParagraphMode={focusParagraphMode}
+                                      wideWidth={isPreviewMode ? true : wideWidth}
+                                      compactPadding={isPreviewMode || isSecondaryPaneOpen}
+                                      showFormatBar={formatBarOpen}
+                                      isVisible={!editSourceMode}
+                                      onLocalizeExternalImage={handleLocalizeExternalImage}
+                                      onOcrImage={handleOcrDocImage}
+                                      controlRef={editorControlRef}
+                                    />
+                                  </div>
                                 </div>
 
-                                {/* CodeMirror 6 源码编辑器槽位（按需挂载并同篇保活，切回可视化不丢源码撤销栈） */}
+                                {/* CodeMirror 6 源码编辑器槽位（跟随当前浅/深主题磨砂玻璃纸面，按需挂载并同篇保活） */}
                                 {shouldMountSource && (
                                   <div
                                     className={
                                       editSourceMode
-                                        ? 'flex-1 min-w-0 h-full flex flex-col overflow-hidden'
+                                        ? `flex-1 min-w-0 h-full flex flex-col overflow-hidden ${isPreviewMode ? 'py-3 pl-3 pr-0' : 'p-3.5'}`
                                         : 'hidden'
                                     }
                                   >
-                                    <Suspense
-                                      fallback={
-                                        <div
-                                          className="flex-1 flex items-center justify-center text-[12px]"
-                                          style={{ color: 'var(--text-4)' }}
-                                        >
-                                          {zh ? '加载源码编辑器…' : 'Loading source editor…'}
-                                        </div>
-                                      }
-                                    >
-                                      <LazyDocCodeMirrorEditor
-                                        key={activeDocScopeKey ?? activeDocPath}
-                                        ref={activeCmRef}
-                                        docRelPath={activeDocPath}
-                                        value={content}
-                                        docEntries={entries}
-                                        recentDocPaths={openTabs}
-                                        onChange={(next) => handleContentChange(next)}
-                                        onManualSave={() => void flushSave()}
-                                        onPastedPlainText={inspectPastedMarkdownForAssets}
-                                        onImageStored={(mdSrc, dataUrl) =>
-                                          setImageDataMap((prev) => ({ ...prev, [mdSrc]: dataUrl }))
+                                    <div className="ap-paper-glass ap-paper-editing flex-1 min-h-0 flex flex-col overflow-hidden">
+                                      <Suspense
+                                        fallback={
+                                          <div
+                                            className="flex-1 flex items-center justify-center text-[12px]"
+                                            style={{ color: 'var(--text-3)' }}
+                                          >
+                                            {zh ? '加载源码编辑器…' : 'Loading source editor…'}
+                                          </div>
                                         }
-                                        onScrollSync={(ratio, topLine) => {
-                                          if (isPreviewMode) {
-                                            handleSplitScrollSync('editor', ratio, topLine);
-                                          } else {
-                                            syncTocIndexFromLine(topLine, ratio);
-                                            updateScrollProgress(ratio);
+                                      >
+                                        <LazyDocCodeMirrorEditor
+                                          key={activeDocScopeKey ?? activeDocPath}
+                                          ref={activeCmRef}
+                                          docRelPath={activeDocPath}
+                                          value={content}
+                                          docEntries={entries}
+                                          recentDocPaths={openTabs}
+                                          onChange={(next) => handleContentChange(next)}
+                                          onManualSave={() => void flushSave()}
+                                          onPastedPlainText={inspectPastedMarkdownForAssets}
+                                          onImageStored={(mdSrc, dataUrl) =>
+                                            setImageDataMap((prev) => ({ ...prev, [mdSrc]: dataUrl }))
                                           }
-                                          syncSecondaryScroll('primary', ratio);
-                                        }}
-                                        onSelectionTextChange={setSelectedText}
-                                        onFindMatchCountChange={
-                                          editSourceMode ? setFindMatchCount : undefined
-                                        }
-                                        findQuery={editSourceMode ? effectiveFindQuery : null}
-                                        showLineNumbers={showLineNumbers}
-                                        typewriterMode={typewriterMode}
-                                        wideWidth={isPreviewMode ? true : wideWidth}
-                                        compactPadding={isPreviewMode || isSecondaryPaneOpen}
-                                        isVisible={editSourceMode}
-                                        onReady={handleSourceEditorReady}
-                                        headerLabel={zh ? 'Markdown 源码' : 'Markdown Source'}
-                                        onSwitchToVisual={() =>
-                                          switchDocDisplayMode(displayMode, false)
-                                        }
-                                      />
-                                    </Suspense>
+                                          onScrollSync={(ratio, topLine) => {
+                                            if (isPreviewMode) {
+                                              handleSplitScrollSync('editor', ratio, topLine);
+                                            } else {
+                                              syncTocIndexFromLine(topLine, ratio);
+                                              updateScrollProgress(ratio);
+                                            }
+                                            syncSecondaryScroll('primary', ratio);
+                                          }}
+                                          onSelectionTextChange={setSelectedText}
+                                          onCursorChange={setCursorPos}
+                                          onFindMatchCountChange={
+                                            editSourceMode ? setFindMatchCount : undefined
+                                          }
+                                          findQuery={editSourceMode ? effectiveFindQuery : null}
+                                          showLineNumbers={showLineNumbers}
+                                          typewriterMode={typewriterMode}
+                                          wideWidth={isPreviewMode ? true : wideWidth}
+                                          compactPadding={isPreviewMode || isSecondaryPaneOpen}
+                                          showFormatBar={formatBarOpen}
+                                          isVisible={editSourceMode}
+                                          onReady={handleSourceEditorReady}
+                                        />
+                                      </Suspense>
+                                    </div>
                                   </div>
                                 )}
                               </>
@@ -6718,7 +7096,7 @@ export function KnowledgeView() {
                         })()}
                       </div>
 
-                      {/* 栏位 2：预览模式实时渲染右栏（带可拖拽垂直分隔条） */}
+                      {/* 栏位 2：分屏右侧磨砂玻璃纸面渲染（融合黄铜航线分隔带与源码块精确高亮） */}
                       {isPreviewMode && (
                         <>
                           {renderVerticalSplitter(0)}
@@ -6736,19 +7114,22 @@ export function KnowledgeView() {
                                 …
                               </div>
                             ) : (
-                              <DocMarkdownViewer
-                                markdown={deferredContent}
-                                imageDataMap={imageDataMap}
-                                onToggleTask={handleToggleViewerTask}
-                                onNavigateDocLink={(href) => void handleNavigateDocLink(href)}
-                                onSelectionTextChange={setSelectedText}
-                                onOcrImage={handleOcrDocImage}
-                                findHighlight={
-                                  effectiveFindQuery
-                                    ? { ...effectiveFindQuery, scrollBehavior: 'auto' }
-                                    : null
-                                }
-                              />
+                              <div className="ap-paper-glass px-6 py-6 min-h-full">
+                                <DocMarkdownViewer
+                                  markdown={deferredContent}
+                                  imageDataMap={imageDataMap}
+                                  includeSourceLines
+                                  onToggleTask={handleToggleViewerTask}
+                                  onNavigateDocLink={(href) => void handleNavigateDocLink(href)}
+                                  onSelectionTextChange={setSelectedText}
+                                  onOcrImage={handleOcrDocImage}
+                                  findHighlight={
+                                    effectiveFindQuery
+                                      ? { ...effectiveFindQuery, scrollBehavior: 'auto' }
+                                      : null
+                                  }
+                                />
+                              </div>
                             )}
                           </div>
                         </>
@@ -6789,6 +7170,74 @@ export function KnowledgeView() {
                 />
               )}
             </div>
+
+            {/* 底部 26px 海图状态栏（DIN 字数、阅读时长、保存状态圆点、行列坐标或 PDF 页码缩放 D6） */}
+            <footer
+              className="h-[26px] px-4 shrink-0 flex items-center justify-between gap-3 text-[11px] select-none"
+              style={{
+                borderTop: '0.5px solid var(--hairline-soft)',
+                color: 'var(--text-3)',
+              }}
+            >
+              <div className="flex items-center gap-3 min-w-0">
+                {!isActivePdf && (
+                  <>
+                    <span className="inline-flex items-center gap-1.5 shrink-0">
+                      <span
+                        className="w-1.5 h-1.5 rounded-full"
+                        style={{
+                          background:
+                            saveState === 'dirty'
+                              ? 'var(--status-orange)'
+                              : 'var(--status-green)',
+                        }}
+                      />
+                      <span>{saveStateLabel}</span>
+                    </span>
+                    <button
+                      ref={statsBtnRef}
+                      data-kb-popover-trigger="1"
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        const next = !statsPopoverOpen;
+                        closeAllPopovers();
+                        setStatsPopoverOpen(next);
+                      }}
+                      className="inline-flex items-center gap-1.5 hover:text-[var(--text-1)] ap-din ap-ease truncate"
+                      style={{ color: selectionStats ? 'var(--accent)' : 'var(--text-3)' }}
+                      title={zh ? '查看详细字数统计' : 'View detailed document stats'}
+                    >
+                      <span>{statsTriggerLabel}</span>
+                    </button>
+                  </>
+                )}
+                {isActivePdf && (
+                  <span className="truncate" style={{ color: 'var(--text-3)' }}>
+                    {activeDocPath}
+                  </span>
+                )}
+              </div>
+
+              <div className="flex items-center gap-3 shrink-0 ap-din" style={{ color: 'var(--text-4)' }}>
+                {(() => {
+                  if (isActivePdf) {
+                    const totalLabel = pdfStatus.pageCount > 0 ? pdfStatus.pageCount : '-';
+                    if (zh) {
+                      return `PDF · 第 ${pdfStatus.currentPage} / ${totalLabel} 页 · 缩放 ${pdfStatus.scalePercent}%`;
+                    }
+                    return `PDF · Page ${pdfStatus.currentPage} / ${totalLabel} · ${pdfStatus.scalePercent}%`;
+                  }
+                  if (isSourceEdit || isPreviewMode) {
+                    if (zh) {
+                      return `行 ${cursorPos.line}，列 ${cursorPos.col}`;
+                    }
+                    return `Ln ${cursorPos.line}, Col ${cursorPos.col}`;
+                  }
+                  return 'Markdown · UTF-8';
+                })()}
+              </div>
+            </footer>
           </>
         )}
       </div>
@@ -6947,62 +7396,64 @@ export function KnowledgeView() {
         </div>
       )}
 
-      {/* External Local Asset Notice Modal */}
-      {assetNotice && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4"
-          style={{ background: 'var(--backdrop-mask)' }}
-          onClick={() => setAssetNotice(null)}
-        >
+      {/* External Local Asset Notice Modal（经 Portal 挂载到顶层避免受主画布层叠上下文裁切） */}
+      {assetNotice &&
+        createPortal(
           <div
-            role="dialog"
-            aria-modal="true"
-            className="w-full max-w-[460px] rounded-[16px] p-5 space-y-3.5 ap-glass-modal"
-            onClick={(e) => e.stopPropagation()}
+            className="fixed inset-0 z-50 flex items-center justify-center p-4"
+            style={{ background: 'var(--backdrop-mask)' }}
+            onClick={() => setAssetNotice(null)}
           >
-            <div className="text-[15px] font-semibold" style={{ color: 'var(--text-1)' }}>
-              {t.kbAssetPromptTitle}
-            </div>
-            <p className="text-[13px] leading-relaxed" style={{ color: 'var(--text-2)' }}>
-              {t.kbAssetPromptBody(assetNotice.assets.length)}
-            </p>
-
             <div
-              className="rounded-[9px] px-3 py-2 space-y-1 max-h-[180px] overflow-y-auto font-mono text-[11.5px] select-text"
-              style={{
-                background: 'var(--bg-subtle)',
-                border: '1px solid var(--hairline-soft)',
-                color: 'var(--text-2)',
-              }}
+              role="dialog"
+              aria-modal="true"
+              className="w-full max-w-[460px] rounded-[16px] p-5 space-y-3.5 ap-glass-modal"
+              onClick={(e) => e.stopPropagation()}
             >
-              {assetNotice.assets.map((a) => (
-                <div key={a.rawPath} className="break-all">
-                  {a.rawPath}
-                </div>
-              ))}
-            </div>
+              <div className="text-[15px] font-semibold" style={{ color: 'var(--text-1)' }}>
+                {t.kbAssetPromptTitle}
+              </div>
+              <p className="text-[13px] leading-relaxed" style={{ color: 'var(--text-2)' }}>
+                {t.kbAssetPromptBody(assetNotice.assets.length)}
+              </p>
 
-            <div className="flex items-center justify-end gap-2 pt-1">
-              {isTauriRuntime() && (
+              <div
+                className="rounded-[9px] px-3 py-2 space-y-1 max-h-[180px] overflow-y-auto font-mono text-[11.5px] select-text"
+                style={{
+                  background: 'var(--bg-subtle)',
+                  border: '1px solid var(--hairline-soft)',
+                  color: 'var(--text-2)',
+                }}
+              >
+                {assetNotice.assets.map((a) => (
+                  <div key={a.rawPath} className="break-all">
+                    {a.rawPath}
+                  </div>
+                ))}
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                {isTauriRuntime() && (
+                  <button
+                    type="button"
+                    onClick={() => void storageApi.openDataDir()}
+                    className="ap-btn ap-btn-sm"
+                  >
+                    {t.kbAssetOpenDir}
+                  </button>
+                )}
                 <button
                   type="button"
-                  onClick={() => void storageApi.openDataDir()}
-                  className="ap-btn ap-btn-sm"
+                  onClick={() => setAssetNotice(null)}
+                  className="ap-btn ap-btn-primary ap-btn-sm"
                 >
-                  {t.kbAssetOpenDir}
+                  {t.kbAssetGotIt}
                 </button>
-              )}
-              <button
-                type="button"
-                onClick={() => setAssetNotice(null)}
-                className="ap-btn ap-btn-primary ap-btn-sm"
-              >
-                {t.kbAssetGotIt}
-              </button>
+              </div>
             </div>
-          </div>
-        </div>
-      )}
+          </div>,
+          document.body,
+        )}
 
       {/* Floating Ghost Pill for Pointer-Event Tree Dragging */}
       {pointerDrag && (

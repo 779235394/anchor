@@ -1,9 +1,8 @@
 import { useMemo, useState } from 'react';
-import { Calendar, ChevronUp, Clock, Folder, Plus, Trash2, X } from 'lucide-react';
+import { Calendar, ChevronUp, Clock, FastForward, MoreHorizontal, Plus, Trash2, X } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import {
   isActive,
-  TASK_STATUS_ORDER,
   type Priority,
   type Task,
   type TaskStatus,
@@ -15,13 +14,18 @@ import {
   getTaskEditorContent,
 } from '@/domain/taskContent';
 import { shiftDate } from '@/domain/date';
-import { getDict, taskStatusLabel } from '@/i18n';
+import { getDict } from '@/i18n';
 import { useWorkbenchStore } from '@/store/workbenchStore';
-import { PRIO_COLORS } from '@/components/CircularCheck';
+import { CircularCheck, PRIO_COLORS } from '@/components/CircularCheck';
+import { GlassSelect } from '@/components/GlassSelect';
 import { InspectorDrawer } from '@/components/InspectorDrawer';
+import { StatusRoute } from '@/components/StatusRoute';
 import { ConfirmDialog } from '@/components/Dialogs';
 import { AttachmentPanel, interceptSmartPaste } from '@/components/AttachmentPanel';
 import { RichTextEditor } from '@/components/RichTextEditor';
+
+/** 会话级富文本工具条展开状态（遵循 D5：默认收起为轻量 Aa 按钮，点开后本会话保持展开） */
+let inspectorToolbarSessionOpen = false;
 
 export const STATUS_COLORS: Record<
   TaskStatus,
@@ -33,9 +37,9 @@ export const STATUS_COLORS: Record<
     dot: 'var(--status-gray)',
   },
   doing: {
-    color: 'var(--accent)',
-    soft: 'var(--accent-soft)',
-    dot: 'var(--accent)',
+    color: 'var(--status-sky)',
+    soft: 'var(--status-sky-soft)',
+    dot: 'var(--status-sky)',
   },
   confirm: {
     color: 'var(--status-orange)',
@@ -49,9 +53,14 @@ export const STATUS_COLORS: Record<
   },
 };
 
+/**
+ * 任务详情核心内容区：
+ * 包含 4 节点「航线状态条」、P1–P4 DIN 紧凑分段、项目/截止/时段/顺延属性网格，
+ * 以及默认收起工具条为 Aa 的纯净写作与附件区。
+ */
 export function TaskDetailContent({
   task,
-  showDeleteButton = true,
+  showDeleteButton = false,
 }: {
   task: Task;
   showDeleteButton?: boolean;
@@ -82,216 +91,114 @@ export function TaskDetailContent({
   const tomorrow = shiftDate(today, 1);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [expandedScheduleTaskId, setExpandedScheduleTaskId] = useState<string | null>(null);
+  const [toolbarOpen, setToolbarOpen] = useState<boolean>(() => inspectorToolbarSessionOpen);
+
+  /** 更新会话级工具条展开态 */
+  const handleToolbarOpenChange = (open: boolean) => {
+    inspectorToolbarSessionOpen = open;
+    setToolbarOpen(open);
+  };
 
   const activeProjects = useMemo(() => projects.filter(isActive), [projects]);
-  const selectedProj = useMemo(
-    () => activeProjects.find((p) => p.id === task.projectId) || null,
-    [activeProjects, task.projectId],
+  const projectOptions = useMemo(
+    () => [
+      { value: '', label: t.noProject },
+      ...activeProjects.map((p) => ({
+        value: p.id,
+        label: p.name,
+        dotColor: getProjectColorMeta(p).dot,
+        dotShape: 'square' as const,
+      })),
+    ],
+    [activeProjects, t.noProject],
   );
-  const selectedProjColor = selectedProj ? getProjectColorMeta(selectedProj) : null;
 
   const status: TaskStatus = task.status || (task.done ? 'done' : 'todo');
   const hasExtendedSchedule = Boolean(task.startDate || task.startTime || task.endTime);
   const showExtendedSchedule = hasExtendedSchedule || expandedScheduleTaskId === task.id;
-
-  const prioMeta: Record<Priority, { short: string; full: string }> = {
-    1: { short: t.prio1Short, full: t.prio1 },
-    2: { short: t.prio2Short, full: t.prio2 },
-    3: { short: t.prio3Short, full: t.prio3 },
-    4: { short: t.prio4Short, full: t.prio4 },
-  };
 
   const editorContent = getTaskEditorContent(task);
   const displayTitle = getTaskDisplayTitle(task, lang);
 
   return (
     <>
-      {/* 1. Compact Grouped Properties Card (Status, Priority, Project & Schedule on Top) */}
-      <div
-        className="shrink-0 rounded-[11px] border overflow-hidden"
-        style={{
-          background: 'color-mix(in srgb, var(--bg-subtle) 48%, var(--bg-card-solid))',
-          borderColor: 'var(--hairline-soft)',
-        }}
-      >
-        {/* Row 1 & 2: Single-Row Status Strip + Single-Row Priority Strip */}
-        <div className="p-2 space-y-1.5">
-          <div
-            role="group"
-            aria-label={t.taskStatusLabel}
-            className={lang === 'zh' ? 'grid grid-cols-4 gap-1' : 'flex items-center gap-1'}
-          >
-            {TASK_STATUS_ORDER.map((st) => {
-              const active = status === st;
-              const style = STATUS_COLORS[st];
-              const label = taskStatusLabel(st, lang);
-              return (
-                <button
-                  key={st}
-                  type="button"
-                  title={`${t.taskStatusLabel}: ${label}`}
-                  onClick={() => moveTaskStatus(task.id, st)}
-                  className={`${
-                    lang === 'zh' ? '' : 'flex-auto'
-                  } h-[28px] px-1.5 rounded-[7px] text-[11.5px] font-medium inline-flex items-center justify-center gap-1.5 ap-ease whitespace-nowrap`}
-                  style={{
-                    background: active ? style.soft : 'var(--bg-card-solid)',
-                    color: active ? style.color : 'var(--text-2)',
-                    boxShadow: active
-                      ? `inset 0 0 0 1px ${style.dot}`
-                      : 'inset 0 0 0 1px var(--hairline-soft)',
-                  }}
-                >
-                  <span
-                    className="w-1.5 h-1.5 rounded-full shrink-0"
-                    style={{ background: style.dot }}
-                  />
-                  <span className="truncate">{label}</span>
-                </button>
-              );
-            })}
-          </div>
+      {/* 1. 航线状态条 */}
+      <div className="shrink-0">
+        <div className="text-[12px] mb-1" style={{ color: 'var(--text-3)' }}>
+          {t.taskStatusLabel}
+        </div>
+        <StatusRoute
+          status={status}
+          lang={lang}
+          onChange={(st) => moveTaskStatus(task.id, st)}
+        />
+      </div>
 
-          <div
-            role="group"
-            aria-label={t.prioLabel}
-            className="grid grid-cols-4 gap-1"
-          >
+      {/* 2. 紧凑属性网格（优先级 / 项目 / 截止 / 时段 / 顺延） */}
+      <div className="shrink-0 space-y-2.5 text-[13px]">
+        {/* 优先级 DIN 紧凑分段 */}
+        <div className="grid grid-cols-[56px_1fr] items-center gap-2">
+          <span className="text-[12px]" style={{ color: 'var(--text-3)' }}>
+            {t.prioLabel}
+          </span>
+          <div className="inline-flex items-center gap-1" role="group" aria-label={t.prioLabel}>
             {([1, 2, 3, 4] as Priority[]).map((p) => {
               const active = task.prio === p;
               return (
                 <button
                   key={p}
                   type="button"
-                  title={`${t.prioLabel}: ${prioMeta[p].full}`}
                   onClick={() => updateTask(task.id, { prio: p })}
-                  className="h-[28px] px-1 rounded-[7px] text-[11.5px] font-medium inline-flex items-center justify-center gap-1 ap-ease"
+                  className="ap-din h-[28px] px-2.5 rounded-[7px] text-[13px] font-semibold ap-ease"
                   style={{
-                    background: active ? PRIO_COLORS[p].soft : 'var(--bg-card-solid)',
-                    color: active ? PRIO_COLORS[p].color : 'var(--text-2)',
-                    boxShadow: active
-                      ? `inset 0 0 0 1px ${PRIO_COLORS[p].color}`
-                      : 'inset 0 0 0 1px var(--hairline-soft)',
+                    color: active ? PRIO_COLORS[p].color : 'var(--text-3)',
+                    background: active ? PRIO_COLORS[p].soft : 'transparent',
                   }}
                 >
-                  <span
-                    className="w-1.5 h-1.5 rounded-full shrink-0"
-                    style={{ background: PRIO_COLORS[p].color }}
-                  />
-                  <span className="truncate">{prioMeta[p].short}</span>
+                  P{p}
                 </button>
               );
             })}
           </div>
         </div>
 
-        {/* Row 3: Project Select + Inline Postpone Cost */}
-        <div
-          className="px-2.5 py-1.5 flex items-center gap-2"
-          style={{ borderTop: '1px solid var(--hairline-soft)' }}
-        >
-          <span
-            className={`${
-              lang === 'zh' ? 'w-[50px]' : 'w-[58px]'
-            } shrink-0 inline-flex items-center gap-1.5 text-[11.5px] font-medium select-none`}
-            style={{ color: 'var(--text-3)' }}
-          >
-            <Folder className="w-3.5 h-3.5 shrink-0" />
+        {/* 项目选择 */}
+        <div className="grid grid-cols-[56px_1fr] items-center gap-2">
+          <span className="text-[12px]" style={{ color: 'var(--text-3)' }}>
             {lang === 'zh' ? '项目' : 'Project'}
           </span>
-
-          <div className="relative flex-1 min-w-0">
-            {selectedProjColor && (
-              <span
-                className="w-2 h-2 rounded-full pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2"
-                style={{ background: selectedProjColor.dot }}
-              />
-            )}
-            <select
-              aria-label={t.projectLabel}
+          <div className="min-w-0">
+            <GlassSelect
+              ariaLabel={t.projectLabel}
               value={task.projectId}
-              onChange={(e) => updateTask(task.id, { projectId: e.target.value })}
-              className={`ap-input w-full h-[30px] rounded-[8px] text-[12px] font-medium py-0 pr-7 ${
-                selectedProjColor ? 'pl-6' : 'pl-2.5'
-              }`}
-              style={{
-                backgroundColor: 'var(--bg-card-solid)',
-                borderColor: 'var(--hairline-soft)',
-              }}
-            >
-              <option value="">{t.noProject}</option>
-              {activeProjects.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))}
-            </select>
+              onChange={(nextId) => updateTask(task.id, { projectId: nextId })}
+              options={projectOptions}
+              size="sm"
+              className="w-full"
+            />
           </div>
-
-          {task.rolls ? (
-            <span
-              title={`${t.postponeCostLabel}: ${t.rollsBadge(task.rolls)}`}
-              className="h-[30px] px-2.5 rounded-[8px] text-[11.5px] font-medium inline-flex items-center shrink-0 select-none"
-              style={{
-                background: 'var(--status-orange-soft)',
-                color: 'var(--status-orange)',
-              }}
-            >
-              {t.rollsBadge(task.rolls)}
-            </span>
-          ) : (
-            <span
-              title={`${t.postponeCostLabel}: ${t.postponeZero}`}
-              className="px-1.5 text-[11px] shrink-0 select-none"
-              style={{ color: 'var(--text-3)' }}
-            >
-              {lang === 'zh' ? '准时' : 'On track'}
-            </span>
-          )}
         </div>
 
-        {/* Row 4: Aligned Due Date + Unified Today/Tmrw Mini-Segment */}
-        <div
-          className="px-2.5 py-1.5 flex items-center gap-2"
-          style={{ borderTop: '1px solid var(--hairline-soft)' }}
-        >
-          <span
-            className={`${
-              lang === 'zh' ? 'w-[50px]' : 'w-[58px]'
-            } shrink-0 inline-flex items-center gap-1.5 text-[11.5px] font-medium select-none`}
-            style={{ color: 'var(--text-3)' }}
-          >
-            <Calendar className="w-3.5 h-3.5 shrink-0" />
+        {/* 截止日期 + 今天 | 明天 */}
+        <div className="grid grid-cols-[56px_1fr] items-center gap-2">
+          <span className="text-[12px]" style={{ color: 'var(--text-3)' }}>
             {lang === 'zh' ? '截止' : 'Due'}
           </span>
-
-          <div className="flex-1 min-w-0 flex items-center gap-1.5">
+          <div className="flex items-center gap-1.5 min-w-0">
             <input
               type="date"
               aria-label={t.dueDateLabel}
-              title={t.dueDateLabel}
               value={task.due}
               onChange={(e) => updateTask(task.id, { due: e.target.value })}
-              className="ap-input flex-1 min-w-[114px] h-[30px] rounded-[8px] text-[12px] font-medium tabular-nums py-0 px-2"
-              style={{
-                backgroundColor: 'var(--bg-card-solid)',
-                borderColor: 'var(--hairline-soft)',
-              }}
+              className="ap-input ap-din flex-1 min-w-[114px] h-[30px] rounded-[8px] text-[12.5px] font-semibold py-0 px-2"
             />
-
-            <div
-              className="h-[30px] p-[2px] rounded-[8px] inline-flex items-center shrink-0 border"
-              style={{
-                backgroundColor: 'var(--bg-card-solid)',
-                borderColor: 'var(--hairline-soft)',
-              }}
-            >
+            <div className="inline-flex items-center gap-0.5 shrink-0">
               <button
                 type="button"
                 onClick={() => updateTask(task.id, { startDate: '', due: today })}
-                className="h-[24px] px-2 rounded-[6px] text-[11.5px] font-medium ap-ease"
+                className="h-[28px] px-2 rounded-[7px] text-[12px] font-medium ap-ease"
                 style={{
-                  background: task.due === today ? 'var(--accent-soft)' : 'transparent',
+                  background: task.due === today ? 'var(--accent-soft)' : 'var(--hover)',
                   color: task.due === today ? 'var(--accent)' : 'var(--text-2)',
                 }}
               >
@@ -300,16 +207,15 @@ export function TaskDetailContent({
               <button
                 type="button"
                 onClick={() => updateTask(task.id, { startDate: '', due: tomorrow })}
-                className="h-[24px] px-2 rounded-[6px] text-[11.5px] font-medium ap-ease"
+                className="h-[28px] px-2 rounded-[7px] text-[12px] font-medium ap-ease"
                 style={{
-                  background: task.due === tomorrow ? 'var(--accent-soft)' : 'transparent',
+                  background: task.due === tomorrow ? 'var(--accent-soft)' : 'var(--hover)',
                   color: task.due === tomorrow ? 'var(--accent)' : 'var(--text-2)',
                 }}
               >
                 {lang === 'zh' ? '明天' : 'Tmrw'}
               </button>
             </div>
-
             {(task.due || task.startDate) && (
               <button
                 type="button"
@@ -322,7 +228,7 @@ export function TaskDetailContent({
                     endTime: undefined,
                   })
                 }
-                className="w-[24px] h-[30px] rounded-[7px] shrink-0 inline-flex items-center justify-center ap-ease hover:bg-[var(--bg-subtle-hover)]"
+                className="w-[24px] h-[28px] rounded-[7px] shrink-0 inline-flex items-center justify-center ap-ease hover:bg-[var(--hover)]"
                 style={{ color: 'var(--text-3)' }}
               >
                 <X className="w-3.5 h-3.5" />
@@ -331,42 +237,25 @@ export function TaskDetailContent({
           </div>
         </div>
 
-        {/* Row 5: Quiet Collapsible Start Date & Time Slot Row */}
-        <div style={{ borderTop: '1px solid var(--hairline-soft)' }}>
+        {/* 时段（可折叠） */}
+        <div className="grid grid-cols-[56px_1fr] items-start gap-2">
+          <span className="text-[12px] pt-1.5" style={{ color: 'var(--text-3)' }}>
+            {lang === 'zh' ? '时段' : 'Time'}
+          </span>
           {!showExtendedSchedule ? (
             <button
               type="button"
               onClick={() => setExpandedScheduleTaskId(task.id)}
-              className="w-full px-2.5 py-1.5 flex items-center gap-2 text-left ap-ease hover:bg-[var(--bg-subtle-hover)]"
+              className="h-[28px] px-2.5 rounded-[8px] inline-flex items-center gap-1.5 text-[12px] ap-ease hover:bg-[var(--hover)] w-fit"
+              style={{ color: 'var(--text-3)' }}
             >
-              <span
-                className={`${
-                  lang === 'zh' ? 'w-[50px]' : 'w-[58px]'
-                } shrink-0 inline-flex items-center gap-1.5 text-[11.5px] font-medium`}
-                style={{ color: 'var(--text-3)' }}
-              >
-                <Clock className="w-3.5 h-3.5 shrink-0" />
-                {lang === 'zh' ? '时段' : 'Time'}
-              </span>
-              <span className="flex-1 text-[11.5px] truncate" style={{ color: 'var(--text-3)' }}>
-                {lang === 'zh'
-                  ? '添加开始日期或具体时间段…'
-                  : 'Add start date or time slot…'}
-              </span>
-              <Plus className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--text-3)' }} />
+              <Plus className="w-3.5 h-3.5" />
+              <span>{lang === 'zh' ? '设置开始日期或时间段' : 'Add start date or time'}</span>
             </button>
           ) : (
-            <div className="px-2.5 py-1.5 space-y-1.5">
-              <div className="flex items-center gap-2">
-                <span
-                  className={`${
-                    lang === 'zh' ? 'w-[50px]' : 'w-[58px]'
-                  } shrink-0 inline-flex items-center gap-1.5 text-[11.5px] font-medium select-none`}
-                  style={{ color: 'var(--text-3)' }}
-                >
-                  <Calendar className="w-3.5 h-3.5 shrink-0 opacity-70" />
-                  {lang === 'zh' ? '开始' : 'Start'}
-                </span>
+            <div className="space-y-1.5 min-w-0">
+              <div className="flex items-center gap-1.5">
+                <Calendar className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--text-3)' }} />
                 <input
                   type="date"
                   aria-label={t.startDateLabel}
@@ -376,89 +265,87 @@ export function TaskDetailContent({
                     const nextDue = task.due || nextStart;
                     updateTask(task.id, { startDate: nextStart, due: nextDue });
                   }}
-                  className="ap-input flex-1 h-[30px] rounded-[8px] text-[12px] font-medium tabular-nums py-0 px-2"
-                  style={{
-                    backgroundColor: 'var(--bg-card-solid)',
-                    borderColor: 'var(--hairline-soft)',
-                  }}
+                  className="ap-input ap-din flex-1 h-[28px] rounded-[7px] text-[12px] py-0 px-2"
                 />
                 {!hasExtendedSchedule && (
                   <button
                     type="button"
                     title={lang === 'zh' ? '收起' : 'Collapse'}
                     onClick={() => setExpandedScheduleTaskId(null)}
-                    className="w-[24px] h-[30px] rounded-[7px] shrink-0 inline-flex items-center justify-center ap-ease hover:bg-[var(--bg-subtle-hover)]"
+                    className="w-6 h-7 rounded-[7px] inline-flex items-center justify-center hover:bg-[var(--hover)]"
                     style={{ color: 'var(--text-3)' }}
                   >
                     <ChevronUp className="w-3.5 h-3.5" />
                   </button>
                 )}
               </div>
-
-              <div className="flex items-center gap-2">
-                <span
-                  className={`${
-                    lang === 'zh' ? 'w-[50px]' : 'w-[58px]'
-                  } shrink-0 inline-flex items-center gap-1.5 text-[11.5px] font-medium select-none`}
-                  style={{ color: 'var(--text-3)' }}
-                >
-                  <Clock className="w-3.5 h-3.5 shrink-0" />
-                  {lang === 'zh' ? '时段' : 'Time'}
+              <div className="flex items-center gap-1.5">
+                <Clock className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--text-3)' }} />
+                <input
+                  type="time"
+                  aria-label={t.timeRangeLabel}
+                  value={task.startTime || ''}
+                  onChange={(e) =>
+                    updateTask(task.id, {
+                      startTime: e.target.value || undefined,
+                      due: task.due || today,
+                    })
+                  }
+                  className="ap-input ap-din flex-1 min-w-0 h-[28px] rounded-[7px] text-[12px] py-0 px-2"
+                />
+                <span className="text-[11px]" style={{ color: 'var(--text-3)' }}>
+                  –
                 </span>
-                <div className="flex-1 flex items-center gap-1.5 min-w-0">
-                  <input
-                    type="time"
-                    aria-label={t.timeRangeLabel}
-                    value={task.startTime || ''}
-                    onChange={(e) =>
-                      updateTask(task.id, {
-                        startTime: e.target.value || undefined,
-                        due: task.due || today,
-                      })
-                    }
-                    className="ap-input flex-1 min-w-0 h-[30px] rounded-[8px] text-[12px] font-medium tabular-nums py-0 px-2"
-                    style={{
-                      backgroundColor: 'var(--bg-card-solid)',
-                      borderColor: 'var(--hairline-soft)',
-                    }}
-                  />
-                  <span className="text-[11px] shrink-0" style={{ color: 'var(--text-3)' }}>
-                    –
-                  </span>
-                  <input
-                    type="time"
-                    aria-label={t.timeRangeLabel}
-                    value={task.endTime || ''}
-                    disabled={!task.startTime}
-                    onChange={(e) =>
-                      updateTask(task.id, {
-                        endTime: e.target.value || undefined,
-                      })
-                    }
-                    className="ap-input flex-1 min-w-0 h-[30px] rounded-[8px] text-[12px] font-medium tabular-nums py-0 px-2 disabled:opacity-45"
-                    style={{
-                      backgroundColor: 'var(--bg-card-solid)',
-                      borderColor: 'var(--hairline-soft)',
-                    }}
-                  />
-                </div>
+                <input
+                  type="time"
+                  aria-label={t.timeRangeLabel}
+                  value={task.endTime || ''}
+                  disabled={!task.startTime}
+                  onChange={(e) =>
+                    updateTask(task.id, {
+                      endTime: e.target.value || undefined,
+                    })
+                  }
+                  className="ap-input ap-din flex-1 min-w-0 h-[28px] rounded-[7px] text-[12px] py-0 px-2 disabled:opacity-45"
+                />
               </div>
             </div>
           )}
         </div>
+
+        {/* 顺延与结转记录 */}
+        <div className="grid grid-cols-[56px_1fr] items-center gap-2">
+          <span className="text-[12px]" style={{ color: 'var(--text-3)' }}>
+            {lang === 'zh' ? '顺延' : 'Rolls'}
+          </span>
+          <div className="flex items-center gap-2 text-[12.5px]">
+            <span
+              className="ap-din font-semibold"
+              style={{ color: task.rolls > 0 ? 'var(--status-orange)' : 'var(--text-3)' }}
+            >
+              ↻ {task.rolls || 0}
+            </span>
+            {task.carriedDate === today && !task.done && (
+              <span className="text-[11.5px]" style={{ color: 'var(--text-3)' }}>
+                {lang === 'zh' ? '由昨日结转' : 'Carried from yesterday'}
+              </span>
+            )}
+          </div>
+        </div>
       </div>
 
-      {/* 2. Unified Content + Links & Attachments Writing Canvas (Fills Remaining Height) */}
+      {/* 3. 纯净正文与附件写作区（遵循 D5：默认收起格式栏为轻量 Aa 按钮） */}
       <div
-        className="flex-1 min-h-[220px] flex flex-col rounded-[11px] border overflow-hidden ap-ease border-[var(--hairline)] shadow-[inset_0_1px_0_var(--glass-specular)] focus-within:border-[var(--accent)] focus-within:shadow-[0_0_0_3px_var(--accent-soft)]"
-        style={{
-          background: 'var(--bg-card-solid)',
-        }}
+        className="flex-1 min-h-[180px] flex flex-col pt-3 mt-1"
+        style={{ borderTop: '0.5px solid var(--line)' }}
       >
         <RichTextEditor
           key={task.id}
           variant="plain"
           showToolbar
+          toolbarCollapsible
+          toolbarOpen={toolbarOpen}
+          onToolbarOpenChange={handleToolbarOpenChange}
           fillHeight
           debounceMs={150}
           value={editorContent}
@@ -469,7 +356,7 @@ export function TaskDetailContent({
           minHeight={120}
           dropPriority={10}
           onAddAttachment={(att) => addAttachment('task', task.id, att)}
-          className="px-3 pt-2 pb-2"
+          className="px-0.5"
         />
 
         <AttachmentPanel
@@ -480,7 +367,6 @@ export function TaskDetailContent({
         />
       </div>
 
-      {/* 3. Quiet Compact Delete Action */}
       {showDeleteButton && (
         <div className="shrink-0 flex items-center justify-end">
           <button
@@ -521,12 +407,16 @@ interface TaskInspectorProps {
   overlay?: boolean;
 }
 
+/**
+ * 看板 / 日程 / 项目共用的任务悬浮玻璃详情抽屉（删除动作收入右上角更多菜单，底部放顺延与完成胶囊）。
+ */
 export function TaskInspector({ task, overlay = false }: TaskInspectorProps) {
   const {
     lang,
     openInspector,
     toggleTask,
     postponeTask,
+    deleteTask,
     addAttachment,
     pushToast,
   } = useWorkbenchStore(
@@ -535,70 +425,128 @@ export function TaskInspector({ task, overlay = false }: TaskInspectorProps) {
       openInspector: s.openInspector,
       toggleTask: s.toggleTask,
       postponeTask: s.postponeTask,
+      deleteTask: s.deleteTask,
       addAttachment: s.addAttachment,
       pushToast: s.pushToast,
     })),
   );
 
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const t = getDict(lang);
 
   if (!task) return null;
 
-  const status: TaskStatus = task.status || (task.done ? 'done' : 'todo');
-  const stStyle = STATUS_COLORS[status];
+  const displayTitle = getTaskDisplayTitle(task, lang);
 
   return (
-    <InspectorDrawer
-      title={t.inspector}
-      overlay={overlay}
-      onPaste={(e) => {
-        if (e.defaultPrevented) return;
-        interceptSmartPaste(
-          e,
-          (att) => addAttachment('task', task.id, att),
-          pushToast,
-          t.attAdded,
-          t.attLargeWarn,
-        );
-      }}
-      badge={
-        <span
-          className="ap-pill"
-          style={{
-            background: stStyle.soft,
-            color: stStyle.color,
-          }}
-        >
-          <span
-            className="w-1.5 h-1.5 rounded-full"
-            style={{ background: stStyle.dot }}
-          />
-          {taskStatusLabel(status, lang)}
-        </span>
-      }
-      onClose={() => openInspector(null)}
-      footer={
-        <>
-          {!task.done && (
+    <>
+      <InspectorDrawer
+        title={displayTitle}
+        overlay={overlay}
+        onPaste={(e) => {
+          if (e.defaultPrevented) return;
+          interceptSmartPaste(
+            e,
+            (att) => addAttachment('task', task.id, att),
+            pushToast,
+            t.attAdded,
+            t.attLargeWarn,
+          );
+        }}
+        badge={
+          <div className="relative">
             <button
               type="button"
-              onClick={() => postponeTask(task.id)}
-              className="ap-btn flex-1"
+              onClick={() => setMoreOpen((v) => !v)}
+              title={lang === 'zh' ? '更多操作' : 'More'}
+              className="w-7 h-7 rounded-[8px] inline-flex items-center justify-center ap-ease hover:bg-[var(--hover)]"
+              style={{ color: 'var(--text-3)' }}
             >
-              {t.postponeTomorrow}
+              <MoreHorizontal className="w-4 h-4" />
             </button>
-          )}
-          <button
-            type="button"
-            onClick={() => toggleTask(task.id)}
-            className="ap-btn ap-btn-primary flex-1"
+            {moreOpen && (
+              <div
+                className="ap-lg ap-lg-thick absolute right-0 top-8 z-40 min-w-[120px] rounded-[12px] p-1"
+                onMouseLeave={() => setMoreOpen(false)}
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMoreOpen(false);
+                    setConfirmDelete(true);
+                  }}
+                  className="w-full h-[32px] px-2.5 rounded-[8px] text-[12.5px] flex items-center gap-2 hover:bg-[var(--status-red-soft)]"
+                  style={{ color: 'var(--status-red)' }}
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  {t.delete}
+                </button>
+              </div>
+            )}
+          </div>
+        }
+        onClose={() => openInspector(null)}
+        footer={
+          <div className="w-full flex items-center justify-end gap-2">
+            {!task.done && (
+              <button
+                type="button"
+                onClick={() => postponeTask(task.id)}
+                className="h-[34px] px-3.5 rounded-full text-[13px] font-medium inline-flex items-center gap-1.5 ap-ease hover:bg-[var(--hover)]"
+                style={{ color: 'var(--text-2)' }}
+              >
+                <FastForward className="w-3.5 h-3.5" />
+                {t.postponeTomorrow}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => toggleTask(task.id)}
+              className="ap-btn ap-btn-primary h-[34px] px-4 rounded-full"
+            >
+              {task.done ? t.markUndone : t.markDone}
+            </button>
+          </div>
+        }
+      >
+        <div className="flex items-start gap-2.5 pb-1">
+          <div className="pt-1 shrink-0">
+            <CircularCheck
+              checked={task.done}
+              prio={task.prio}
+              onChange={() => toggleTask(task.id)}
+              ariaLabel={t.markDone}
+            />
+          </div>
+          <h2
+            className="text-[18px] font-semibold leading-[1.35] tracking-[-0.01em] break-words flex-1"
+            style={{ color: 'var(--text-1)' }}
           >
-            {task.done ? t.markUndone : t.markDone}
-          </button>
-        </>
-      }
-    >
-      <TaskDetailContent task={task} />
-    </InspectorDrawer>
+            {displayTitle}
+          </h2>
+        </div>
+        <TaskDetailContent task={task} showDeleteButton={false} />
+      </InspectorDrawer>
+
+      <ConfirmDialog
+        open={confirmDelete}
+        title={t.delete}
+        body={
+          lang === 'zh'
+            ? `确定删除任务「${displayTitle}」？`
+            : `Delete task "${displayTitle}"?`
+        }
+        confirmLabel={t.delete}
+        cancelLabel={t.cancel}
+        danger
+        onConfirm={() => {
+          deleteTask(task.id);
+          setConfirmDelete(false);
+          openInspector(null);
+        }}
+        onCancel={() => setConfirmDelete(false)}
+      />
+    </>
   );
 }

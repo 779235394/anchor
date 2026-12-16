@@ -123,10 +123,10 @@ function buildDemoWorkspace(lang: Lang): WorkspaceData {
     },
     {
       id: 'demo_t5',
-      title: zh ? '上线 Porcelain & Obsidian 五级玻璃视觉体系' : 'Ship Porcelain & Obsidian 5-layer glass tokens',
+      title: zh ? '上线深海 · 液态玻璃四级玻璃视觉体系' : 'Ship Deep Sea · Liquid Glass 4-tier glass tokens',
       note: zh
-        ? '上线 Porcelain & Obsidian 五级玻璃视觉体系\n\n- [x] L0 极光冷雾画布与 4 档强调色联动\n- [x] 全部 9 视图吸顶毛玻璃与悬浮 L3 抽屉'
-        : 'Ship Porcelain & Obsidian 5-layer glass tokens\n\n- [x] L0 Aurora canvas with 4 system accents\n- [x] Sticky frosted headers across all 9 views',
+        ? '上线深海 · 液态玻璃四级玻璃视觉体系\n\n- [x] G0–G3 液态玻璃材质分级与黄铜领衔 5 档强调色\n- [x] 海图白/深海石墨等深线画布与常驻右侧 G3 详情面板'
+        : 'Ship Deep Sea · Liquid Glass 4-tier glass tokens\n\n- [x] G0–G3 Liquid Glass hierarchy with 5 accents led by Brass\n- [x] Chart White / Deep Sea Graphite contour canvas & persistent G3 inspector',
       prio: 2 as const,
       status: 'done' as const,
       startDate: shiftDate(today, -3),
@@ -219,8 +219,8 @@ function buildDemoWorkspace(lang: Lang): WorkspaceData {
       id: 'demo_s1',
       title: '',
       content: zh
-        ? '15:30 评审要点\n- [x] 核对白瓷/曜石高光边框\n- [ ] 确认 Windows 安装器图标清晰度'
-        : '15:30 Review Points\n- [x] Verify Porcelain/Obsidian specular rim\n- [ ] Check Windows installer icon',
+        ? '15:30 评审要点\n- [x] 核对海图白/深海石墨液态玻璃边光\n- [ ] 确认 Windows 安装器图标清晰度'
+        : '15:30 Review Points\n- [x] Verify Chart White / Deep Sea Liquid Glass rim\n- [ ] Check Windows installer icon',
       color: 'yellow' as const,
       pinned: true,
       autoOpen: true,
@@ -291,24 +291,23 @@ function buildDemoDocs(lang: Lang): DemoDocsStore {
         Review: now - 10_800_000,
       },
       files: {
-        'Design/Porcelain-Obsidian-Spec.md': {
+        'Design/Deep-Sea-Liquid-Glass.md': {
           updatedAt: now - 1800_000,
-          content: `# Porcelain & Obsidian Glass Spec
+          content: `# Deep Sea · Liquid Glass Design Spec
 
-Anchor uses a five-layer elevation grammar across macOS and Windows with 100% visual parity.
+Anchor uses a four-tier Liquid Glass hierarchy paired with Chart White & Deep Sea Graphite bathymetric contours across macOS and Windows.
 
-## Five Elevation Layers
+## Four Glass Tiers (G0–G3)
 
-- **L0 Aurora Mist Canvas**: Subtle accent-linked radial atmosphere behind the floating workspace shell.
-- **L1 Frosted Structure**: Sidebar, Kanban columns, and docs tree with \`blur(22px)\`.
-- **L2 Porcelain / Obsidian Cards**: High-contrast opaque surfaces with \`1px\` top specular highlights.
-- **L3 Floating Drawers**: Non-disruptive task inspector overlays and bubble toolbars.
-- **L4 System Islands**: Global Quick Capture (\`⌥ Space\`) and multi-window desktop stickies.
+- **G0 Contour Canvas**: Deep Sea Graphite (\`#12181C\`) / Chart White (\`#E9F0F1\`) with subtle bathymetric contour rings.
+- **G1 Floating Sidebar**: Translucent Liquid Glass navigation rail with native window vibrancy and today's anchor gauge dial.
+- **G2 Controls & Lens**: Compact segmented pills, lens switches, and interactive badges with crisp specular rim highlights.
+- **G3 Thick Glass**: Persistent right inspector, floating drawers, menus, and global capture islands (\`⌥ Space\`).
 
 ## Verification Checklist
 
-- [x] Dual theme parity (Porcelain Light & Obsidian Dark)
-- [x] Four live system accents (Blue, Indigo, Teal, Graphite)
+- [x] Dual theme parity (Chart White Light & Deep Sea Graphite Dark)
+- [x] Five system accents led by Brass (Brass / Blue / Chart / Green / Graphite)
 - [x] Portable relative attachment paths inside \`docs/\`
 - [ ] Export this document as crisp A4 vector PDF
 `,
@@ -338,7 +337,7 @@ Every task, project, note, and sticky lives in plain UTF-8 JSON alongside real \
           content: `# Weekly Review · 2026-W48
 
 ## Highlights
-- Completed 100% of Porcelain & Obsidian Glass UI tokens across 9 views.
+- Completed 100% of Deep Sea · Liquid Glass UI tokens across 9 views.
 - Shipped QR mobile companion with encrypted tunnel and live SSE updates.
 `,
         },
@@ -353,24 +352,23 @@ Every task, project, note, and sticky lives in plain UTF-8 JSON alongside real \
       '复盘归档': now - 10_800_000,
     },
     files: {
-      '产品设计/白瓷与曜石视觉规范.md': {
+      '产品设计/深海与液态玻璃规范.md': {
         updatedAt: now - 1800_000,
-        content: `# 白瓷与曜石玻璃视觉规范（v1.0）
+        content: `# 深海 · 液态玻璃视觉规范（v1.5）
 
-Anchor 在 macOS 与 Windows 上采用完全一致的五级玻璃景深与 1px 顶部镜面高光体系，保证长时间深度专注下的高信噪比。
+Anchor 在 macOS 与 Windows 上采用统一的「深海 · 液态玻璃」四级材质分层（G0–G3）与等深线海图画布，保证长时间专注下的高信噪比与通透层次。
 
-## 五级景深层级
+## 四级液态玻璃层级
 
-- **L0 极光冷雾画布**：随 4 档强调色柔和呼吸的底板氛围。
-- **L1 磨砂结构层**：侧边导航栏、看板列与知识库目录树，应用 \`blur(22px)\` 磨砂玻璃。
-- **L2 瓷质 / 曜石卡片层**：高对比聚焦卡片，顶部 1px 镜面内高光，滚动 60fps 丝滑无负担。
-- **L3 悬浮交互层**：任务详情悬浮抽屉、划词气泡工具条，点击即出、不挤压网格。
-- **L4 系统悬浮岛**：\`⌥ Space\` 跨全屏快捷速记与多开 6 色置顶桌面便签。
+- **G0 深海等深线画布**：海图白（\`#E9F0F1\`）与深海石墨（\`#12181C\`）底板叠加低饱和等深线纹理。
+- **G1 悬浮侧栏玻璃**：配合原生窗口材质（macOS Vibrancy / Windows Acrylic）的悬浮导航侧栏与今日锚点刻度表盘。
+- **G2 控件透镜玻璃**：分段切换胶囊、交互镜头与轻量操作条，清晰顶边高光与零视觉负担。
+- **G3 厚玻璃面板层**：右侧常驻任务详情面板、悬浮菜单、\`⌥ Space\` 快捷速记与多开置顶便签。
 
 ## 阅读态交互验收（试试直接勾选）
 
-- [x] 白瓷浅色与曜石深色双态一致
-- [x] 4 档强调色全站实时联动（苹果蓝 / 静谧靛 / 深海青 / 冷石墨）
+- [x] 海图白浅色与深海石墨深色双态一致
+- [x] 黄铜领衔 5 档强调色全站实时联动（黄铜 / 湛蓝 / 海图青 / 翠绿 / 石墨）
 - [x] 图片采用便携相对路径归档，脱离 Anchor 用 VS Code 依然可读
 - [ ] 一键导出标准 A4 矢量 PDF（支持文字选中与精准分页）
 `,
@@ -401,7 +399,7 @@ Anchor 在 macOS 与 Windows 上采用完全一致的五级玻璃景深与 1px �
         content: `# 2026-W48 个人复盘报告
 
 ## 本周核心交付
-- 落地 Porcelain & Obsidian Glass 全端 UI 换代（9 大视图 + 移动端 5 Tab）。
+- 落地深海 · 液态玻璃全端 UI 换代（9 大视图 + 移动端 5 Tab）。
 - 打通手机 4G/5G 扫码直连与知识库阅读态勾选清单回写。
 `,
       },
@@ -422,7 +420,7 @@ function ensureDemoState(defaultConfig: AppConfig): void {
     memConfig = {
       ...defaultConfig,
       theme: initial.theme,
-      accent: initial.accent,
+      uiAccent: initial.uiAccent,
       lang: initial.lang,
       localDataDir: '~/Documents/Anchor',
       dataDir: '~/Documents/Anchor',
@@ -471,7 +469,7 @@ export function saveDemoWorkspace(data: WorkspaceData): void {
 }
 
 export function getDemoFlagshipDocPath(lang: Lang): string {
-  return lang === 'en' ? 'Design/Porcelain-Obsidian-Spec.md' : '产品设计/白瓷与曜石视觉规范.md';
+  return lang === 'en' ? 'Design/Deep-Sea-Liquid-Glass.md' : '产品设计/深海与液态玻璃规范.md';
 }
 
 export function demoDocsList(defaultConfig: AppConfig): DocEntry[] {

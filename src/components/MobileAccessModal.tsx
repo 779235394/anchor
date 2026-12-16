@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import QRCode from 'qrcode';
 import { useShallow } from 'zustand/react/shallow';
 import {
@@ -17,6 +18,7 @@ import { getDict } from '@/i18n';
 import { isTauriRuntime } from '@/services/storage';
 import { useWorkbenchStore } from '@/store/workbenchStore';
 import { useDialogA11y } from '@/hooks/useDialogA11y';
+import { GlassSelect } from '@/components/GlassSelect';
 
 /**
  * 独立隔离的配对码倒计时徽章子组件：仅自身每秒刷新倒计时文案，避免整棵扫码弹窗与 SVG 二维码每秒重绘。
@@ -51,7 +53,7 @@ function PairingCountdownBadge({
 
   return (
     <div
-      className="inline-flex items-center gap-1.5 text-[12px] font-medium px-2.5 py-1 rounded-full whitespace-nowrap"
+      className="inline-flex items-center gap-1.5 text-[12px] font-medium px-2.5 py-1 rounded-full whitespace-nowrap ap-din"
       style={{
         background: 'var(--accent-soft)',
         color: 'var(--accent)',
@@ -271,7 +273,7 @@ export function MobileAccessModal() {
 
   const statusTone = resolveMobileStatusTone(running, tunnel?.state, t);
 
-  return (
+  return createPortal(
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-4"
       style={{ background: 'var(--backdrop-mask)' }}
@@ -280,7 +282,8 @@ export function MobileAccessModal() {
       <div
         role="dialog"
         aria-modal="true"
-        className="w-full max-w-[560px] max-h-[88vh] rounded-[16px] flex flex-col overflow-hidden ap-glass-modal"
+        className="w-full max-w-[560px] max-h-[88vh] rounded-[18px] flex flex-col overflow-hidden ap-lg ap-lg-thick"
+        style={{ boxShadow: 'var(--shadow-modal)' }}
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
@@ -562,7 +565,7 @@ export function MobileAccessModal() {
                       >
                         {s.deviceName}
                       </div>
-                      <div className="text-[11px]" style={{ color: 'var(--text-3)' }}>
+                      <div className="text-[11px] ap-din" style={{ color: 'var(--text-3)' }}>
                         {s.clientIp} · {formatRelativeTime(s.lastSeenAt, lang)}
                       </div>
                     </div>
@@ -592,17 +595,20 @@ export function MobileAccessModal() {
               <span className="text-[12.5px] font-medium whitespace-nowrap" style={{ color: 'var(--text-2)' }}>
                 {t.mobileAutoStopLabel}
               </span>
-              <select
-                value={autoStopMinutes}
+              <GlassSelect
+                value={String(autoStopMinutes)}
                 disabled={!desktop}
-                onChange={(e) => void handleAutoStopChange(Number(e.target.value))}
-                className="ap-input text-[12.5px] py-1.5 pl-3 pr-8 w-auto"
-              >
-                <option value={30}>{t.mobileAutoStop30}</option>
-                <option value={120}>{t.mobileAutoStop120}</option>
-                <option value={480}>{t.mobileAutoStop480}</option>
-                <option value={0}>{t.mobileAutoStopNever}</option>
-              </select>
+                onChange={(nextVal) => void handleAutoStopChange(Number(nextVal))}
+                ariaLabel={t.mobileAutoStopLabel}
+                size="sm"
+                menuMinWidth={160}
+                options={[
+                  { value: '30', label: t.mobileAutoStop30 },
+                  { value: '120', label: t.mobileAutoStop120 },
+                  { value: '480', label: t.mobileAutoStop480 },
+                  { value: '0', label: t.mobileAutoStopNever },
+                ]}
+              />
             </div>
 
             {running && (
@@ -623,6 +629,7 @@ export function MobileAccessModal() {
           </div>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

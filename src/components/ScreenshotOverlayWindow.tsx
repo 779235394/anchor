@@ -698,10 +698,18 @@ export const ScreenshotOverlayWindow: React.FC = () => {
     let unlistenDownload: (() => void) | null = null;
     let unlistenPackChanged: (() => void) | null = null;
 
+    const syncOverlayTheme = (theme: 'system' | 'light' | 'dark', uiAccent?: string) => {
+      const root = document.documentElement;
+      const mq = window.matchMedia('(prefers-color-scheme: dark)');
+      root.dataset.theme = theme === 'system' ? (mq.matches ? 'dark' : 'light') : theme;
+      if (uiAccent) root.dataset.accent = uiAccent;
+    };
+
     storageApi.getAppConfig().then((cfg) => {
       if (!disposed) {
         setLang(cfg.lang);
         setPreferredTargetLang(cfg.screenshotTranslateTargetLang || 'auto');
+        syncOverlayTheme(cfg.theme, cfg.uiAccent);
       }
     });
 
@@ -735,6 +743,7 @@ export const ScreenshotOverlayWindow: React.FC = () => {
     clipboardApi.onPrefsChanged((p) => {
       if (!disposed) {
         setLang(p.lang);
+        syncOverlayTheme(p.theme, p.uiAccent);
         if (p.screenshotTranslateTargetLang !== undefined) {
           setPreferredTargetLang(p.screenshotTranslateTargetLang || 'auto');
         }
@@ -2025,8 +2034,8 @@ export const ScreenshotOverlayWindow: React.FC = () => {
               background: 'rgba(15, 23, 42, 0.86)',
             }}
           >
-            {winTitle && <span className="font-sans font-medium text-sky-300">{winTitle}</span>}
-            <span>
+            {winTitle && <span className="font-sans font-medium" style={{ color: 'var(--accent)' }}>{winTitle}</span>}
+            <span className="ap-din">
               {Math.round(activeRect.width * scaleFactor)} ×{' '}
               {Math.round(activeRect.height * scaleFactor)}
             </span>
@@ -2037,19 +2046,20 @@ export const ScreenshotOverlayWindow: React.FC = () => {
       {/* 8x Pixel Magnifier + Color Hex Pick (`C`) */}
       {showMagnifier && cursorPos.x >= 0 && (
         <div
-          className="pointer-events-none fixed z-40 rounded-xl overflow-hidden border border-white/25 shadow-2xl"
+          className="pointer-events-none fixed z-40 rounded-[14px] overflow-hidden ap-lg ap-lg-thick"
           style={{
             left: 0,
             top: 0,
             transform: `translate3d(${Math.round(Math.max(8, magLeft))}px, ${Math.round(Math.max(8, magTop))}px, 0)`,
             willChange: 'transform',
             width: 126,
-            background: 'rgba(15, 23, 42, 0.90)',
-            color: '#f8fafc',
+            background: 'rgba(14, 20, 24, 0.90)',
+            color: '#EFF4F7',
+            boxShadow: 'var(--shadow-modal)',
           }}
         >
           <canvas ref={magnifierRef} width={120} height={120} className="block m-[3px] rounded-lg" />
-          <div className="px-2 pb-1.5 pt-0.5 text-[10.5px] font-mono leading-tight space-y-0.5">
+          <div className="px-2 pb-1.5 pt-0.5 text-[10.5px] ap-din leading-tight space-y-0.5">
             <div className="flex items-center justify-between opacity-80">
               <span>
                 {Math.round(cursorPos.x)}, {Math.round(cursorPos.y)}
@@ -2062,7 +2072,7 @@ export const ScreenshotOverlayWindow: React.FC = () => {
               />
               <span>{cursorHex}</span>
             </div>
-            <div className="text-[10px] text-blue-300 opacity-90">
+            <div className="text-[10px] opacity-90" style={{ color: 'var(--accent)' }}>
               {hoveredWindow && !selection
                 ? isEn
                   ? 'Click window · Drag · C'
@@ -2286,8 +2296,8 @@ export const ScreenshotOverlayWindow: React.FC = () => {
           }`}
           style={{ left: toolbarPlacement.x, top: toolbarPlacement.y }}
         >
-          {/* Main Toolbar */}
-          <div className="flex items-center gap-1 px-2 py-1.5 rounded-xl bg-slate-900/92 text-slate-100 border border-white/15 shadow-2xl backdrop-blur-xl">
+          {/* Main Toolbar（G3 液态玻璃胶囊 + 强调色激活态） */}
+          <div className="flex items-center gap-1 px-2.5 py-1.5 rounded-full ap-lg ap-lg-thick text-[var(--text-1)]" style={{ boxShadow: 'var(--shadow-modal)' }}>
             {(
               [
                 { key: 'rect', icon: Square, label: isEn ? 'Rectangle' : '矩形' },
@@ -2306,10 +2316,10 @@ export const ScreenshotOverlayWindow: React.FC = () => {
                     commitTextDraft();
                     setTool((cur) => (cur === key ? 'select' : key));
                   }}
-                  className="p-1.5 rounded-lg transition-colors cursor-pointer"
+                  className="p-1.5 rounded-full transition-colors cursor-pointer"
                   style={{
-                    background: active ? '#2563EB' : 'transparent',
-                    color: active ? '#ffffff' : '#e2e8f0',
+                    background: active ? 'var(--accent)' : 'transparent',
+                    color: active ? 'var(--accent-ink)' : 'var(--text-1)',
                   }}
                 >
                   <Icon className="w-4 h-4" />
@@ -2317,7 +2327,7 @@ export const ScreenshotOverlayWindow: React.FC = () => {
               );
             })}
 
-            <div className="w-px h-5 bg-white/15 mx-0.5" />
+            <div className="w-px h-5 mx-0.5" style={{ background: 'var(--hairline)' }} />
 
             {/* OCR Text Extract */}
             <button
@@ -2332,10 +2342,10 @@ export const ScreenshotOverlayWindow: React.FC = () => {
                   void handleActivateOcr();
                 }
               }}
-              className="px-2 py-1 rounded-lg text-xs font-medium flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50"
+              className="px-2.5 py-1 rounded-full text-xs font-medium flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50"
               style={{
-                background: tool === 'ocr' ? '#2563EB' : 'transparent',
-                color: tool === 'ocr' ? '#ffffff' : '#e2e8f0',
+                background: tool === 'ocr' ? 'var(--accent)' : 'transparent',
+                color: tool === 'ocr' ? 'var(--accent-ink)' : 'var(--text-1)',
               }}
             >
               {ocrLoading && tool === 'ocr' ? (
@@ -2360,11 +2370,11 @@ export const ScreenshotOverlayWindow: React.FC = () => {
                   void handleActivateTranslate();
                 }
               }}
-              className="px-2 py-1 rounded-lg text-xs font-medium flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50"
+              className="px-2.5 py-1 rounded-full text-xs font-medium flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50"
               style={{
                 background:
-                  tool === 'translate' || translationActive ? '#2563EB' : 'transparent',
-                color: tool === 'translate' || translationActive ? '#ffffff' : '#e2e8f0',
+                  tool === 'translate' || translationActive ? 'var(--accent)' : 'transparent',
+                color: tool === 'translate' || translationActive ? 'var(--accent-ink)' : 'var(--text-1)',
               }}
             >
               {(ocrLoading || translateLoading) && tool === 'translate' ? (
@@ -2410,7 +2420,8 @@ export const ScreenshotOverlayWindow: React.FC = () => {
               title={isEn ? 'Pin to Screen & Copy' : '屏幕贴图（置顶对照并同步入剪贴板）'}
               disabled={busy}
               onClick={() => void handlePinScreenshot()}
-              className="px-2 py-1 rounded-lg hover:bg-blue-500/25 text-blue-300 text-xs font-medium flex items-center gap-1 cursor-pointer"
+              className="px-2 py-1 rounded-full hover:bg-[var(--accent-soft)] text-xs font-medium flex items-center gap-1 cursor-pointer"
+              style={{ color: 'var(--accent)' }}
             >
               <Pin className="w-3.5 h-3.5" />
               <span>{isEn ? 'Pin' : '贴图'}</span>
@@ -2421,7 +2432,7 @@ export const ScreenshotOverlayWindow: React.FC = () => {
               title={isEn ? 'Save PNG' : '另存为 PNG'}
               disabled={busy}
               onClick={() => void handleSaveFile()}
-              className="p-1.5 rounded-lg hover:bg-white/12 transition-colors cursor-pointer"
+              className="p-1.5 rounded-full hover:bg-[var(--bg-subtle-hover)] transition-colors cursor-pointer"
             >
               <Download className="w-4 h-4" />
             </button>
@@ -2430,7 +2441,8 @@ export const ScreenshotOverlayWindow: React.FC = () => {
               type="button"
               title={isEn ? 'Cancel (Esc)' : '取消 (Esc)'}
               onClick={() => void handleCancel()}
-              className="p-1.5 rounded-lg hover:bg-rose-500/25 text-rose-300 transition-colors cursor-pointer"
+              className="p-1.5 rounded-full hover:bg-[var(--status-red-soft)] transition-colors cursor-pointer"
+              style={{ color: 'var(--status-red)' }}
             >
               <X className="w-4 h-4" />
             </button>
@@ -2440,16 +2452,17 @@ export const ScreenshotOverlayWindow: React.FC = () => {
               title={isEn ? 'Copy to Clipboard (Enter)' : '完成并复制 (Enter)'}
               disabled={busy}
               onClick={() => void handleCompleteCopy()}
-              className="px-2.5 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-white text-xs font-semibold flex items-center gap-1 cursor-pointer ml-0.5"
+              className="px-3 py-1 rounded-full text-xs font-semibold flex items-center gap-1 cursor-pointer ml-0.5 hover:opacity-90"
+              style={{ background: 'var(--accent)', color: 'var(--accent-ink)' }}
             >
               <Check className="w-3.5 h-3.5" />
               <span>{isEn ? 'Done' : '完成'}</span>
             </button>
           </div>
 
-          {/* Secondary Style Bar (7 Colors + 3 Stroke/Brush Sizes) */}
+          {/* Secondary Style Bar (7 Colors + 3 Stroke/Brush Sizes，G3 玻璃胶囊) */}
           {showStyleBar && (
-            <div className="flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-slate-900/90 text-slate-100 border border-white/15 shadow-xl backdrop-blur-xl text-xs">
+            <div className="flex items-center gap-2 px-3 py-1.5 rounded-full ap-lg ap-lg-thick text-[var(--text-1)] text-xs" style={{ boxShadow: 'var(--shadow-float)' }}>
               <div className="flex items-center gap-1">
                 {(
                   [
@@ -2465,12 +2478,13 @@ export const ScreenshotOverlayWindow: React.FC = () => {
                     onClick={() => setStrokeSize(s.k)}
                     className="w-6 h-6 rounded-md flex items-center justify-center cursor-pointer"
                     style={{
-                      background: strokeSize === s.k ? 'rgba(59,130,246,0.38)' : 'transparent',
+                      background: strokeSize === s.k ? 'var(--accent-soft)' : 'transparent',
+                      color: strokeSize === s.k ? 'var(--accent)' : 'var(--text-1)',
                     }}
                   >
                     <span
-                      className="rounded-full bg-white"
-                      style={{ width: s.dot, height: s.dot }}
+                      className="rounded-full"
+                      style={{ width: s.dot, height: s.dot, background: 'currentColor' }}
                     />
                   </button>
                 ))}
@@ -2478,7 +2492,7 @@ export const ScreenshotOverlayWindow: React.FC = () => {
 
               {tool !== 'mosaic' && (
                 <>
-                  <div className="w-px h-4 bg-white/15" />
+                  <div className="w-px h-4" style={{ background: 'var(--hairline)' }} />
                   <div className="flex items-center gap-1.5">
                     {ANNOTATION_COLORS.map((hex) => (
                       <button
@@ -2490,8 +2504,8 @@ export const ScreenshotOverlayWindow: React.FC = () => {
                           background: hex,
                           border:
                             color === hex
-                              ? '2px solid #38bdf8'
-                              : '1.5px solid rgba(255,255,255,0.45)',
+                              ? '2px solid var(--accent)'
+                              : '1.5px solid var(--hairline)',
                           transform: color === hex ? 'scale(1.18)' : 'scale(1)',
                         }}
                       />
@@ -2502,29 +2516,37 @@ export const ScreenshotOverlayWindow: React.FC = () => {
             </div>
           )}
 
-          {/* Secondary OCR Bar */}
+          {/* Secondary OCR Bar（G3 玻璃胶囊） */}
           {tool === 'ocr' && (
-            <div className="flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-slate-900/92 text-slate-100 border border-white/15 shadow-xl backdrop-blur-xl text-xs">
+            <div
+              className="flex items-center gap-2 px-3 py-1.5 rounded-full ap-lg ap-lg-thick text-xs"
+              style={{ color: 'var(--text-1)', boxShadow: 'var(--shadow-float)' }}
+            >
               {ocrLoading ? (
-                <span className="flex items-center gap-1.5 text-sky-300">
+                <span className="flex items-center gap-1.5" style={{ color: 'var(--accent)' }}>
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
                   {isEn ? 'Extracting text locally...' : '正在本地识别文字...'}
                 </span>
               ) : (
                 <>
-                  <span className="text-slate-300">
+                  <span style={{ color: 'var(--text-2)' }}>
                     {isEn
                       ? `${ocrResult?.lines.length ?? 0} lines · Drag on image to select`
                       : `已识别 ${ocrResult?.lines.length ?? 0} 行 · 可在图上直接划选`}
                   </span>
                   {!isMac && (
                     <>
-                      <div className="w-px h-4 bg-white/15" />
+                      <div className="w-px h-4" style={{ background: 'var(--hairline)' }} />
                       <select
                         aria-label={isEn ? 'OCR language' : '识别语种'}
                         value={ocrPreferredLang}
                         onChange={(e) => void handleChangeWindowsOcrLang(e.target.value)}
-                        className="bg-slate-800/95 text-slate-100 border border-white/15 rounded-md px-1.5 py-0.5 text-xs outline-none cursor-pointer"
+                        className="rounded-md px-1.5 py-0.5 text-xs outline-none cursor-pointer"
+                        style={{
+                          background: 'var(--field)',
+                          color: 'var(--text-1)',
+                          border: '0.5px solid var(--hairline)',
+                        }}
                       >
                         <option value="auto">{isEn ? 'Auto' : '自动'}</option>
                         {TRANSLATION_LANGUAGES.map((item) => (
@@ -2535,11 +2557,12 @@ export const ScreenshotOverlayWindow: React.FC = () => {
                       </select>
                     </>
                   )}
-                  <div className="w-px h-4 bg-white/15" />
+                  <div className="w-px h-4" style={{ background: 'var(--hairline)' }} />
                   <button
                     type="button"
                     onClick={() => void handleCopyActiveText(true)}
-                    className="px-2 py-0.5 rounded-md bg-blue-600 hover:bg-blue-500 text-white font-medium flex items-center gap-1 cursor-pointer"
+                    className="px-2.5 py-0.5 rounded-full font-medium flex items-center gap-1 cursor-pointer hover:opacity-90"
+                    style={{ background: 'var(--accent)', color: 'var(--accent-ink)' }}
                   >
                     <Copy className="w-3 h-3" />
                     <span>{isEn ? `Copy (${copyKeyHint})` : `复制 (${copyKeyHint})`}</span>
@@ -2547,7 +2570,8 @@ export const ScreenshotOverlayWindow: React.FC = () => {
                   <button
                     type="button"
                     onClick={() => void handleActivateTranslate()}
-                    className="px-2 py-0.5 rounded-md hover:bg-white/12 text-sky-300 flex items-center gap-1 cursor-pointer"
+                    className="px-2 py-0.5 rounded-full hover:bg-[var(--accent-soft)] flex items-center gap-1 cursor-pointer"
+                    style={{ color: 'var(--accent)' }}
                   >
                     <Languages className="w-3 h-3" />
                     <span>{isEn ? 'Translate' : '翻译'}</span>
@@ -2558,7 +2582,11 @@ export const ScreenshotOverlayWindow: React.FC = () => {
                       onClick={() =>
                         void screenshotOcrApi.openOsLanguageSettings('windows_language', true)
                       }
-                      className="px-2 py-0.5 rounded-md bg-amber-500/20 text-amber-300 hover:bg-amber-500/30 flex items-center gap-1 cursor-pointer"
+                      className="px-2 py-0.5 rounded-full flex items-center gap-1 cursor-pointer"
+                      style={{
+                        background: 'var(--status-orange-soft)',
+                        color: 'var(--status-orange)',
+                      }}
                     >
                       <Settings className="w-3 h-3" />
                       <span>{isEn ? 'Install OCR Pack' : '安装系统 OCR 语言包'}</span>
@@ -2569,20 +2597,17 @@ export const ScreenshotOverlayWindow: React.FC = () => {
             </div>
           )}
 
-          {/* Secondary Translation Control Bar */}
+          {/* Secondary Translation Control Bar（G3 玻璃胶囊与卡片） */}
           {tool === 'translate' && (
             <div className="flex flex-col items-end gap-1.5">
-              <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-900/92 text-slate-100 border border-white/15 shadow-xl backdrop-blur-xl text-xs">
+              <div
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-full ap-lg ap-lg-thick text-xs"
+                style={{ color: 'var(--text-1)', boxShadow: 'var(--shadow-float)' }}
+              >
                 {ocrLoading || translateLoading ? (
-                  <span className="flex items-center gap-1.5 text-sky-300 px-1">
+                  <span className="flex items-center gap-1.5 px-1" style={{ color: 'var(--accent)' }}>
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    {ocrLoading
-                      ? isEn
-                        ? 'Recognizing text...'
-                        : '正在识别文字...'
-                      : isEn
-                        ? 'Translating locally...'
-                        : '正在本地离线翻译...'}
+                    {resolveOverlayTranslateStatusText(ocrLoading, isEn)}
                   </span>
                 ) : (
                   <>
@@ -2595,7 +2620,12 @@ export const ScreenshotOverlayWindow: React.FC = () => {
                           targetLang,
                         )
                       }
-                      className="bg-slate-800/95 text-slate-100 border border-white/15 rounded-md px-1.5 py-0.5 text-xs outline-none cursor-pointer"
+                      className="rounded-md px-1.5 py-0.5 text-xs outline-none cursor-pointer"
+                      style={{
+                        background: 'var(--field)',
+                        color: 'var(--text-1)',
+                        border: '0.5px solid var(--hairline)',
+                      }}
                     >
                       {TRANSLATION_LANGUAGES.map((item) => (
                         <option key={item.code} value={item.code}>
@@ -2603,7 +2633,7 @@ export const ScreenshotOverlayWindow: React.FC = () => {
                         </option>
                       ))}
                     </select>
-                    <ArrowRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                    <ArrowRight className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--text-3)' }} />
                     <select
                       aria-label={isEn ? 'Target language' : '目标语言'}
                       value={targetLang}
@@ -2613,7 +2643,12 @@ export const ScreenshotOverlayWindow: React.FC = () => {
                           e.target.value as TranslationLangCode,
                         )
                       }
-                      className="bg-slate-800/95 text-slate-100 border border-white/15 rounded-md px-1.5 py-0.5 text-xs outline-none cursor-pointer"
+                      className="rounded-md px-1.5 py-0.5 text-xs outline-none cursor-pointer"
+                      style={{
+                        background: 'var(--field)',
+                        color: 'var(--text-1)',
+                        border: '0.5px solid var(--hairline)',
+                      }}
                     >
                       {TRANSLATION_LANGUAGES.filter((l) => l.code !== sourceLang).map((item) => (
                         <option key={item.code} value={item.code}>
@@ -2624,31 +2659,24 @@ export const ScreenshotOverlayWindow: React.FC = () => {
 
                     {renderedTranslations.length > 0 && (
                       <>
-                        <div className="w-px h-4 bg-white/15 mx-0.5" />
+                        <div className="w-px h-4 mx-0.5" style={{ background: 'var(--hairline)' }} />
                         <button
                           type="button"
                           onClick={() => setShowOriginalCompare((v) => !v)}
-                          className="px-2 py-0.5 rounded-md flex items-center gap-1 cursor-pointer transition-colors"
+                          className="px-2.5 py-0.5 rounded-full flex items-center gap-1 cursor-pointer transition-colors"
                           style={{
-                            background: showOriginalCompare ? '#2563EB' : 'rgba(255,255,255,0.08)',
-                            color: '#ffffff',
+                            background: showOriginalCompare ? 'var(--accent)' : 'var(--bg-subtle)',
+                            color: showOriginalCompare ? 'var(--accent-ink)' : 'var(--text-1)',
                           }}
                         >
                           <Eye className="w-3 h-3" />
-                          <span>
-                            {showOriginalCompare
-                              ? isEn
-                                ? 'Show Translated'
-                                : '显示译文'
-                              : isEn
-                                ? 'Compare'
-                                : '对比原文'}
-                          </span>
+                          <span>{resolveCompareBtnLabel(showOriginalCompare, isEn)}</span>
                         </button>
                         <button
                           type="button"
                           onClick={() => void handleCopyActiveText(true)}
-                          className="px-2 py-0.5 rounded-md hover:bg-white/12 text-slate-200 flex items-center gap-1 cursor-pointer"
+                          className="px-2 py-0.5 rounded-full hover:bg-[var(--bg-subtle-hover)] flex items-center gap-1 cursor-pointer"
+                          style={{ color: 'var(--text-1)' }}
                         >
                           <Copy className="w-3 h-3" />
                           <span>{isEn ? 'Copy' : '复制译文'}</span>
@@ -2659,10 +2687,17 @@ export const ScreenshotOverlayWindow: React.FC = () => {
                 )}
               </div>
 
-              {/* Missing Local Language Pack Prompt Card */}
+              {/* Missing Local Language Pack Prompt Card（G3 厚玻璃卡片） */}
               {missingLangs.length > 0 && (
-                <div className="max-w-[440px] px-3 py-2.5 rounded-xl bg-slate-900/95 text-slate-100 border border-amber-400/35 shadow-2xl backdrop-blur-xl text-xs space-y-2">
-                  <div className="font-medium text-amber-200 leading-snug">
+                <div
+                  className="max-w-[440px] px-3.5 py-2.5 rounded-[14px] ap-lg ap-lg-thick text-xs space-y-2"
+                  style={{
+                    color: 'var(--text-1)',
+                    borderColor: 'color-mix(in srgb, var(--status-orange) 42%, var(--hairline))',
+                    boxShadow: 'var(--shadow-float)',
+                  }}
+                >
+                  <div className="font-medium leading-snug" style={{ color: 'var(--status-orange)' }}>
                     {isEn
                       ? `Missing local offline language pack: ${missingLangs
                           .map((c) => getTranslationLanguageLabel(c, true))
@@ -2671,37 +2706,41 @@ export const ScreenshotOverlayWindow: React.FC = () => {
                           .map((c) => `「${getTranslationLanguageLabel(c, false)}」`)
                           .join('、')}`}
                   </div>
-                  <div className="text-[11px] text-slate-300 leading-relaxed">
-                    {engineInfo?.engine === 'macos_native'
-                      ? isEn
-                        ? 'Download once via macOS System Translation to unlock bidirectional offline translation with your installed languages.'
-                        : '通过 macOS 系统语言包下载一次，此后即可与本地已有语言包永久离线双向互转。'
-                      : isEn
-                        ? 'Download once to your local cache (~50–72 MB per language) for 100% offline bidirectional translation.'
-                        : '下载一次到本地缓存（单语种约 48–72 MB），完成后即可与本地已有语言包 100% 离线双向互转。'}
+                  <div className="text-[11px] leading-relaxed" style={{ color: 'var(--text-2)' }}>
+                    {resolveMissingPackHint(engineInfo?.engine, isEn)}
                   </div>
 
                   {downloadingLang && downloadProgress ? (
                     <div className="space-y-1.5">
-                      <div className="flex items-center justify-between text-[11px] text-sky-300">
+                      <div
+                        className="flex items-center justify-between text-[11px]"
+                        style={{ color: 'var(--accent)' }}
+                      >
                         <span>
                           {isEn
                             ? `Downloading ${getTranslationLanguageLabel(downloadingLang, true)}...`
                             : `正在下载「${getTranslationLanguageLabel(downloadingLang, false)}」语言包...`}
                         </span>
-                        <span className="font-mono tabular-nums">{downloadProgress.percent}%</span>
+                        <span className="ap-din font-semibold">{downloadProgress.percent}%</span>
                       </div>
-                      <div className="h-1.5 rounded-full bg-white/15 overflow-hidden">
+                      <div
+                        className="h-1.5 rounded-full overflow-hidden"
+                        style={{ background: 'var(--bg-subtle)' }}
+                      >
                         <div
-                          className="h-full bg-blue-500 transition-all duration-150"
-                          style={{ width: `${Math.max(4, downloadProgress.percent)}%` }}
+                          className="h-full transition-all duration-150"
+                          style={{
+                            width: `${Math.max(4, downloadProgress.percent)}%`,
+                            background: 'var(--accent)',
+                          }}
                         />
                       </div>
                       <div className="flex items-center justify-end gap-1.5">
                         <button
                           type="button"
                           onClick={() => void screenshotOcrApi.cancelDownload(downloadingLang)}
-                          className="px-2 py-0.5 rounded-md bg-white/10 hover:bg-white/18 text-slate-200 cursor-pointer"
+                          className="px-2.5 py-0.5 rounded-full hover:bg-[var(--bg-subtle-hover)] cursor-pointer"
+                          style={{ background: 'var(--bg-subtle)', color: 'var(--text-1)' }}
                         >
                           {isEn ? 'Cancel' : '取消下载'}
                         </button>
@@ -2715,7 +2754,8 @@ export const ScreenshotOverlayWindow: React.FC = () => {
                           onClick={() =>
                             void screenshotOcrApi.openOsLanguageSettings('macos_translation', true)
                           }
-                          className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/18 text-slate-200 cursor-pointer"
+                          className="px-2.5 py-1 rounded-full hover:bg-[var(--bg-subtle-hover)] cursor-pointer"
+                          style={{ background: 'var(--bg-subtle)', color: 'var(--text-1)' }}
                         >
                           {isEn ? 'System Settings' : '打开系统设置'}
                         </button>
@@ -2723,7 +2763,8 @@ export const ScreenshotOverlayWindow: React.FC = () => {
                       <button
                         type="button"
                         onClick={() => void handleDownloadMissingPacks()}
-                        className="px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-medium flex items-center gap-1 cursor-pointer"
+                        className="px-3 py-1 rounded-full font-medium flex items-center gap-1 cursor-pointer hover:opacity-90"
+                        style={{ background: 'var(--accent)', color: 'var(--accent-ink)' }}
                       >
                         <Download className="w-3.5 h-3.5" />
                         <span>{isEn ? 'Download Pack' : '下载语言包'}</span>
@@ -2737,21 +2778,30 @@ export const ScreenshotOverlayWindow: React.FC = () => {
         </div>
       )}
 
-      {/* Info Toast */}
+      {/* Info Toast（实色高对比圆角 12px 条） */}
       {infoToast && (
         <div
           data-screenshot-ui
-          className="fixed top-5 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-full bg-slate-900/92 text-emerald-300 border border-emerald-400/30 text-xs font-medium shadow-2xl backdrop-blur-md"
+          className="fixed top-5 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-[12px] text-xs font-medium"
+          style={{
+            background: 'var(--toast-bg)',
+            color: 'var(--toast-fg)',
+            boxShadow: 'var(--shadow-float)',
+          }}
         >
           {infoToast}
         </div>
       )}
 
-      {/* Error Toast */}
+      {/* Error Toast（实色高对比圆角 12px 条） */}
       {errorToast && (
         <div
           data-screenshot-ui
-          className="fixed top-5 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-full bg-rose-600 text-white text-xs font-medium shadow-2xl"
+          className="fixed top-5 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-[12px] text-xs font-medium text-white"
+          style={{
+            background: 'var(--status-red)',
+            boxShadow: 'var(--shadow-float)',
+          }}
         >
           {errorToast}
         </div>
@@ -2759,3 +2809,33 @@ export const ScreenshotOverlayWindow: React.FC = () => {
     </div>
   );
 };
+
+/** 返回截图翻译栏加载状态文案 */
+function resolveOverlayTranslateStatusText(ocrLoading: boolean, isEn: boolean): string {
+  if (ocrLoading) {
+    return isEn ? 'Recognizing text...' : '正在识别文字...';
+  }
+  return isEn ? 'Translating locally...' : '正在本地离线翻译...';
+}
+
+/** 返回译文对比切换按钮文案 */
+function resolveCompareBtnLabel(showOriginalCompare: boolean, isEn: boolean): string {
+  if (showOriginalCompare) {
+    return isEn ? 'Show Translated' : '显示译文';
+  }
+  return isEn ? 'Compare' : '对比原文';
+}
+
+/** 返回离线翻译语言包缺失引导文案 */
+function resolveMissingPackHint(engine: string | undefined, isEn: boolean): string {
+  if (engine === 'macos_native') {
+    if (isEn) {
+      return 'Download once via macOS System Translation to unlock bidirectional offline translation with your installed languages.';
+    }
+    return '通过 macOS 系统语言包下载一次，此后即可与本地已有语言包永久离线双向互转。';
+  }
+  if (isEn) {
+    return 'Download once to your local cache (~50–72 MB per language) for 100% offline bidirectional translation.';
+  }
+  return '下载一次到本地缓存（单语种约 48–72 MB），完成后即可与本地已有语言包 100% 离线双向互转。';
+}

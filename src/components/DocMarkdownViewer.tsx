@@ -44,6 +44,8 @@ interface DocMarkdownViewerProps {
   onRequestQuickEdit?: () => void;
   /** 可选文内查找高亮配置 */
   findHighlight?: DocViewerFindHighlight | null;
+  /** 是否在渲染块输出 1-based data-source-line（仅分屏右栏启用，供黄铜航线精确定位） */
+  includeSourceLines?: boolean;
   className?: string;
 }
 
@@ -83,6 +85,7 @@ export function DocMarkdownViewer({
   onOcrImage,
   onRequestQuickEdit,
   findHighlight,
+  includeSourceLines = false,
   className = '',
 }: DocMarkdownViewerProps) {
   const lang = useWorkbenchStore((s) => s.config.lang);
@@ -333,10 +336,11 @@ export function DocMarkdownViewer({
         highlightCode: highlightCodeToHtml,
         allowInternalLinks: true,
         renderImageCaptions: true,
+        includeSourceLines,
         lang,
       }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [markdown, imageDataMap, lang, codeLangEpoch],
+    [markdown, imageDataMap, lang, codeLangEpoch, includeSourceLines],
   );
 
   // 增强代码块（语言标、折行、复制按钮与尾部换行对齐）、表格列对齐、KaTeX 公式与视口懒加载 Mermaid

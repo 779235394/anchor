@@ -27,6 +27,8 @@ mod macos_panel {
         panel.set_hides_on_deactivate(false);
         panel.set_works_when_modal(true);
         panel.set_released_when_closed(false);
+        panel.set_transparent(true);
+        panel.set_has_shadow(true);
         // NonactivatingPanel is required by macOS WindowServer so the panel can float directly
         // over another app's native Fullscreen Space without forcing a Space switch.
         let _ = panel.add_style_mask(NSWindowStyleMask::NonactivatingPanel);
@@ -37,7 +39,8 @@ mod macos_panel {
             NSWindowCollectionBehavior::CanJoinAllSpaces
                 | NSWindowCollectionBehavior::FullScreenAuxiliary
                 | NSWindowCollectionBehavior::Stationary
-                | NSWindowCollectionBehavior::IgnoresCycle,
+                | NSWindowCollectionBehavior::IgnoresCycle
+                | NSWindowCollectionBehavior::from_bits_retain(1 << 18),
         );
     }
 
@@ -270,6 +273,7 @@ pub fn ensure_quick_capture_window(app: &AppHandle) -> Result<WebviewWindow, Str
     .inner_size(560.0, 268.0)
     .resizable(false)
     .decorations(false)
+    .transparent(true)
     .always_on_top(true)
     .visible_on_all_workspaces(true)
     .skip_taskbar(true)

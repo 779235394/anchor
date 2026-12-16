@@ -52,7 +52,7 @@ export function MobileConfirmDialog({
       <div
         role="dialog"
         aria-modal="true"
-        className="w-full max-w-[340px] rounded-[18px] p-5 space-y-4 ap-glass-modal"
+        className="w-full max-w-[340px] rounded-[18px] p-5 space-y-4 ap-lg ap-lg-thick"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-start gap-2.5">

@@ -73,7 +73,7 @@ export const ClipboardClotheslineWindow: React.FC = () => {
   const [paused, setPaused] = useState(false);
   const [lang, setLang] = useState<Lang>('zh');
   const [themePref, setThemePref] = useState<ThemeMode>('system');
-  const [accentPref, setAccentPref] = useState<AccentColor>('blue');
+  const [accentPref, setAccentPref] = useState<AccentColor>('brass');
   const [isDark, setIsDark] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [assetUrls, setAssetUrls] = useState<Record<string, string>>({});
@@ -88,7 +88,8 @@ export const ClipboardClotheslineWindow: React.FC = () => {
   const [stageWidth, setStageWidth] = useState(() =>
     typeof window !== 'undefined' ? Math.max(window.innerWidth, 640) : 1280,
   );
-  const [entered, setEntered] = useState(true);
+  // 桌面端预热隐藏态默认从不可见（opacity: 0）起势，避免呼出首帧闪出旧画面后再跌回 0
+  const [entered, setEntered] = useState(() => !isTauriRuntime());
   const [scrollBucket, setScrollBucket] = useState(0);
 
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -99,6 +100,8 @@ export const ClipboardClotheslineWindow: React.FC = () => {
   const blurReleaseTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const nowTickTimerRef = useRef<number | null>(null);
+  const enterRafRef = useRef<number>(0);
+  const focusTimerRef = useRef<number | null>(null);
   const visibleRef = useRef<boolean>(!isTauriRuntime());
   const visibilityEventSeenRef = useRef<boolean>(false);
   const dirtyWhileHiddenRef = useRef<boolean>(false);
@@ -270,6 +273,36 @@ export const ClipboardClotheslineWindow: React.FC = () => {
     setNowMs(Date.now());
   }, []);
 
+  /** 取消挂起的入场揭幕帧与搜索框延时聚焦，防止快速开关窗竞态 */
+  const cancelPendingEnter = useCallback(() => {
+    if (enterRafRef.current !== 0) {
+      cancelAnimationFrame(enterRafRef.current);
+      enterRafRef.current = 0;
+    }
+    if (focusTimerRef.current !== null) {
+      window.clearTimeout(focusTimerRef.current);
+      focusTimerRef.current = null;
+    }
+  }, []);
+
+  /** 在窗口宽度与卡片几何坐标全部同步就位后，单向平滑揭幕至可见态（严禁从 1 回落到 0 引起闪动） */
+  const scheduleEnterReveal = useCallback(() => {
+    if (enterRafRef.current !== 0) {
+      cancelAnimationFrame(enterRafRef.current);
+      enterRafRef.current = 0;
+    }
+    syncStageWidth();
+    paintCardsFrame();
+    enterRafRef.current = requestAnimationFrame(() => {
+      enterRafRef.current = 0;
+      if (!visibleRef.current) return;
+      syncStageWidth();
+      paintCardsFrame();
+      setEntered(true);
+      wakeLoop();
+    });
+  }, [paintCardsFrame, syncStageWidth, wakeLoop]);
+
   // 加载初始配置并订阅后端窗口事件（预热隐藏态零空转、零多余拉取，同时严防异步竞态与监听泄漏）
   useEffect(() => {
     let disposed = false;
@@ -282,8 +315,8 @@ export const ClipboardClotheslineWindow: React.FC = () => {
       if (disposed) return;
       setLang(cfg.lang);
       setThemePref(cfg.theme);
-      setAccentPref(cfg.accent);
-      setIsDark(applyThemeToDocument(cfg.theme, cfg.accent, cfg.lang));
+      setAccentPref(cfg.uiAccent);
+      setIsDark(applyThemeToDocument(cfg.theme, cfg.uiAccent, cfg.lang));
     });
 
     // 探测当前窗口初始可见性：若期间已收到 shown/hidden 事件则不再用过期探测结果覆写
@@ -295,9 +328,13 @@ export const ClipboardClotheslineWindow: React.FC = () => {
           visibleRef.current = vis;
           if (vis) {
             startNowTicker();
-            void refreshItems().then(() => {
-              if (!disposed) wakeLoop();
-            });
+            void refreshItems()
+              .catch(() => {})
+              .finally(() => {
+                if (!disposed && visibleRef.current) {
+                  scheduleEnterReveal();
+                }
+              });
           }
         })
         .catch(() => {
@@ -316,6 +353,7 @@ export const ClipboardClotheslineWindow: React.FC = () => {
       if (disposed) return;
       visibilityEventSeenRef.current = true;
       visibleRef.current = true;
+      cancelPendingEnter();
       setPaused(payload.paused);
       setPreviewItem(null);
       setPreviewFullText(null);
@@ -329,28 +367,28 @@ export const ClipboardClotheslineWindow: React.FC = () => {
       targetScrollXRef.current = 0;
       scrollBucketRef.current = 0;
       setScrollBucket(0);
-      swayRef.current = 5.5;
+      swayRef.current = 4.5;
       startNowTicker();
-      // Sync live full-monitor width right after macOS/Windows resizes the panel
-      syncStageWidth();
-      setEntered(false);
-      requestAnimationFrame(() => {
-        syncStageWidth();
-        setEntered(true);
-        wakeLoop();
-      });
-      window.setTimeout(() => {
+      if (!hasLoadedOnceRef.current || dirtyWhileHiddenRef.current) {
+        // 首次呼出或隐藏期间剪贴板有新条目时，先等本地列表就位再单向滑入，杜绝空绳/旧卡片首帧跳变
+        void refreshItems()
+          .catch(() => {})
+          .finally(() => {
+            if (!disposed && visibleRef.current) {
+              scheduleEnterReveal();
+            }
+          });
+      } else {
+        setNowMs(Date.now());
+        scheduleEnterReveal();
+      }
+      focusTimerRef.current = window.setTimeout(() => {
+        focusTimerRef.current = null;
+        if (disposed || !visibleRef.current) return;
         syncStageWidth();
         searchInputRef.current?.focus();
         wakeLoop();
       }, 50);
-      if (!hasLoadedOnceRef.current || dirtyWhileHiddenRef.current) {
-        void refreshItems().then(() => {
-          if (!disposed) wakeLoop();
-        });
-      } else {
-        setNowMs(Date.now());
-      }
     }).then((fn) => {
       if (disposed) {
         fn();
@@ -363,13 +401,25 @@ export const ClipboardClotheslineWindow: React.FC = () => {
       if (disposed) return;
       visibilityEventSeenRef.current = true;
       visibleRef.current = false;
+      cancelPendingEnter();
       stopLoop();
       stopNowTicker();
+      // 隐藏瞬间零过渡复位至不可见起势并归零滚动/筛选，杜绝下次呼出首帧闪出上次旧画面
+      setEntered(false);
       setPreviewItem(null);
       setPreviewFullText(null);
       setContextMenu(null);
       setEditingTitle(null);
       setClearConfirmOpen(false);
+      setClearIncludeFavorites(false);
+      setQuery('');
+      setFilter('all');
+      scrollXRef.current = 0;
+      targetScrollXRef.current = 0;
+      scrollBucketRef.current = 0;
+      setScrollBucket(0);
+      swayRef.current = 0;
+      paintCardsFrame();
     }).then((fn) => {
       if (disposed) {
         fn();
@@ -411,8 +461,8 @@ export const ClipboardClotheslineWindow: React.FC = () => {
       if (disposed) return;
       setLang(prefs.lang);
       setThemePref(prefs.theme);
-      setAccentPref(prefs.accent);
-      setIsDark(applyThemeToDocument(prefs.theme, prefs.accent, prefs.lang));
+      setAccentPref(prefs.uiAccent);
+      setIsDark(applyThemeToDocument(prefs.theme, prefs.uiAccent, prefs.lang));
     }).then((fn) => {
       if (disposed) {
         fn();
@@ -423,6 +473,7 @@ export const ClipboardClotheslineWindow: React.FC = () => {
 
     return () => {
       disposed = true;
+      cancelPendingEnter();
       stopLoop();
       stopNowTicker();
       unlistenShown?.();
@@ -430,7 +481,17 @@ export const ClipboardClotheslineWindow: React.FC = () => {
       unlistenUpdated?.();
       unlistenPrefs?.();
     };
-  }, [refreshItems, startNowTicker, stopLoop, stopNowTicker, syncStageWidth, wakeLoop]);
+  }, [
+    cancelPendingEnter,
+    paintCardsFrame,
+    refreshItems,
+    scheduleEnterReveal,
+    startNowTicker,
+    stopLoop,
+    stopNowTicker,
+    syncStageWidth,
+    wakeLoop,
+  ]);
 
   // 晾衣绳浮窗在跟随系统外观时监听 OS 深浅色变化实时更新
   useEffect(() => {
@@ -1047,30 +1108,33 @@ export const ClipboardClotheslineWindow: React.FC = () => {
     >
       {/* Animated Inner Stage (keeps stageRef permanently mounted for ResizeObserver!) */}
       <div
-        className="relative w-full h-full transition-[transform,opacity] duration-200 ease-out"
+        className="relative w-full h-full"
         style={{
-          transform: entered ? 'translateY(0)' : 'translateY(-16px)',
+          transform: entered ? 'translateY(0)' : 'translateY(-10px)',
           opacity: entered ? 1 : 0,
+          transition: entered
+            ? 'transform 180ms cubic-bezier(0.22, 1, 0.36, 1), opacity 150ms ease-out'
+            : 'none',
+          willChange: 'transform, opacity',
         }}
       >
-        {/* Top Center Floating Control Capsule */}
+        {/* Top Center Floating Control Capsule（G3 液态玻璃 + 镜头筛选分段） */}
         <div className="absolute inset-x-0 top-2.5 z-40 flex justify-center px-4 pointer-events-none">
           <div
             data-interactive
-            className="pointer-events-auto flex items-center gap-1.5 px-2.5 py-1.5 rounded-full border text-xs"
+            className="pointer-events-auto ap-lg ap-lg-thick flex items-center gap-1.5 px-2.5 py-1.5 rounded-full text-xs"
             style={{
-              background: isDark ? 'rgba(18, 24, 38, 0.92)' : 'rgba(255, 255, 255, 0.94)',
-              borderColor: isDark ? 'rgba(255,255,255,0.16)' : 'rgba(15,23,42,0.12)',
-              color: isDark ? '#e2e8f0' : '#334155',
-              boxShadow: isDark
-                ? '0 10px 28px rgba(0, 0, 0, 0.45), 0 1px 0 rgba(255,255,255,0.08) inset'
-                : '0 10px 28px rgba(15, 23, 42, 0.16), 0 1px 0 rgba(255,255,255,0.9) inset',
+              color: 'var(--text-1)',
+              boxShadow: 'var(--shadow-float)',
             }}
           >
-            {/* Search Box */}
+            {/* Search Box（G2 浅槽） */}
             <div
-              className="flex items-center gap-1.5 pl-1 pr-2 border-r"
-              style={{ borderColor: isDark ? 'rgba(255,255,255,0.12)' : 'rgba(15,23,42,0.10)' }}
+              className="flex items-center gap-1.5 pl-2 pr-2 py-0.5 rounded-full"
+              style={{
+                background: 'var(--field)',
+                border: '0.5px solid var(--hairline-soft)',
+              }}
             >
               <Search className="w-3.5 h-3.5 opacity-55 shrink-0" />
               <input
@@ -1112,7 +1176,10 @@ export const ClipboardClotheslineWindow: React.FC = () => {
             </div>
 
             {/* 4 Lightweight Filter Pills: All / Text / Image / Starred */}
-            <div className="flex items-center gap-1">
+            <div
+              className="flex items-center gap-0.5 p-0.5 rounded-full"
+              style={{ background: 'var(--field)' }}
+            >
               {filterOptions.map((opt) => {
                 const active = filter === opt.key;
                 return (
@@ -1130,14 +1197,11 @@ export const ClipboardClotheslineWindow: React.FC = () => {
                       wakeLoop();
                       searchInputRef.current?.focus();
                     }}
-                    className="px-2.5 py-1 rounded-full font-medium transition-colors cursor-pointer"
+                    className={`px-2.5 py-1 rounded-full font-medium transition-colors cursor-pointer ${
+                      active ? 'ap-lg ap-lg-lens' : ''
+                    }`}
                     style={{
-                      background: active
-                        ? isDark
-                          ? '#3b82f6'
-                          : '#0f172a'
-                        : 'transparent',
-                      color: active ? '#ffffff' : 'inherit',
+                      color: active ? 'var(--accent)' : 'var(--text-2)',
                     }}
                   >
                     {opt.label}
@@ -1609,7 +1673,7 @@ export const ClipboardClotheslineWindow: React.FC = () => {
                     {/* Footer Metadata */}
                     <div className="h-7 px-2 flex items-center justify-center shrink-0">
                       <span
-                        className="text-[11px] tabular-nums"
+                        className="text-[11px] ap-din"
                         style={
                           isImage
                             ? {

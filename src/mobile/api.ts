@@ -34,7 +34,7 @@ export const MOBILE_TAB_CLIENT_ID: string =
 export interface MobileBootstrapPayload {
   prefs: {
     lang: Lang;
-    accent: AccentColor;
+    uiAccent: AccentColor;
     theme: ThemeMode;
   };
   meta: Meta;

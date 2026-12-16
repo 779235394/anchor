@@ -65,11 +65,24 @@ export const ScreenshotPinWindow: React.FC<Props> = ({ pinId }) => {
     let unlistenResized: (() => void) | null = null;
     let unlistenMenuAction: (() => void) | null = null;
 
+    const syncPinTheme = (theme: 'system' | 'light' | 'dark', uiAccent?: string) => {
+      const root = document.documentElement;
+      const mq = window.matchMedia('(prefers-color-scheme: dark)');
+      root.dataset.theme = theme === 'system' ? (mq.matches ? 'dark' : 'light') : theme;
+      if (uiAccent) root.dataset.accent = uiAccent;
+    };
+
     storageApi.getAppConfig().then((cfg) => {
-      if (!disposed) setLang(cfg.lang);
+      if (!disposed) {
+        setLang(cfg.lang);
+        syncPinTheme(cfg.theme, cfg.uiAccent);
+      }
     });
     clipboardApi.onPrefsChanged((p) => {
-      if (!disposed) setLang(p.lang);
+      if (!disposed) {
+        setLang(p.lang);
+        syncPinTheme(p.theme, p.uiAccent);
+      }
     }).then((fn) => {
       unlistenPrefs = fn;
     });
@@ -362,19 +375,20 @@ export const ScreenshotPinWindow: React.FC<Props> = ({ pinId }) => {
       {/* Non-intrusive inset border ring so 1.5px frame never skews image aspect ratio */}
       <div
         className="pointer-events-none absolute inset-0 rounded-lg"
-        style={{ boxShadow: 'inset 0 0 0 1.5px rgba(59, 130, 246, 0.55)' }}
+        style={{ boxShadow: 'inset 0 0 0 1.5px color-mix(in srgb, var(--accent) 68%, transparent)' }}
       />
 
-      {/* Hover Quick Toolbar */}
+      {/* Hover Quick Toolbar（G2 悬浮控件玻璃） */}
       <div
         data-pin-ui
-        className="opacity-0 group-hover:opacity-100 transition-opacity duration-150 absolute top-2 right-2 flex items-center gap-0.5 px-1.5 py-1 rounded-lg bg-slate-900/82 text-white backdrop-blur-md border border-white/15 shadow-lg"
+        className="opacity-0 group-hover:opacity-100 transition-opacity duration-150 absolute top-2 right-2 flex items-center gap-0.5 px-2 py-1 rounded-full ap-lg ap-lg-lens"
+        style={{ color: 'var(--text-1)', boxShadow: 'var(--shadow-float)' }}
       >
         <button
           type="button"
           title={isEn ? 'Copy' : '复制图片'}
           onClick={() => void handleCopy()}
-          className="p-1 rounded hover:bg-white/18 cursor-pointer"
+          className="p-1 rounded-full hover:bg-[var(--bg-subtle-hover)] cursor-pointer"
         >
           <Copy className="w-3.5 h-3.5" />
         </button>
@@ -382,7 +396,7 @@ export const ScreenshotPinWindow: React.FC<Props> = ({ pinId }) => {
           type="button"
           title={isEn ? 'Save PNG' : '另存为 PNG'}
           onClick={() => void handleSave()}
-          className="p-1 rounded hover:bg-white/18 cursor-pointer"
+          className="p-1 rounded-full hover:bg-[var(--bg-subtle-hover)] cursor-pointer"
         >
           <Download className="w-3.5 h-3.5" />
         </button>
@@ -390,7 +404,7 @@ export const ScreenshotPinWindow: React.FC<Props> = ({ pinId }) => {
           type="button"
           title={isEn ? 'Cycle Opacity' : '切换透明度'}
           onClick={handleCycleOpacity}
-          className="p-1 rounded hover:bg-white/18 cursor-pointer"
+          className="p-1 rounded-full hover:bg-[var(--bg-subtle-hover)] cursor-pointer"
         >
           <Eye className="w-3.5 h-3.5" />
         </button>
@@ -399,7 +413,7 @@ export const ScreenshotPinWindow: React.FC<Props> = ({ pinId }) => {
             type="button"
             title={isEn ? 'Reset 1:1' : '恢复 1:1'}
             onClick={() => void applyScale(1.0)}
-            className="p-1 rounded hover:bg-white/18 cursor-pointer"
+            className="p-1 rounded-full hover:bg-[var(--bg-subtle-hover)] cursor-pointer"
           >
             <Maximize2 className="w-3.5 h-3.5" />
           </button>
@@ -408,7 +422,8 @@ export const ScreenshotPinWindow: React.FC<Props> = ({ pinId }) => {
           type="button"
           title={isEn ? 'Close (Esc / Double-click)' : '关闭贴图 (Esc / 双击)'}
           onClick={() => void handleClose()}
-          className="p-1 rounded hover:bg-rose-500/80 cursor-pointer"
+          className="p-1 rounded-full hover:bg-[var(--status-red-soft)] cursor-pointer"
+          style={{ color: 'var(--status-red)' }}
         >
           <X className="w-3.5 h-3.5" />
         </button>
@@ -416,13 +431,19 @@ export const ScreenshotPinWindow: React.FC<Props> = ({ pinId }) => {
 
       {/* Transient Zoom / Opacity Pill */}
       {zoomHud && (
-        <div className="pointer-events-none absolute bottom-2 left-2 px-2 py-0.5 rounded-md bg-slate-900/82 text-white text-[11px] font-mono tabular-nums shadow">
+        <div
+          className="pointer-events-none absolute bottom-2 left-2 px-2.5 py-0.5 rounded-[8px] text-[11px] ap-din font-semibold"
+          style={{ background: 'var(--toast-bg)', color: 'var(--toast-fg)', boxShadow: 'var(--shadow-float)' }}
+        >
           {zoomHud}
         </div>
       )}
 
       {toast && (
-        <div className="pointer-events-none absolute bottom-2 left-1/2 -translate-x-1/2 px-2.5 py-1 rounded-full bg-slate-900/88 text-white text-[11px] shadow">
+        <div
+          className="pointer-events-none absolute bottom-2 left-1/2 -translate-x-1/2 px-3 py-1 rounded-[10px] text-[11px] font-medium"
+          style={{ background: 'var(--toast-bg)', color: 'var(--toast-fg)', boxShadow: 'var(--shadow-float)' }}
+        >
           {toast}
         </div>
       )}
@@ -431,8 +452,8 @@ export const ScreenshotPinWindow: React.FC<Props> = ({ pinId }) => {
       {menuPos && (
         <div
           data-pin-ui
-          className="fixed z-50 w-36 py-1 rounded-xl bg-slate-900/95 text-slate-100 border border-white/15 shadow-2xl backdrop-blur-xl text-xs"
-          style={{ left: menuPos.x, top: menuPos.y }}
+          className="fixed z-50 w-36 py-1 rounded-[12px] ap-lg ap-lg-thick text-xs"
+          style={{ left: menuPos.x, top: menuPos.y, color: 'var(--text-1)', boxShadow: 'var(--shadow-modal)' }}
         >
           <button
             type="button"
@@ -465,10 +486,12 @@ export const ScreenshotPinWindow: React.FC<Props> = ({ pinId }) => {
                 key={preset}
                 type="button"
                 onClick={() => void handleSelectOpacity(preset)}
-                className="px-1 py-0.5 rounded text-[10px] font-mono cursor-pointer"
+                className="px-1 py-0.5 rounded text-[10px] ap-din cursor-pointer"
                 style={{
                   background:
-                    Math.abs(opacity - preset) < 0.05 ? '#2563EB' : 'rgba(255,255,255,0.08)',
+                    Math.abs(opacity - preset) < 0.05 ? 'var(--accent)' : 'var(--bg-subtle)',
+                  color:
+                    Math.abs(opacity - preset) < 0.05 ? 'var(--accent-ink)' : 'var(--text-2)',
                 }}
               >
                 {Math.round(preset * 100)}%

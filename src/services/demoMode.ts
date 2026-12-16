@@ -1,4 +1,4 @@
-import type { AccentColor, Lang, ThemeMode, ViewKey } from '@/domain/types';
+import { isAccentColor, type AccentColor, type Lang, type ThemeMode, type ViewKey } from '@/domain/types';
 
 /**
  * 判断当前是否处于官网交互演示模式（严格排除桌面运行时，仅浏览器携带 `?demo=1` 时生效）。
@@ -17,12 +17,12 @@ export function isWebsiteDemoMode(): boolean {
  */
 export function getDemoQueryParams(): {
   theme: ThemeMode;
-  accent: AccentColor;
+  uiAccent: AccentColor;
   lang: Lang;
   view: ViewKey | null;
 } {
   if (typeof window === 'undefined') {
-    return { theme: 'dark', accent: 'blue', lang: 'zh', view: null };
+    return { theme: 'dark', uiAccent: 'brass', lang: 'zh', view: null };
   }
   const params = new URLSearchParams(window.location.search);
   const rawTheme = params.get('theme');
@@ -32,15 +32,7 @@ export function getDemoQueryParams(): {
   }
 
   const rawAccent = params.get('accent');
-  let accent: AccentColor = 'blue';
-  if (
-    rawAccent === 'blue' ||
-    rawAccent === 'indigo' ||
-    rawAccent === 'teal' ||
-    rawAccent === 'graphite'
-  ) {
-    accent = rawAccent;
-  }
+  const uiAccent: AccentColor = isAccentColor(rawAccent) ? rawAccent : 'brass';
 
   const lang: Lang = params.get('lang') === 'en' ? 'en' : 'zh';
   const rawView = params.get('view') as ViewKey | null;
@@ -56,5 +48,5 @@ export function getDemoQueryParams(): {
     'settings',
   ];
   const view = rawView && validViews.includes(rawView) ? rawView : null;
-  return { theme, accent, lang, view };
+  return { theme, uiAccent, lang, view };
 }

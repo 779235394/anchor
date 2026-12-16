@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState, type DragEvent } from 'react';
+import { createPortal } from 'react-dom';
 import { useShallow } from 'zustand/react/shallow';
 import {
   ArrowRight,
@@ -23,8 +24,11 @@ import { countMarkdownChecklist } from '@/domain/markdown';
 import { getTaskDisplayTitle } from '@/domain/taskContent';
 import { getDict, taskStatusLabel } from '@/i18n';
 import { useWorkbenchStore, type KanbanSchedFilterKey } from '@/store/workbenchStore';
-import { isImeComposing } from '@/hooks/useDialogA11y';
+import { useDialogA11y } from '@/hooks/useDialogA11y';
 import { CircularCheck, PRIO_COLORS } from '@/components/CircularCheck';
+import { GlassSelect } from '@/components/GlassSelect';
+import { PageHeader } from '@/components/PageHeader';
+import { TaskComposerBody, type TaskComposerSubmitPayload } from '@/components/TaskComposerBody';
 import { STATUS_COLORS, TaskInspector } from '@/components/TaskInspector';
 
 type ScheduleFilter = KanbanSchedFilterKey;
@@ -66,6 +70,7 @@ export function KanbanView() {
     moveTaskStatus,
     reorderKanbanColumn,
     toggleTask,
+    pushToast,
   } = useWorkbenchStore(
     useShallow((s) => ({
       today: s.today,
@@ -82,6 +87,7 @@ export function KanbanView() {
       moveTaskStatus: s.moveTaskStatus,
       reorderKanbanColumn: s.reorderKanbanColumn,
       toggleTask: s.toggleTask,
+      pushToast: s.pushToast,
     })),
   );
 
@@ -102,13 +108,12 @@ export function KanbanView() {
     patchViewState('kanban', { showOlderDone: resolved });
   };
   const [addingCol, setAddingCol] = useState<TaskStatus | null>(null);
-  const [addingTitle, setAddingTitle] = useState('');
+  useDialogA11y(Boolean(addingCol), () => setAddingCol(null));
 
-  // 响应 Cmd/Ctrl+N 语义新建事件，打开待开始列内联新增输入框
+  // 响应 Cmd/Ctrl+N 语义新建事件，弹出统一风格新建任务浮层
   useEffect(() => {
     const onNewItem = () => {
       setAddingCol('todo');
-      setAddingTitle('');
     };
     window.addEventListener('anchor:new-item', onNewItem);
     return () => window.removeEventListener('anchor:new-item', onNewItem);
@@ -190,21 +195,19 @@ export function KanbanView() {
     return { open, doing, confirm };
   }, [activeTasks]);
 
-  const submitQuickAdd = (status: TaskStatus) => {
-    const clean = addingTitle.trim();
-    if (!clean) {
-      setAddingCol(null);
-      return;
-    }
-    addTask({
-      title: clean,
-      status,
-      prio: prioFilter || 2,
-      due: status === 'doing' ? today : '',
-      projectId: taskProjectFilter === '__none' ? '' : taskProjectFilter,
+  /** 提交看板统一新建浮层中的富文本任务并关闭浮层 */
+  const handleCreateFromModal = (payload: TaskComposerSubmitPayload) => {
+    const created = addTask({
+      title: payload.title,
+      note: payload.note,
+      status: payload.status,
+      prio: payload.prio,
+      due: payload.due,
+      projectId: payload.projectId,
+      attachments: payload.attachments,
     });
-    setAddingTitle('');
     setAddingCol(null);
+    openInspector({ kind: 'task', id: created.id });
   };
 
   const handleDragStart = (e: DragEvent, taskId: string) => {
@@ -341,115 +344,125 @@ export function KanbanView() {
           openInspector(null);
         }}
       >
-        {/* Top Header & Filter Strip */}
-        <div
-          className="px-7 pb-3.5 shrink-0 space-y-3 ap-header-glass"
-        >
-          <div
-            data-tauri-drag-region="deep"
-            className="pt-5 flex flex-wrap items-end justify-between gap-3 select-none"
-          >
-            <div>
-              <h1 className="text-[22px] font-semibold tracking-[-0.025em] leading-[1.25]">
-                {t.kanbanTitle}
-              </h1>
-              <p className="text-[12.5px] mt-0.5" style={{ color: 'var(--text-2)' }}>
-                {t.kanbanSub(counts.open, counts.doing, counts.confirm)}
-              </p>
-            </div>
+        <PageHeader
+          title={t.kanbanTitle}
+          metrics={[
+            { value: counts.open, label: lang === 'zh' ? '待办' : 'open' },
+            ...(counts.doing > 0
+              ? [{ value: counts.doing, label: lang === 'zh' ? '进行中' : 'doing' }]
+              : []),
+            ...(counts.confirm > 0
+              ? [{ value: counts.confirm, label: lang === 'zh' ? '待确认' : 'confirm' }]
+              : []),
+          ]}
+          actions={
             <button
               type="button"
-              onClick={() => {
-                setAddingCol('todo');
-                setAddingTitle('');
-              }}
-              className="ap-btn ap-btn-primary ap-btn-sm"
+              onClick={() => setAddingCol('todo')}
+              className="ap-btn ap-btn-primary h-[36px] px-4 rounded-full"
             >
               <Plus className="w-3.5 h-3.5" />
               {t.create}
             </button>
-          </div>
+          }
+          subbar={
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative w-[200px]">
+                <Search
+                  className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                  style={{ color: 'var(--text-3)' }}
+                />
+                <input
+                  type="text"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder={t.kanbanSearchPh}
+                  className="ap-input w-full pl-8 py-1.5 text-[12.5px] rounded-full"
+                />
+                {query && (
+                  <button
+                    type="button"
+                    onClick={() => setQuery('')}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2"
+                    style={{ color: 'var(--text-3)' }}
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
 
-          {/* Filter Toolbar */}
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="relative w-[200px]">
-              <Search
-                className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
-                style={{ color: 'var(--text-3)' }}
+              <GlassSelect
+                value={taskProjectFilter}
+                onChange={setTaskProjectFilter}
+                ariaLabel={t.projectLabel}
+                variant="pill"
+                size="sm"
+                active={Boolean(taskProjectFilter)}
+                menuMinWidth={168}
+                className="min-w-[128px] max-w-[180px]"
+                options={[
+                  { value: '', label: `${t.all} · ${t.projectLabel}` },
+                  { value: '__none', label: t.taskGroupUncategorized },
+                  ...activeProjects.map((p) => ({
+                    value: p.id,
+                    label: p.name,
+                    dotColor: getProjectColorMeta(p).dot,
+                    dotShape: 'square' as const,
+                  })),
+                ]}
               />
-              <input
-                type="text"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder={t.kanbanSearchPh}
-                className="ap-input w-full pl-8 py-1.5 text-[12.5px]"
+
+              <GlassSelect
+                value={String(prioFilter)}
+                onChange={(nextVal) => setPrioFilter(Number(nextVal) as Priority | 0)}
+                ariaLabel={t.prioLabel}
+                variant="pill"
+                size="sm"
+                active={prioFilter !== 0}
+                menuMinWidth={148}
+                options={[
+                  { value: '0', label: `${t.all} · ${t.prioLabel}` },
+                  { value: '1', label: t.prio1Short, dotColor: PRIO_COLORS[1].color, dotShape: 'circle' },
+                  { value: '2', label: t.prio2Short, dotColor: PRIO_COLORS[2].color, dotShape: 'circle' },
+                  { value: '3', label: t.prio3Short, dotColor: PRIO_COLORS[3].color, dotShape: 'circle' },
+                  { value: '4', label: t.prio4Short, dotColor: PRIO_COLORS[4].color, dotShape: 'circle' },
+                ]}
               />
-              {query && (
+
+              <GlassSelect
+                value={schedFilter}
+                onChange={(nextVal) => setSchedFilter(nextVal as ScheduleFilter)}
+                ariaLabel={t.kanbanFilterAll}
+                variant="pill"
+                size="sm"
+                active={schedFilter !== 'all'}
+                menuMinWidth={148}
+                options={[
+                  { value: 'all', label: t.kanbanFilterAll },
+                  { value: 'scheduled', label: t.kanbanFilterScheduled },
+                  { value: 'unscheduled', label: t.kanbanFilterUnscheduled },
+                  { value: 'overdue', label: t.kanbanFilterOverdue },
+                ]}
+              />
+
+              {(taskProjectFilter || prioFilter !== 0 || schedFilter !== 'all' || query) && (
                 <button
                   type="button"
-                  onClick={() => setQuery('')}
-                  className="absolute right-2 top-1/2 -translate-y-1/2"
-                  style={{ color: 'var(--text-3)' }}
+                  onClick={() => {
+                    setTaskProjectFilter('');
+                    setPrioFilter(0);
+                    setSchedFilter('all');
+                    setQuery('');
+                  }}
+                  className="text-[12px] font-medium px-2.5 py-1 rounded-full hover:bg-[var(--hover)]"
+                  style={{ color: 'var(--accent)' }}
                 >
-                  <X className="w-3 h-3" />
+                  {lang === 'zh' ? '重置筛选' : 'Reset'}
                 </button>
               )}
             </div>
-
-            <select
-              value={taskProjectFilter}
-              onChange={(e) => setTaskProjectFilter(e.target.value)}
-              className="ap-input py-1.5 pl-2.5 pr-7 text-[12.5px] min-w-[128px]"
-            >
-              <option value="">{t.all} · {t.projectLabel}</option>
-              <option value="__none">{t.taskGroupUncategorized}</option>
-              {activeProjects.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))}
-            </select>
-
-            <select
-              value={prioFilter}
-              onChange={(e) => setPrioFilter(Number(e.target.value) as Priority | 0)}
-              className="ap-input py-1.5 pl-2.5 pr-7 text-[12.5px]"
-            >
-              <option value={0}>{t.all} · {t.prioLabel}</option>
-              <option value={1}>{t.prio1Short}</option>
-              <option value={2}>{t.prio2Short}</option>
-              <option value={3}>{t.prio3Short}</option>
-              <option value={4}>{t.prio4Short}</option>
-            </select>
-
-            <select
-              value={schedFilter}
-              onChange={(e) => setSchedFilter(e.target.value as ScheduleFilter)}
-              className="ap-input py-1.5 pl-2.5 pr-7 text-[12.5px]"
-            >
-              <option value="all">{t.kanbanFilterAll}</option>
-              <option value="scheduled">{t.kanbanFilterScheduled}</option>
-              <option value="unscheduled">{t.kanbanFilterUnscheduled}</option>
-              <option value="overdue">{t.kanbanFilterOverdue}</option>
-            </select>
-
-            {(taskProjectFilter || prioFilter !== 0 || schedFilter !== 'all' || query) && (
-              <button
-                type="button"
-                onClick={() => {
-                  setTaskProjectFilter('');
-                  setPrioFilter(0);
-                  setSchedFilter('all');
-                  setQuery('');
-                }}
-                className="text-[12px] font-medium px-2 py-1 rounded-[8px] hover:bg-[var(--bg-subtle-hover)]"
-                style={{ color: 'var(--accent)' }}
-              >
-                {lang === 'zh' ? '重置筛选' : 'Reset'}
-              </button>
-            )}
-          </div>
-        </div>
+          }
+        />
 
         {/* 4-Column Board Canvas */}
         <div className="flex-1 min-h-0 overflow-x-auto overflow-y-hidden px-7 py-4">
@@ -487,40 +500,34 @@ export function KanbanView() {
                     }
                   }}
                   onDrop={(e) => handleDropOnColumn(e, colStatus)}
-                  className="h-full flex flex-col rounded-[14px] overflow-hidden ap-ease ap-glass-col"
+                  className="self-start max-h-full flex flex-col rounded-[14px] overflow-hidden ap-ease"
                   style={{
-                    background: isDroppingHere ? 'var(--accent-soft)' : 'var(--bg-column)',
+                    background: isDroppingHere
+                      ? 'color-mix(in srgb, var(--accent) 8%, transparent)'
+                      : 'transparent',
                     border: isDroppingHere
                       ? '1.5px dashed var(--accent)'
-                      : '1px solid var(--hairline)',
+                      : '1px solid transparent',
                   }}
                 >
-                  {/* Column Header */}
+                  {/* 列头：状态色方点 + 名称 + DIN 计数 + 快捷新建（无渐变底与发光点） */}
                   <div
-                    className="px-3.5 py-3 shrink-0 flex items-center justify-between gap-2"
+                    className="px-2 py-2.5 shrink-0 flex items-center justify-between gap-2"
                     style={{
-                      background: `linear-gradient(180deg, color-mix(in srgb, ${style.dot} 7%, transparent) 0%, transparent 100%)`,
-                      borderBottom: '1px solid var(--hairline-soft)',
+                      borderBottom: '0.5px solid var(--line)',
                     }}
                   >
                     <div className="flex items-center gap-2 min-w-0">
                       <span
-                        className="w-2.5 h-2.5 rounded-full shrink-0"
-                        style={{
-                          background: style.dot,
-                          boxShadow: `0 0 8px color-mix(in srgb, ${style.dot} 55%, transparent)`,
-                        }}
+                        className="w-[8px] h-[8px] rounded-[2px] shrink-0"
+                        style={{ background: style.dot }}
                       />
-                      <span className="text-[14px] font-semibold truncate">
+                      <span className="text-[13.5px] font-semibold truncate" style={{ color: 'var(--text-1)' }}>
                         {taskStatusLabel(colStatus, lang)}
                       </span>
                       <span
-                        className="text-[11px] font-semibold px-1.5 py-[1px] rounded-full min-w-[20px] text-center"
-                        style={{
-                          background: 'var(--bg-card)',
-                          color: 'var(--text-2)',
-                          border: '1px solid var(--hairline-soft)',
-                        }}
+                        className="ap-din text-[12.5px] font-semibold"
+                        style={{ color: 'var(--text-3)' }}
                       >
                         {allColItems.length}
                       </span>
@@ -528,11 +535,8 @@ export function KanbanView() {
                     <button
                       type="button"
                       title={t.add}
-                      onClick={() => {
-                        setAddingCol(addingCol === colStatus ? null : colStatus);
-                        setAddingTitle('');
-                      }}
-                      className="w-6 h-6 rounded-[6px] inline-flex items-center justify-center ap-ease hover:bg-[var(--bg-subtle-hover)]"
+                      onClick={() => setAddingCol(colStatus)}
+                      className="w-6 h-6 rounded-[6px] inline-flex items-center justify-center ap-ease hover:bg-[var(--hover)]"
                       style={{ color: 'var(--text-3)' }}
                     >
                       <Plus className="w-3.5 h-3.5" />
@@ -540,56 +544,14 @@ export function KanbanView() {
                   </div>
 
                   {/* Column Cards Scroll Area */}
-                  <div className="flex-1 overflow-y-auto p-2.5 space-y-2">
-                    {addingCol === colStatus && (
+                  <div className="flex-1 overflow-y-auto px-0.5 py-2.5 space-y-2">
+                    {visibleItems.length === 0 ? (
                       <div
-                        className="ap-card p-2.5 space-y-2"
-                        style={{ borderColor: 'var(--accent)' }}
-                      >
-                        <input
-                          type="text"
-                          value={addingTitle}
-                          onChange={(e) => setAddingTitle(e.target.value)}
-                          onKeyDown={(e) => {
-                            if (isImeComposing(e)) return;
-                            if (e.key === 'Enter') {
-                              e.preventDefault();
-                              submitQuickAdd(colStatus);
-                            } else if (e.key === 'Escape') {
-                              e.preventDefault();
-                              e.stopPropagation();
-                              setAddingCol(null);
-                            }
-                          }}
-                          placeholder={t.kanbanAddPh}
-                          autoFocus
-                          maxLength={140}
-                          className="w-full bg-transparent border-0 outline-none text-[13px]"
-                          style={{ color: 'var(--text-1)' }}
-                        />
-                        <div className="flex items-center justify-end gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => setAddingCol(null)}
-                            className="ap-btn ap-btn-sm py-1 px-2 text-[11.5px]"
-                          >
-                            {t.cancel}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => submitQuickAdd(colStatus)}
-                            className="ap-btn ap-btn-primary ap-btn-sm py-1 px-2.5 text-[11.5px]"
-                          >
-                            {t.add}
-                          </button>
-                        </div>
-                      </div>
-                    )}
-
-                    {visibleItems.length === 0 && addingCol !== colStatus ? (
-                      <div
-                        className="py-10 px-3 text-center text-[12px] rounded-[10px]"
-                        style={{ color: 'var(--text-4)' }}
+                        className="py-7 px-3 text-center text-[12px] rounded-[11px]"
+                        style={{
+                          color: 'var(--text-3)',
+                          border: '1px dashed var(--line)',
+                        }}
                       >
                         {t.kanbanEmptyCol}
                       </div>
@@ -616,16 +578,13 @@ export function KanbanView() {
                         }
                         let cardBoxShadow: string | undefined;
                         if (activeHoverPos === 'before') {
-                          cardBoxShadow = '0 -2px 0 0 var(--accent), var(--shadow-card)';
+                          cardBoxShadow = '0 -2px 0 0 var(--accent)';
                         } else if (activeHoverPos === 'after') {
-                          cardBoxShadow = '0 2px 0 0 var(--accent), var(--shadow-card)';
+                          cardBoxShadow = '0 2px 0 0 var(--accent)';
+                        } else if (isBeingDragged) {
+                          cardBoxShadow = 'var(--shadow-float)';
                         }
-                        let titleColor = 'var(--text-1)';
-                        if (task.done) {
-                          titleColor = 'var(--text-3)';
-                        } else if (overdue) {
-                          titleColor = 'var(--status-red)';
-                        }
+                        const titleColor = task.done ? 'var(--text-3)' : 'var(--text-1)';
 
                         return (
                           <div
@@ -657,11 +616,13 @@ export function KanbanView() {
                             onDrop={(e) => handleDropOnCard(e, colStatus, task)}
                             onClick={() => openInspector({ kind: 'task', id: task.id })}
                             className={`group ap-subcard ap-card-interactive p-3 space-y-2 cursor-grab active:cursor-grabbing select-none ${
-                              isBeingDragged ? 'opacity-40' : ''
+                              isBeingDragged ? 'opacity-50 rotate-[1.5deg] scale-[1.01]' : ''
                             }`}
                             style={{
                               borderColor: cardBorderColor,
                               boxShadow: cardBoxShadow,
+                              transition:
+                                'border-color 160ms var(--ease), background-color 160ms var(--ease), transform 280ms var(--spring)',
                             }}
                           >
                             <div className="flex items-start gap-2">
@@ -708,7 +669,7 @@ export function KanbanView() {
 
                               {(task.due || task.startDate) && (
                                 <span
-                                  className="inline-flex items-center gap-1 text-[11px] font-medium px-1.5 py-[1px] rounded-[6px]"
+                                  className="ap-din inline-flex items-center gap-1 text-[11.5px] font-semibold px-1.5 py-[1px] rounded-[4px]"
                                   style={{
                                     background: overdue
                                       ? 'var(--status-red-soft)'
@@ -747,7 +708,7 @@ export function KanbanView() {
 
                               {checklist && (
                                 <span
-                                  className="inline-flex items-center gap-1 text-[11px] px-1.5 py-[1px] rounded-[6px]"
+                                  className="ap-din inline-flex items-center gap-1 text-[11.5px] font-semibold px-1.5 py-[1px] rounded-[4px]"
                                   style={{
                                     background:
                                       checklist.done === checklist.total
@@ -803,6 +764,62 @@ export function KanbanView() {
       </div>
 
       <TaskInspector task={selectedTask} overlay />
+
+      {/* 看板统一风格 G3 玻璃新建任务浮层（与待办快建同源，避免窄列内挤压） */}
+      {addingCol &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center p-4"
+            style={{ background: 'var(--backdrop-mask)' }}
+            onClick={() => setAddingCol(null)}
+          >
+            <div
+              role="dialog"
+              aria-modal="true"
+              className="w-full max-w-[540px] rounded-[18px] p-5 space-y-3.5 ap-lg ap-lg-thick"
+              style={{ boxShadow: 'var(--shadow-modal)' }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <span
+                    className="w-[8px] h-[8px] rounded-[2px]"
+                    style={{ background: STATUS_COLORS[addingCol].dot }}
+                  />
+                  <h3 className="text-[15.5px] font-semibold" style={{ color: 'var(--text-1)' }}>
+                    {lang === 'zh'
+                      ? `新建任务 · ${taskStatusLabel(addingCol, lang)}`
+                      : `New Task · ${taskStatusLabel(addingCol, lang)}`}
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  aria-label={t.close}
+                  onClick={() => setAddingCol(null)}
+                  className="w-7 h-7 rounded-[8px] inline-flex items-center justify-center hover:bg-[var(--bg-subtle-hover)]"
+                  style={{ color: 'var(--text-3)' }}
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <TaskComposerBody
+                key={addingCol}
+                lang={lang}
+                activeProjects={activeProjects}
+                initialStatus={addingCol}
+                showStatusSelect
+                defaultDue={addingCol === 'doing' ? today : ''}
+                defaultPrio={prioFilter || 2}
+                defaultProjectId={taskProjectFilter === '__none' ? '' : taskProjectFilter}
+                onSubmit={handleCreateFromModal}
+                onCancel={() => setAddingCol(null)}
+                pushToast={pushToast}
+              />
+            </div>
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }

@@ -16,53 +16,6 @@
 
 /* 桌面端独有玻璃控件与富文本排版样式（移动端不加载此文件） */
 @layer components {
-  /* 嵌入式浮空工作区容器（背后仅为静态渐变画布，移除冗余全屏 backdrop-filter 降低 GPU 合成开销） */
-  .ap-workspace-shell {
-    background: var(--bg-shell);
-    border: 1px solid var(--bg-shell-border);
-    border-radius: 16px;
-    box-shadow: var(--shadow-shell);
-  }
-
-  /* Scroll-Behind Frosted Header (cards blur smoothly underneath on scroll) */
-  .ap-header-glass {
-    background: var(--bg-header-glass);
-    -webkit-backdrop-filter: var(--glass-blur-lg);
-    backdrop-filter: var(--glass-blur-lg);
-    border-bottom: 1px solid var(--hairline-soft);
-    box-shadow: 0 4px 16px rgba(15, 23, 42, 0.03);
-  }
-  :root[data-theme="dark"] .ap-header-glass {
-    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.22);
-  }
-
-  /* Sidebar Elevated Active Pill */
-  .ap-nav-active {
-    background: var(--bg-card);
-    color: var(--accent);
-    box-shadow:
-      var(--shadow-nav-active),
-      inset 0 0 0 1px color-mix(in srgb, var(--accent) 20%, var(--hairline-soft));
-  }
-  :root[data-theme="dark"] .ap-nav-active {
-    background: color-mix(in srgb, var(--accent) 18%, rgba(255, 255, 255, 0.06));
-    box-shadow:
-      var(--shadow-nav-active),
-      inset 0 0 0 1px color-mix(in srgb, var(--accent) 36%, transparent);
-  }
-
-  /* Sidebar Bottom Frosted Status Dock */
-  .ap-status-dock {
-    background: color-mix(in srgb, var(--bg-card) 68%, transparent);
-    border: 1px solid var(--hairline-soft);
-    border-radius: 13px;
-    box-shadow: var(--glass-specular);
-  }
-  :root[data-theme="dark"] .ap-status-dock {
-    background: rgba(255, 255, 255, 0.045);
-    border-color: var(--hairline);
-  }
-
   /* L1 静态侧栏与看板/项目列（移除嵌套 backdrop-filter 降低合成层负载，保留通透底色与高光描边） */
   .ap-glass-l1 {
     background: var(--bg-sidebar);
@@ -70,42 +23,27 @@
 
   .ap-glass-col {
     background: var(--bg-column);
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.55);
-  }
-  :root[data-theme="dark"] .ap-glass-col {
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07);
   }
 
   .ap-card-interactive {
     transition:
-      background-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
-      border-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
-      box-shadow 180ms cubic-bezier(0.22, 1, 0.36, 1),
-      transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+      background-color 160ms var(--ease),
+      border-color 160ms var(--ease);
   }
   .ap-card-interactive:hover {
     background: var(--bg-card-hover);
-    border-color: color-mix(in srgb, var(--accent) 26%, var(--hairline));
-    transform: translateY(-1.5px);
-    box-shadow:
-      0 4px 12px rgba(15, 23, 42, 0.075),
-      0 14px 30px rgba(15, 23, 42, 0.065),
-      var(--glass-specular);
+    border-color: color-mix(in srgb, var(--accent) 32%, var(--hairline));
   }
   :root[data-theme="dark"] .ap-card-interactive:hover {
-    border-color: color-mix(in srgb, var(--accent) 34%, var(--hairline));
-    box-shadow:
-      0 6px 16px rgba(0, 0, 0, 0.44),
-      0 14px 34px rgba(0, 0, 0, 0.30),
-      var(--glass-specular);
+    border-color: color-mix(in srgb, var(--accent) 38%, var(--hairline));
   }
 
-  /* L2 Sub-card inside Kanban / Project Columns (11px radius per spec 4.2) */
+  /* L2 Sub-card inside Kanban / Project Columns */
   .ap-subcard {
     background: var(--bg-card);
     border: 1px solid var(--hairline);
     border-radius: 11px;
-    box-shadow: var(--shadow-card);
+    box-shadow: none;
   }
 
   /* Glass Keycap Badge */
@@ -113,14 +51,11 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    border-radius: 6px;
-    background: var(--bg-card);
+    border-radius: 4px;
+    background: var(--bg-subtle);
     border: 1px solid var(--hairline);
-    box-shadow:
-      0 1px 2px rgba(15, 23, 42, 0.08),
-      var(--glass-specular);
-    color: var(--text-2);
-    font-family: inherit;
+    color: var(--text-3);
+    font-family: var(--font-din);
   }
 
   .ap-divide > * + * {
@@ -229,11 +164,11 @@
     border-radius: 4px;
   }
   .ap-prose code {
-    font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+    font-family: var(--font-mono);
     font-size: 0.88em;
     padding: 0.12em 0.38em;
-    border-radius: 5px;
-    background: var(--bg-subtle-hover);
+    border-radius: 4px;
+    background: color-mix(in srgb, var(--accent) 13%, transparent);
     color: var(--accent);
   }
   .ap-prose pre {
@@ -360,18 +295,53 @@
     color: var(--text-4);
   }
 
+  /* 知识库海图室磨砂玻璃纸面（压在等深线画布上，编辑态左缘 2px 黄铜竖线弹簧生长） */
+  .ap-paper-glass {
+    position: relative;
+    background: var(--paper-glass);
+    -webkit-backdrop-filter: blur(18px);
+    backdrop-filter: blur(18px);
+    border: 0.5px solid var(--line);
+    border-radius: 16px;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, var(--lg-hi));
+  }
+  .ap-paper-glass::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 20px;
+    bottom: 20px;
+    width: 2px;
+    border-radius: 2px;
+    background: var(--accent);
+    transform: scaleY(0);
+    transform-origin: top;
+    transition: transform 380ms var(--spring);
+    pointer-events: none;
+  }
+  .ap-paper-glass.ap-paper-editing::after {
+    transform: scaleY(1);
+  }
+  /* 分屏航线指向的右侧渲染块高亮 */
+  .ap-split-highlight {
+    background: color-mix(in srgb, var(--accent) 11%, transparent) !important;
+    border-radius: 6px;
+    transition: background-color 180ms var(--ease);
+  }
+
   /* Knowledge Base Long-Form Document Typography */
   .ap-prose-doc {
-    font-size: 15px;
-    line-height: 1.78;
+    font-size: 16px;
+    line-height: 1.85;
     color: var(--text-1);
+    caret-color: var(--accent);
   }
   .ap-prose-doc p {
-    margin: 0.55em 0;
+    margin: 0.6em 0;
   }
-  /* 知识库长文行高为 1.78，同步复选框容器高度并压平嵌套段落首行顶距，确保像素级居中对齐 */
+  /* 知识库长文行高为 1.85，同步复选框容器高度并压平嵌套段落首行顶距，确保像素级居中对齐 */
   .ap-prose-doc ul[data-type="taskList"] li > label {
-    height: 1.78em;
+    height: 1.85em;
   }
   .ap-prose-doc ul[data-type="taskList"] li > div > p {
     margin: 0.15em 0;
@@ -392,36 +362,38 @@
     scroll-margin-top: 16px;
   }
   .ap-prose-doc h1 {
-    font-size: 24px;
+    font-size: 32px;
     font-weight: 700;
-    margin: 1.1em 0 0.45em;
-    padding-bottom: 0.25em;
-    border-bottom: 1px solid var(--hairline-soft);
+    line-height: 1.25;
+    letter-spacing: -0.025em;
+    margin: 0.8em 0 0.55em;
+    padding-bottom: 0.28em;
+    border-bottom: 0.5px solid var(--line);
   }
   .ap-prose-doc h1:first-child {
     margin-top: 0;
   }
   .ap-prose-doc h2 {
-    font-size: 20px;
+    font-size: 21px;
     font-weight: 650;
-    margin: 1.25em 0 0.45em;
-    padding-bottom: 0.2em;
-    border-bottom: 1px solid color-mix(in srgb, var(--hairline-soft) 80%, transparent);
+    margin: 1.35em 0 0.5em;
+    padding-bottom: 0.22em;
+    border-bottom: 0.5px solid var(--line);
   }
   .ap-prose-doc h3 {
-    font-size: 16.5px;
+    font-size: 17px;
     font-weight: 600;
-    margin: 1.05em 0 0.35em;
+    margin: 1.1em 0 0.4em;
   }
   .ap-prose-doc hr {
     border: 0;
-    border-top: 1px solid var(--hairline);
-    margin: 1.25em 0;
+    border-top: 0.5px solid var(--line);
+    margin: 1.4em 0;
   }
   .ap-prose-doc pre {
     position: relative;
-    margin: 0.8em 0;
-    padding: 12px 14px;
+    margin: 0.9em 0;
+    padding: 13px 16px;
     border-radius: 10px;
   }
   .ap-prose-doc img {
@@ -429,8 +401,8 @@
     max-width: 100%;
     max-height: 440px;
     border-radius: 10px;
-    border: 1px solid var(--hairline-soft);
-    margin: 0.75em 0;
+    border: 0.5px solid var(--line);
+    margin: 0.8em 0;
     object-fit: contain;
     cursor: zoom-in;
     background: var(--bg-subtle);
@@ -438,28 +410,29 @@
   .ap-prose-doc .tableWrapper {
     width: 100%;
     overflow-x: auto;
-    margin: 0.85em 0;
+    margin: 0.9em 0;
   }
   .ap-prose-doc table {
     width: 100%;
     border-collapse: collapse;
     margin: 0;
     font-size: 13.5px;
-    border: 1px solid var(--hairline);
+    border: 0.5px solid var(--line);
   }
   .ap-prose-doc th,
   .ap-prose-doc td {
     position: relative;
-    border: 1px solid var(--hairline);
+    border: 0.5px solid var(--line);
     padding: 7px 11px;
     text-align: left;
     vertical-align: top;
     min-width: 80px;
   }
   .ap-prose-doc th {
-    background: var(--bg-subtle);
+    background: var(--hover);
+    font-size: 12.5px;
     font-weight: 600;
-    color: var(--text-1);
+    color: var(--text-2);
   }
   .ap-prose-doc tbody tr:nth-child(even) td {
     background: color-mix(in srgb, var(--bg-subtle) 35%, transparent);
@@ -543,11 +516,10 @@
     text-decoration-color: color-mix(in srgb, var(--accent) 60%, currentColor);
   }
 
-  /* 卡片式代码块与双主题语法高亮（lowlight / hljs 语义令牌） */
+  /* 卡片式代码块与双主题海图语法高亮（浅色柔和冷雾纸底 / 深色深海石墨底） */
   .ap-prose-doc pre {
     background: var(--code-card-bg);
-    border: 1px solid var(--hairline);
-    box-shadow: var(--glass-specular);
+    border: 0.5px solid var(--line);
     color: var(--code-fg);
   }
   .ap-prose-doc pre.ap-code-nowrap {
@@ -555,11 +527,11 @@
     overflow-x: auto;
   }
   .ap-code-card {
-    margin: 0.9em 0;
+    margin: 0.95em 0;
     border-radius: 11px;
-    border: 1px solid var(--hairline);
+    border: 0.5px solid var(--line);
     background: var(--code-card-bg);
-    box-shadow: var(--glass-specular);
+    color: var(--code-fg);
   }
   .ap-code-card-header {
     display: flex;
@@ -568,9 +540,11 @@
     gap: 8px;
     padding: 6px 10px 6px 12px;
     background: var(--code-card-header);
-    border-bottom: 1px solid var(--hairline-soft);
+    border-bottom: 0.5px solid var(--hairline-soft);
     border-radius: 10px 10px 0 0;
     font-size: 11.5px;
+    font-family: var(--font-din);
+    color: var(--code-operator);
     user-select: none;
   }
   .ap-code-card pre {
@@ -672,14 +646,13 @@
     width: 100%;
   }
 
-  /* 五类高亮提示块（Callout / Alert） */
+  /* 五类航海语义高亮提示块（3px 左侧色条 + 9% 色底，无紫色与玻璃高光） */
   .ap-callout {
     margin: 0.9em 0;
     padding: 10px 14px;
-    border-radius: 10px;
-    border: 1px solid var(--hairline-soft);
-    border-left-width: 3.5px;
-    box-shadow: var(--glass-specular);
+    border-radius: 8px;
+    border: 0.5px solid var(--line);
+    border-left-width: 3px;
   }
   .ap-callout-header {
     display: flex;
@@ -703,35 +676,35 @@
     margin-bottom: 0;
   }
   .ap-callout-note {
-    background: color-mix(in srgb, var(--status-sky-soft) 72%, var(--bg-card));
+    background: color-mix(in srgb, var(--status-sky) 9%, transparent);
     border-left-color: var(--status-sky);
   }
   .ap-callout-note .ap-callout-header {
     color: var(--status-sky);
   }
   .ap-callout-tip {
-    background: color-mix(in srgb, var(--status-green-soft) 72%, var(--bg-card));
+    background: color-mix(in srgb, var(--status-green) 9%, transparent);
     border-left-color: var(--status-green);
   }
   .ap-callout-tip .ap-callout-header {
     color: var(--status-green);
   }
   .ap-callout-important {
-    background: color-mix(in srgb, var(--callout-purple-soft) 78%, var(--bg-card));
-    border-left-color: var(--callout-purple);
+    background: color-mix(in srgb, var(--accent) 9%, transparent);
+    border-left-color: var(--accent);
   }
   .ap-callout-important .ap-callout-header {
-    color: var(--callout-purple);
+    color: var(--accent);
   }
   .ap-callout-warning {
-    background: color-mix(in srgb, var(--status-orange-soft) 72%, var(--bg-card));
+    background: color-mix(in srgb, var(--status-orange) 9%, transparent);
     border-left-color: var(--status-orange);
   }
   .ap-callout-warning .ap-callout-header {
     color: var(--status-orange);
   }
   .ap-callout-caution {
-    background: color-mix(in srgb, var(--status-red-soft) 72%, var(--bg-card));
+    background: color-mix(in srgb, var(--status-red) 9%, transparent);
     border-left-color: var(--status-red);
   }
   .ap-callout-caution .ap-callout-header {
@@ -849,11 +822,9 @@
     border: 1px solid var(--hairline-soft);
   }
   .ap-inline-toc-title {
-    font-size: 11px;
-    font-weight: 650;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-    color: var(--text-3);
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-2);
     margin-bottom: 6px;
   }
   .ap-inline-toc ul {
@@ -1016,7 +987,7 @@
   }
   .ap-table-micro-plus:hover {
     background: var(--accent);
-    color: #ffffff;
+    color: var(--accent-ink);
     border-color: var(--accent);
     transform: scale(1.06);
   }
@@ -1175,9 +1146,10 @@
     font-weight: 600;
   }
 
-  /* 知识库右侧双形态智能大纲：连贯轨道 + 悬浮迷你横杠 */
+  /* 知识库右侧「水深计」智能大纲：虚线刻度轨道 + 黄铜水位条 + 悬浮迷你横杠 */
   .ap-toc-rail {
     position: relative;
+    padding-left: 6px;
   }
   .ap-toc-rail::before {
     content: '';
@@ -1185,10 +1157,19 @@
     left: 2px;
     top: 4px;
     bottom: 4px;
-    width: 1.5px;
-    border-radius: 999px;
-    background: var(--hairline-soft);
+    width: 1px;
+    border-left: 1.5px dashed color-mix(in srgb, var(--text-4) 52%, transparent);
     pointer-events: none;
+  }
+  .ap-toc-water-fill {
+    position: absolute;
+    left: 1.5px;
+    top: 4px;
+    width: 2px;
+    border-radius: 999px;
+    background: var(--accent);
+    pointer-events: none;
+    transition: height 220ms var(--ease);
   }
   .ap-toc-row {
     position: relative;
@@ -1196,25 +1177,26 @@
     align-items: center;
     gap: 2px;
     padding-right: 4px;
-    border-radius: 6px;
+    border-radius: 7px;
     transition: background 120ms ease;
   }
   .ap-toc-row:hover {
     background: var(--bg-subtle);
   }
   .ap-toc-row-active {
-    background: var(--accent-soft);
+    background: var(--sel);
   }
   .ap-toc-row-active:hover {
-    background: var(--accent-soft);
+    background: var(--sel);
   }
   .ap-toc-row-active::before {
     content: '';
     position: absolute;
-    left: 1.5px;
-    top: 4px;
-    bottom: 4px;
-    width: 2.5px;
+    left: -5px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 8px;
+    height: 2px;
     border-radius: 999px;
     background: var(--accent);
     pointer-events: none;
@@ -1240,18 +1222,17 @@
     flex-direction: column;
     align-items: flex-end;
     gap: 5px;
-    padding: 8px 6px;
-    border-radius: 10px;
-    background: color-mix(in srgb, var(--bg-card) 72%, transparent);
-    border: 1px solid var(--hairline-soft);
-    backdrop-filter: blur(10px);
-    -webkit-backdrop-filter: blur(10px);
+    padding: 8px 7px;
+    border-radius: 12px;
+    background: var(--thick);
+    border: 1px solid var(--hairline);
+    backdrop-filter: var(--lg-blur);
+    -webkit-backdrop-filter: var(--lg-blur);
     cursor: pointer;
-    transition: border-color 140ms ease, background 140ms ease, box-shadow 140ms ease;
+    transition: border-color 140ms var(--ease), box-shadow 140ms var(--ease);
   }
   .ap-toc-minibars:hover {
-    border-color: var(--hairline);
-    background: color-mix(in srgb, var(--bg-card) 90%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 42%, var(--hairline));
     box-shadow: var(--shadow-float);
   }
   .ap-toc-minibar-tick {
@@ -1264,8 +1245,9 @@
     font-size: 9.5px;
     font-weight: 600;
     line-height: 1;
+    font-family: var(--font-din);
     font-variant-numeric: tabular-nums;
-    color: var(--text-4);
+    color: var(--accent);
   }
   .ap-toc-float-card {
     position: absolute;
@@ -1273,11 +1255,11 @@
     right: 0;
     width: 244px;
     max-height: min(68vh, 520px);
-    border-radius: 12px;
+    border-radius: 14px;
     overflow: hidden;
     display: flex;
     flex-direction: column;
-    animation: kbTocFloatIn 140ms cubic-bezier(0.22, 1, 0.36, 1);
+    animation: kbTocFloatIn 160ms var(--spring);
   }
 }
 
