@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useMemo, useState } from 'react';
 import {
   ArrowUpCircle,
   BarChart3,
@@ -9,6 +9,8 @@ import {
   GitBranch,
   Kanban,
   Lightbulb,
+  PanelLeftClose,
+  PanelLeftOpen,
   RefreshCw,
   Search,
   Settings,
@@ -40,10 +42,29 @@ function formatShortcutBadge(shortcut: string, mac: boolean): string {
     .replace(/CmdOrCtrl\+|CommandOrControl\+|Ctrl\+/gi, '⌘');
 }
 
+const SIDEBAR_COLLAPSED_STORAGE_KEY = 'anchor_sidebar_collapsed_v1';
+
+/** 读取左侧全局导航栏的固定收起偏好（默认展开） */
+function readSidebarCollapsed(): boolean {
+  try {
+    return localStorage.getItem(SIDEBAR_COLLAPSED_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+/** 持久化左侧全局导航栏的固定收起偏好 */
+function writeSidebarCollapsed(collapsed: boolean): void {
+  try {
+    localStorage.setItem(SIDEBAR_COLLAPSED_STORAGE_KEY, collapsed ? '1' : '0');
+  } catch {
+    // 忽略受限环境写入失败
+  }
+}
+
 /**
  * 悬浮液态玻璃侧栏（方案 C）：
- * - 正常态 232px 悬浮面板（四周内缩 8px、圆角 18px），透出底层原生窗口材质；
- * - 进入知识库自动收为 48px 图标栏，鼠标移入带 140ms 防抖展开（避开左上角红黄绿灯热区），移出 100ms 收回、点击立即收回；
+ * - 展开态 232px 悬浮面板（四周内缩 8px、圆角 18px），收起态 48px 极简图标栏，通过顶部图标按钮自由切换并持久固定；
  * - 顶部嵌入「今日锚点」24 刻度表盘，9 项导航用 0.5px 细线分三组、仅保留待办计数，底部精简为单行状态条。
  */
 export function Sidebar() {
@@ -99,73 +120,15 @@ export function Sidebar() {
 
   const t = getDict(lang);
   const macPad = isMacDesktop();
-  const railMode = view === 'knowledge';
+  const [isCollapsed, setIsCollapsed] = useState<boolean>(() => readSidebarCollapsed());
 
-  const [railExpanded, setRailExpanded] = useState(false);
-  const enterTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const leaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  /** 清理图标栏悬停展开/收回防抖定时器 */
-  const clearRailTimers = () => {
-    if (enterTimerRef.current) {
-      clearTimeout(enterTimerRef.current);
-      enterTimerRef.current = null;
-    }
-    if (leaveTimerRef.current) {
-      clearTimeout(leaveTimerRef.current);
-      leaveTimerRef.current = null;
-    }
-  };
-
-  useEffect(() => {
-    if (!railMode) {
-      clearRailTimers();
-      setRailExpanded(false);
-    }
-    return () => clearRailTimers();
-  }, [railMode]);
-
-  /** 图标栏指针移入防抖（140ms 延迟，且忽略 macOS 左上角 42px 红黄绿灯热区） */
-  const handleAsidePointerMove = (e: React.PointerEvent<HTMLElement>) => {
-    if (!railMode || railExpanded) return;
-    if (macPad && e.clientY < 42) {
-      if (enterTimerRef.current) {
-        clearTimeout(enterTimerRef.current);
-        enterTimerRef.current = null;
-      }
-      return;
-    }
-    if (leaveTimerRef.current) {
-      clearTimeout(leaveTimerRef.current);
-      leaveTimerRef.current = null;
-    }
-    if (!enterTimerRef.current) {
-      enterTimerRef.current = setTimeout(() => {
-        enterTimerRef.current = null;
-        setRailExpanded(true);
-      }, 140);
-    }
-  };
-
-  /** 图标栏指针移出防抖（100ms 收回） */
-  const handleAsidePointerLeave = () => {
-    if (!railMode) return;
-    if (enterTimerRef.current) {
-      clearTimeout(enterTimerRef.current);
-      enterTimerRef.current = null;
-    }
-    if (!leaveTimerRef.current) {
-      leaveTimerRef.current = setTimeout(() => {
-        leaveTimerRef.current = null;
-        setRailExpanded(false);
-      }, 100);
-    }
-  };
-
-  /** 点击导航或快捷动作时立即收回浮出侧栏 */
-  const collapseRailImmediately = () => {
-    clearRailTimers();
-    setRailExpanded(false);
+  /** 切换左侧全局导航栏的固定收起 / 固定展开状态并持久化 */
+  const toggleSidebarCollapsed = () => {
+    setIsCollapsed((prev) => {
+      const next = !prev;
+      writeSidebarCollapsed(next);
+      return next;
+    });
   };
 
   // 单遍遍历聚合今日待办完成进度与逾期数（供今日锚点表盘与待办计数共享）
@@ -228,8 +191,6 @@ export function Sidebar() {
     ],
   ];
 
-  const isCollapsed = railMode && !railExpanded;
-
   let syncDotColor = 'var(--status-green)';
   let syncShortText: string = t.syncSaved;
   if (syncStatus === 'error') {
@@ -267,8 +228,8 @@ export function Sidebar() {
     <div
       className="relative z-20 shrink-0 h-full select-none"
       style={{
-        width: railMode ? 64 : 248,
-        transition: 'width 420ms var(--ease)',
+        width: isCollapsed ? 64 : 248,
+        transition: 'width 360ms var(--ease)',
       }}
     >
       {/* 侧栏底层色调衬底（native 态透出原生材质并防全屏黑边，solid 态退化为实色） */}
@@ -280,8 +241,6 @@ export function Sidebar() {
 
       {/* 悬浮液态玻璃侧栏面板（四周内缩 8px，圆角 18px） */}
       <aside
-        onPointerMove={handleAsidePointerMove}
-        onPointerLeave={handleAsidePointerLeave}
         className="ap-lg absolute top-2 left-2 bottom-2 rounded-[18px] flex flex-col overflow-hidden"
         style={{
           width: isCollapsed ? 48 : 232,
@@ -290,10 +249,7 @@ export function Sidebar() {
           paddingRight: isCollapsed ? 5 : 10,
           paddingBottom: 10,
           transition: 'width 360ms var(--ease), padding 260ms var(--ease), box-shadow 260ms var(--ease)',
-          boxShadow:
-            railMode && railExpanded
-              ? 'var(--lg-shadow), 18px 0 40px rgba(0, 0, 0, 0.24)'
-              : 'var(--lg-shadow)',
+          boxShadow: 'var(--lg-shadow)',
         }}
       >
         {/* 顶部拖拽避让区（覆盖 macOS 红黄绿灯空白带） */}
@@ -302,6 +258,35 @@ export function Sidebar() {
           className="absolute top-0 inset-x-0"
           style={{ height: macPad ? 42 : 12 }}
         />
+
+        {/* 左侧全局导航固定收起 / 展开按钮（展开态居右上角避开红黄绿灯，收起态居表盘上方） */}
+        {isCollapsed ? (
+          <div className="shrink-0 flex justify-center mb-1">
+            <button
+              type="button"
+              data-tauri-drag-region="false"
+              onClick={toggleSidebarCollapsed}
+              title={t.sidebarExpand}
+              aria-label={t.sidebarExpand}
+              className="w-[32px] h-[26px] rounded-[8px] inline-flex items-center justify-center hover:bg-[var(--hover)] ap-ease"
+              style={{ color: 'var(--text-3)' }}
+            >
+              <PanelLeftOpen className="w-[15px] h-[15px]" strokeWidth={1.85} />
+            </button>
+          </div>
+        ) : (
+          <button
+            type="button"
+            data-tauri-drag-region="false"
+            onClick={toggleSidebarCollapsed}
+            title={t.sidebarCollapse}
+            aria-label={t.sidebarCollapse}
+            className="absolute top-[10px] right-[10px] z-10 w-[26px] h-[26px] rounded-[7px] inline-flex items-center justify-center hover:bg-[var(--hover)] ap-ease"
+            style={{ color: 'var(--text-3)' }}
+          >
+            <PanelLeftClose className="w-[15px] h-[15px]" strokeWidth={1.85} />
+          </button>
+        )}
 
         {/* 今日锚点 24 刻度罗盘表盘 */}
         <div data-tauri-drag-region="deep" className="shrink-0">
@@ -320,7 +305,6 @@ export function Sidebar() {
             type="button"
             title={`${t.searchShortcut} (${macPad ? '⌘K' : 'Ctrl+K'})`}
             onClick={() => {
-              collapseRailImmediately();
               setCommandPaletteOpen(true);
             }}
             className={`ap-lg ap-lg-field w-full h-[34px] rounded-[12px] flex items-center text-[13px] ap-ease ${
@@ -345,7 +329,6 @@ export function Sidebar() {
             type="button"
             title={`${t.qcTestBtn} (${quickCaptureShortcut})`}
             onClick={() => {
-              collapseRailImmediately();
               void openQuickCapture();
             }}
             className={`w-full h-[32px] rounded-[9px] flex items-center text-[13px] ap-ease hover:bg-[var(--hover)] ${
@@ -392,7 +375,6 @@ export function Sidebar() {
                       type="button"
                       title={isCollapsed ? item.name : undefined}
                       onClick={() => {
-                        collapseRailImmediately();
                         setView(item.key);
                       }}
                       className={`relative w-full h-[34px] flex items-center text-[13.5px] transition-colors duration-150 ${
@@ -443,7 +425,6 @@ export function Sidebar() {
             <button
               type="button"
               onClick={() => {
-                collapseRailImmediately();
                 if (updateState.status === 'ready') {
                   void relaunchToApplyUpdate();
                 } else {
@@ -474,7 +455,6 @@ export function Sidebar() {
             <button
               type="button"
               onClick={() => {
-                collapseRailImmediately();
                 if (syncStatus === 'error') {
                   void retryFailedWrites();
                 } else {
@@ -515,7 +495,6 @@ export function Sidebar() {
             <button
               type="button"
               onClick={() => {
-                collapseRailImmediately();
                 setMobileModalOpen(true);
               }}
               title={t.mobileNavBtn}

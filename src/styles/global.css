@@ -43,7 +43,7 @@
     background: var(--bg-card);
     border: 1px solid var(--hairline);
     border-radius: 11px;
-    box-shadow: none;
+    box-shadow: var(--shadow-card);
   }
 
   /* Glass Keycap Badge */
@@ -303,7 +303,7 @@
     backdrop-filter: blur(18px);
     border: 0.5px solid var(--line);
     border-radius: 16px;
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, var(--lg-hi));
+    box-shadow: var(--paper-shadow);
   }
   .ap-paper-glass::after {
     content: "";
@@ -516,10 +516,10 @@
     text-decoration-color: color-mix(in srgb, var(--accent) 60%, currentColor);
   }
 
-  /* 卡片式代码块与双主题海图语法高亮（浅色柔和冷雾纸底 / 深色深海石墨底） */
+  /* 卡片式代码块与双主题海图语法高亮（浅色柔和冷雾纸底 / 深色内凹午夜代码卡） */
   .ap-prose-doc pre {
     background: var(--code-card-bg);
-    border: 0.5px solid var(--line);
+    border: 0.5px solid var(--code-card-border);
     color: var(--code-fg);
   }
   .ap-prose-doc pre.ap-code-nowrap {
@@ -529,7 +529,7 @@
   .ap-code-card {
     margin: 0.95em 0;
     border-radius: 11px;
-    border: 0.5px solid var(--line);
+    border: 0.5px solid var(--code-card-border);
     background: var(--code-card-bg);
     color: var(--code-fg);
   }

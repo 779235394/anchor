@@ -196,6 +196,15 @@ export interface AppConfig {
   docsSidebarWidth?: number;
   docsSortBy?: 'manual' | 'name' | 'updated';
   mobileAutoStopMinutes?: number;
+  /** 已挂载外部知识库根列表（本机私有配置，不进 Git） */
+  docRoots?: Array<{
+    id: string;
+    path: string;
+    kind: 'folder' | 'file';
+    addedAt: number;
+  }>;
+  /** 外部文档重命名/移动时是否默认同时移动同名 `.assets/` 图片文件夹而不再弹窗询问 */
+  autoMoveDocAssetsOnRename?: boolean;
 }
 
 export interface GitAuth {

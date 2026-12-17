@@ -176,6 +176,8 @@ function formatHistoryTime(ts: number): string {
 interface DocHistoryModalProps {
   open: boolean;
   docRelPath: string;
+  /** 可选脱敏展示路径（外部根文档用于隐藏 `.ext/<rootId>/` 虚拟前缀） */
+  displayPath?: string;
   currentContent: string;
   lang: 'zh' | 'en';
   onRestore: (snapshotContent: string) => void | Promise<void>;
@@ -186,6 +188,7 @@ interface DocHistoryModalProps {
 export function DocHistoryModal({
   open,
   docRelPath,
+  displayPath,
   currentContent,
   lang,
   onRestore,
@@ -390,7 +393,7 @@ export function DocHistoryModal({
               {zh ? '单篇文档本地历史版本' : 'Document Local History'}
             </span>
             <span className="text-[12px] font-mono truncate max-w-[300px]" style={{ color: 'var(--text-4)' }}>
-              {docRelPath}
+              {displayPath || docRelPath}
             </span>
             {items.length > 0 && (
               <span className="text-[11px] hidden sm:inline shrink-0" style={{ color: 'var(--text-4)' }}>

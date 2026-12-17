@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronLeft,
   ChevronRight,
@@ -8,6 +8,8 @@ import {
   X,
 } from 'lucide-react';
 import { getBaseName, isPdfDocPath, stripDocExtension } from '@/domain/docs';
+import { buildRootDisplayNameMap, parseVirtualDocPath } from '@/domain/docRoots';
+import { useWorkbenchStore } from '@/store/workbenchStore';
 
 interface DocTabsBarProps {
   openTabs: string[];
@@ -54,6 +56,8 @@ export function DocTabsBar({
   onHideTabs,
 }: DocTabsBarProps) {
   const zh = lang !== 'en';
+  const docRoots = useWorkbenchStore((s) => s.docRoots);
+  const rootDisplayNames = useMemo(() => buildRootDisplayNameMap(docRoots), [docRoots]);
   const [ctxMenu, setCtxMenu] = useState<{ relPath: string; x: number; y: number } | null>(null);
   const [ctxMenuPos, setCtxMenuPos] = useState<{ top: number; left: number } | null>(null);
   const ctxMenuRef = useRef<HTMLDivElement | null>(null);
@@ -267,6 +271,12 @@ export function DocTabsBar({
             const isDirty = tabPath === dirtyDocPath;
             const isPdf = isPdfDocPath(tabPath);
             const label = stripDocExtension(getBaseName(tabPath));
+            const parsedTab = parseVirtualDocPath(tabPath);
+            let tabTitle = tabPath;
+            if (parsedTab.rootId) {
+              const rootLabel = rootDisplayNames[parsedTab.rootId] ?? parsedTab.rootId;
+              tabTitle = parsedTab.relPath ? `${rootLabel}/${parsedTab.relPath}` : rootLabel;
+            }
             const isDraggingThis = dragState?.srcPath === tabPath;
             const showInsertBefore = dragState !== null && dragState.targetIndex === tabIdx;
             const showInsertAfterLast =
@@ -284,7 +294,7 @@ export function DocTabsBar({
               <div
                 key={tabPath}
                 data-tab-path={tabPath}
-                title={tabPath}
+                title={tabTitle}
                 onPointerDown={(e) => handleTabPointerDown(e, tabPath, tabIdx)}
                 onClick={() => {
                   if (suppressTabClickRef.current) {

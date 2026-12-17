@@ -27,6 +27,13 @@ import {
   type DocTreeNode,
 } from '@/domain/docs';
 import { isImeComposing } from '@/hooks/useDialogA11y';
+import {
+  buildRootDisplayNameMap,
+  makeExternalRootVirtualPath,
+  parseVirtualDocPath,
+  toVirtualDocPath,
+} from '@/domain/docRoots';
+import { useWorkbenchStore } from '@/store/workbenchStore';
 
 type PickerTab = 'recommended' | 'open' | 'pinned' | 'tree';
 
@@ -124,6 +131,8 @@ export function SecondaryDocPicker({
   onClose,
 }: SecondaryDocPickerProps) {
   const zh = lang !== 'en';
+  const docRoots = useWorkbenchStore((s) => s.docRoots);
+  const rootDisplayNames = useMemo(() => buildRootDisplayNameMap(docRoots), [docRoots]);
   const [query, setQuery] = useState('');
   const [tab, setTab] = useState<PickerTab>('recommended');
   const [activeIdx, setActiveIdx] = useState(0);
@@ -171,12 +180,16 @@ export function SecondaryDocPicker({
     const scored: Array<{ entry: DocEntry; score: number }> = [];
     for (const entry of fileEntries) {
       const title = stripDocExtension(entry.name).toLowerCase();
-      const rel = entry.relPath.toLowerCase();
+      const parsed = parseVirtualDocPath(entry.relPath);
+      const rootLabel = parsed.rootId ? (rootDisplayNames[parsed.rootId] ?? '') : '';
+      const searchablePath = parsed.rootId
+        ? `${rootLabel}/${parsed.relPath}`.toLowerCase()
+        : entry.relPath.toLowerCase();
       let score = -1;
       if (title === q) score = 100;
       else if (title.startsWith(q)) score = 80;
       else if (title.includes(q)) score = 60;
-      else if (rel.includes(q)) score = 30;
+      else if (searchablePath.includes(q)) score = 30;
       if (score >= 0) {
         // 非主文档略微加权，方便优先定位待对照的另一篇文档
         if (entry.relPath !== primaryDocPath) {
@@ -187,7 +200,7 @@ export function SecondaryDocPicker({
     }
     scored.sort((a, b) => b.score - a.score || b.entry.updatedAt - a.entry.updatedAt);
     return scored.map((s) => s.entry);
-  }, [fileEntries, isSearching, primaryDocPath, trimmedQuery]);
+  }, [fileEntries, isSearching, primaryDocPath, rootDisplayNames, trimmedQuery]);
 
   // 推荐 / 已打开 / 收藏三态分组列表
   const groupedSections = useMemo<PickerGroup[]>(() => {
@@ -268,10 +281,52 @@ export function SecondaryDocPicker({
     return groups;
   }, [fileEntries, fileMap, isSearching, openTabs, pinnedDocs, primaryDocPath, tab, zh]);
 
-  const treeNodes = useMemo<DocTreeNode[]>(
-    () => (tab === 'tree' && !isSearching ? buildDocTree(docEntries, sortBy, docOrder) : []),
-    [docEntries, docOrder, isSearching, sortBy, tab],
-  );
+  const treeGroups = useMemo<Array<{ id: string; label: string; nodes: DocTreeNode[] }>>(() => {
+    if (tab !== 'tree' || isSearching) return [];
+    const workspaceEntries = docEntries.filter((e) => !parseVirtualDocPath(e.relPath).rootId);
+    const hasExternal = docRoots.length > 0 || workspaceEntries.length !== docEntries.length;
+    if (!hasExternal) {
+      return [
+        {
+          id: 'workspace',
+          label: zh ? '工作区知识库' : 'Workspace',
+          nodes: buildDocTree(workspaceEntries, sortBy, docOrder),
+        },
+      ];
+    }
+
+    /** 将单根内相对树节点的 `relPath` 恢复为带虚拟根前缀的路径 */
+    const rewrapNodes = (rootId: string, nodes: DocTreeNode[]): DocTreeNode[] =>
+      nodes.map((n) => ({
+        entry: { ...n.entry, relPath: toVirtualDocPath(rootId, n.entry.relPath) },
+        children: rewrapNodes(rootId, n.children),
+      }));
+
+    const groups: Array<{ id: string; label: string; nodes: DocTreeNode[] }> = [];
+    if (workspaceEntries.length > 0) {
+      groups.push({
+        id: 'workspace',
+        label: zh ? '工作区知识库' : 'Workspace',
+        nodes: buildDocTree(workspaceEntries, sortBy, docOrder),
+      });
+    }
+    for (const root of docRoots) {
+      const prefix = `${makeExternalRootVirtualPath(root.id)}/`;
+      const stripped: DocEntry[] = [];
+      for (const entry of docEntries) {
+        if (!entry.relPath.startsWith(prefix)) continue;
+        stripped.push({ ...entry, relPath: entry.relPath.slice(prefix.length) });
+      }
+      if (stripped.length === 0) continue;
+      const extSort: DocSortBy = sortBy === 'manual' ? 'name' : sortBy;
+      groups.push({
+        id: root.id,
+        label: rootDisplayNames[root.id] ?? root.name,
+        nodes: rewrapNodes(root.id, buildDocTree(stripped, extSort, {})),
+      });
+    }
+    return groups;
+  }, [docEntries, docOrder, docRoots, isSearching, rootDisplayNames, sortBy, tab, zh]);
 
   // 可键盘上下导航的扁平文档序列（搜索态与分组态均支持纯键盘快选）
   const flatNavEntries = useMemo<DocEntry[]>(() => {
@@ -309,7 +364,15 @@ export function SecondaryDocPicker({
     const isOpened = openTabSet.has(entry.relPath);
     const isActive = navIdx === activeIdx;
     const title = stripDocExtension(getBaseName(entry.relPath));
-    const parentDir = getParentRelPath(entry.relPath);
+    const parsedEntry = parseVirtualDocPath(entry.relPath);
+    const rootLabel = parsedEntry.rootId ? (rootDisplayNames[parsedEntry.rootId] ?? '') : '';
+    const innerParent = parsedEntry.rootId
+      ? getParentRelPath(parsedEntry.relPath)
+      : getParentRelPath(entry.relPath);
+    let parentDir = innerParent;
+    if (parsedEntry.rootId) {
+      parentDir = innerParent ? `${rootLabel}/${innerParent}` : rootLabel;
+    }
     const timeLabel = formatRelativeDocTime(entry.updatedAt, zh);
 
     let rowBg = 'transparent';
@@ -695,7 +758,25 @@ export function SecondaryDocPicker({
           }
 
           if (tab === 'tree') {
-            return <div className="space-y-0.5">{renderDirectoryTree(treeNodes, 0)}</div>;
+            if (treeGroups.length <= 1) {
+              const singleNodes = treeGroups[0]?.nodes ?? [];
+              return <div className="space-y-0.5">{renderDirectoryTree(singleNodes, 0)}</div>;
+            }
+            return (
+              <div className="space-y-2.5">
+                {treeGroups.map((group) => (
+                  <div key={group.id} className="space-y-0.5">
+                    <div
+                      className="px-2 py-0.5 text-[11px] font-medium truncate"
+                      style={{ color: 'var(--text-4)' }}
+                    >
+                      {group.label}
+                    </div>
+                    {renderDirectoryTree(group.nodes, 0)}
+                  </div>
+                ))}
+              </div>
+            );
           }
 
           if (groupedSections.length === 0) {

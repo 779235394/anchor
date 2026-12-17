@@ -523,9 +523,9 @@ export function SettingsView() {
           })}
         </aside>
 
-        {/* 右侧无大卡分组行内容区 */}
-        <div className="flex-1 min-w-0 h-full overflow-y-auto px-8 py-4 pb-10">
-          <div className="max-w-[780px] space-y-6">
+        {/* 右侧无大卡分组行内容区（宽屏下水平居中，保持舒适的阅读与操作跨度） */}
+        <div className="flex-1 min-w-0 h-full overflow-y-auto px-8 py-5 pb-10">
+          <div className="w-full max-w-[840px] mx-auto space-y-6">
 
         {/* 1. 外观 */}
         {activeCategory === 'appearance' && (
@@ -1270,9 +1270,14 @@ export function SettingsView() {
         {activeCategory === 'backup' && (
         <div className="space-y-6">
         <section className="space-y-3">
-          <div className="flex items-center gap-2">
-            <History className="w-4 h-4" style={{ color: 'var(--accent)' }} />
-            <h2 className="text-[16px] font-semibold">{t.secSnapshots}</h2>
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <History className="w-4 h-4" style={{ color: 'var(--accent)' }} />
+              <h2 className="text-[16px] font-semibold">{t.secSnapshots}</h2>
+            </div>
+            <p className="text-[12.5px] leading-relaxed" style={{ color: 'var(--text-3)' }}>
+              {t.secSnapshotsScope}
+            </p>
           </div>
           {snapshots.length === 0 ? (
             <p className="text-[12.5px]" style={{ color: 'var(--text-3)' }}>

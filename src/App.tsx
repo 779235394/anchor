@@ -2,6 +2,7 @@ import { lazy, Suspense, useEffect, useState, type ReactNode } from 'react';
 import { AlertTriangle, X } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import { isAccentColor, type ViewKey } from '@/domain/types';
+import { toVirtualDocPath, type SystemOpenPathResult } from '@/domain/docRoots';
 import { flushRegisteredBeforeHooks, useWorkbenchStore } from '@/store/workbenchStore';
 import { Sidebar } from '@/components/Sidebar';
 import { PermissionPromptModal } from '@/components/PermissionPromptModal';
@@ -332,6 +333,77 @@ export function App() {
     }, AUTO_UPDATE_INTERVAL_MS);
     return () => clearInterval(timer);
   }, [ready, checkForUpdates]);
+
+  // 接管操作系统级「打开方式 / 拖到程序坞 / 命令行打开」结果：冷启动消费队列 + 运行期实时监听
+  useEffect(() => {
+    if (!ready || !isTauriRuntime()) return;
+    let disposed = false;
+    let unlistenOpenPaths: (() => void) | null = null;
+
+    /** 统一处理一批系统级打开路径：同步迁移吸收的单文件根、刷新外部根并定位最后一项 */
+    const handleSystemOpenResults = async (results: SystemOpenPathResult[]) => {
+      if (disposed || !Array.isArray(results) || results.length === 0) return;
+      const st = useWorkbenchStore.getState();
+
+      for (const item of results) {
+        if (item.rootId && item.absorbedFileRoots && item.absorbedFileRoots.length > 0) {
+          st.migrateAbsorbedDocRoots(item.absorbedFileRoots, item.rootId);
+        }
+      }
+
+      await st.refreshDocRoots();
+      if (disposed) return;
+
+      let lastDocPath: string | null = null;
+      let lastDirPath: string | null = null;
+      for (const item of results) {
+        if (item.kind === 'ignored') {
+          if (item.message) {
+            useWorkbenchStore.getState().pushToast(item.message, 'info');
+          }
+          continue;
+        }
+        if (item.kind === 'workspaceDoc' && item.relPath) {
+          lastDocPath = item.relPath;
+        } else if (item.kind === 'externalDoc' && item.rootId && item.relPath) {
+          lastDocPath = toVirtualDocPath(item.rootId, item.relPath);
+        } else if (item.kind === 'workspaceDir') {
+          lastDirPath = item.relPath ?? '';
+        } else if (item.kind === 'externalFolder' && item.rootId) {
+          lastDirPath = toVirtualDocPath(item.rootId, item.relPath ?? '');
+        }
+      }
+
+      const latest = useWorkbenchStore.getState();
+      if (lastDocPath) {
+        latest.openDoc(lastDocPath);
+      } else if (lastDirPath !== null) {
+        latest.focusDocDir(lastDirPath);
+      }
+    };
+
+    void storageApi
+      .takePendingOpenPaths()
+      .then((pending) => handleSystemOpenResults(pending))
+      .catch(() => {});
+
+    void storageApi
+      .onAppOpenPaths((results) => {
+        void handleSystemOpenResults(results);
+      })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlistenOpenPaths = fn;
+        }
+      });
+
+    return () => {
+      disposed = true;
+      unlistenOpenPaths?.();
+    };
+  }, [ready]);
 
   // 官网 `?demo=1` 演示模式控制桥（桌面运行时严格关闭，按需动态导入避免混入桌面主包）
   useEffect(() => {

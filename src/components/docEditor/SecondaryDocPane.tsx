@@ -20,6 +20,13 @@ import {
 
 const LazyDocPdfViewer = lazy(() => import('@/components/DocPdfViewer'));
 import { parseMarkdownImageTarget, toggleMarkdownTaskItem } from '@/domain/markdown';
+import {
+  buildExternalAssetCacheKey,
+  buildRootDisplayNameMap,
+  classifyDocAssetRef,
+  getDocRootId,
+  parseVirtualDocPath,
+} from '@/domain/docRoots';
 import { workspaceImageCache } from '@/services/boundedImageCache';
 import { isTauriRuntime, storageApi } from '@/services/storage';
 import { isImeComposing } from '@/hooks/useDialogA11y';
@@ -97,6 +104,8 @@ export function SecondaryDocPane({
   const [diskContent, setDiskContent] = useState('');
   /** 标识当前内存正文归属的文档路径，防止切换文档异步读盘期间发生跨文件覆盖 */
   const [loadedPath, setLoadedPath] = useState<string | null>(null);
+  /** 副文档读取失败提示（如非 UTF-8 编码或文件不可访问，期间强制只读禁写） */
+  const [readError, setReadError] = useState<string | null>(null);
   const [mode, setMode] = useState<'view' | 'edit'>('view');
   const [imageDataMap, setImageDataMap] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
@@ -312,12 +321,14 @@ export function SecondaryDocPane({
     setPickerOpen(false);
     if (!mountedPath) {
       setLoadedPath(null);
+      setReadError(null);
       setContent('');
       setDiskContent('');
       setImageDataMap({});
       return;
     }
     if (isPdfDocPath(mountedPath)) {
+      setReadError(null);
       setContent('');
       setDiskContent('');
       setImageDataMap({});
@@ -326,20 +337,25 @@ export function SecondaryDocPane({
     }
     let cancelled = false;
     setLoadedPath(null);
+    setReadError(null);
     setImageDataMap({});
     void storageApi
       .readDocFile(mountedPath)
       .then((file) => {
         if (cancelled) return;
+        setReadError(null);
         setContent(file.content);
         setDiskContent(file.content);
         setLoadedPath(mountedPath);
       })
-      .catch(() => {
+      .catch((err) => {
         if (!cancelled) {
+          const msg = err instanceof Error ? err.message : String(err);
           setContent('');
           setDiskContent('');
-          setLoadedPath(mountedPath);
+          setLoadedPath(null);
+          setReadError(msg || (zh ? '无法读取该文档' : 'Failed to read document'));
+          setMode('view');
         }
       });
     return () => {
@@ -423,26 +439,39 @@ export function SecondaryDocPane({
     };
   }, [pickerOpen]);
 
-  // 解析副文档中的工作区附件图片（仅在正文已匹配当前副文档路径时解析）
+  // 解析副文档中的工作区附件或外部挂载根本地图片（仅在正文已匹配当前副文档路径时解析）
   useEffect(() => {
     if (!docRelPath || !isTauriRuntime() || loadedPath !== docRelPath || !content.includes('![')) {
       return;
     }
     let cancelled = false;
+    const rootId = getDocRootId(docRelPath);
     const regex = /!\[[^\]]*\]\(([^)\n]+)\)/g;
-    const needed: Array<{ mdSrc: string; attRel: string }> = [];
+    const needed: Array<{ mdSrc: string; cacheKey: string; attRel?: string }> = [];
     const hits: Record<string, string> = {};
     let m: RegExpExecArray | null;
     while ((m = regex.exec(content)) !== null) {
       const mdSrc = parseMarkdownImageTarget(m[1]);
       if (!mdSrc || hits[mdSrc]) continue;
-      const attRel = extractWorkspaceAttachmentRelPath(mdSrc);
-      if (!attRel) continue;
-      const cached = workspaceImageCache.get(attRel);
-      if (cached) {
-        hits[mdSrc] = cached;
-      } else if (!workspaceImageCache.hasFailed(attRel)) {
-        needed.push({ mdSrc, attRel });
+      if (rootId) {
+        const ref = classifyDocAssetRef(mdSrc);
+        if (ref.kind !== 'local' || !ref.target) continue;
+        const cacheKey = buildExternalAssetCacheKey(rootId, docRelPath, ref.target);
+        const cached = workspaceImageCache.get(cacheKey);
+        if (cached) {
+          hits[mdSrc] = cached;
+        } else if (!workspaceImageCache.hasFailed(cacheKey)) {
+          needed.push({ mdSrc, cacheKey });
+        }
+      } else {
+        const attRel = extractWorkspaceAttachmentRelPath(mdSrc);
+        if (!attRel) continue;
+        const cached = workspaceImageCache.get(attRel);
+        if (cached) {
+          hits[mdSrc] = cached;
+        } else if (!workspaceImageCache.hasFailed(attRel)) {
+          needed.push({ mdSrc, cacheKey: attRel, attRel });
+        }
       }
     }
     if (Object.keys(hits).length > 0) {
@@ -450,17 +479,19 @@ export function SecondaryDocPane({
     }
     if (needed.length === 0) return;
     void Promise.all(
-      needed.map(async ({ mdSrc, attRel }) => {
+      needed.map(async ({ mdSrc, cacheKey, attRel }) => {
         try {
-          const url = await storageApi.readAttachmentDataUrl(attRel);
+          const url = rootId
+            ? await storageApi.readDocAssetDataUrl(docRelPath, mdSrc)
+            : await storageApi.readAttachmentDataUrl(attRel ?? '');
           if (url) {
-            workspaceImageCache.set(attRel, url);
+            workspaceImageCache.set(cacheKey, url);
             return [mdSrc, url] as const;
           }
-          workspaceImageCache.markFailed(attRel);
+          workspaceImageCache.markFailed(cacheKey);
           return null;
         } catch {
-          workspaceImageCache.markFailed(attRel);
+          workspaceImageCache.markFailed(cacheKey);
           return null;
         }
       }),
@@ -508,9 +539,25 @@ export function SecondaryDocPane({
     [docRelPath, flushSecondary, onSelectDoc],
   );
 
+  const docRoots = useWorkbenchStore((s) => s.docRoots);
+  const rootDisplayNames = buildRootDisplayNameMap(docRoots);
+  const parsedSecondary = parseVirtualDocPath(docRelPath);
   const isSecondaryPdf = isPdfDocPath(docRelPath);
   const docTitle = docRelPath ? stripDocExtension(getBaseName(docRelPath)) : '';
-  const docParentDir = docRelPath ? getParentRelPath(docRelPath) : '';
+  let docParentDir = '';
+  let docDisplayPath = docRelPath;
+  if (docRelPath) {
+    if (parsedSecondary.rootId) {
+      const rootLabel = rootDisplayNames[parsedSecondary.rootId] ?? parsedSecondary.rootId;
+      const innerParent = getParentRelPath(parsedSecondary.relPath);
+      docParentDir = innerParent ? `${rootLabel}/${innerParent}` : rootLabel;
+      docDisplayPath = parsedSecondary.relPath
+        ? `${rootLabel}/${parsedSecondary.relPath}`
+        : rootLabel;
+    } else {
+      docParentDir = getParentRelPath(docRelPath);
+    }
+  }
 
   let headerTitleArea: React.ReactNode;
   if (isPickingMode) {
@@ -529,7 +576,11 @@ export function SecondaryDocPane({
           ref={pickerTriggerRef}
           type="button"
           onClick={() => setPickerOpen((v) => !v)}
-          title={zh ? `切换对照文档 · ${docRelPath}` : `Switch compared document · ${docRelPath}`}
+          title={
+            zh
+              ? `切换对照文档 · ${docDisplayPath}`
+              : `Switch compared document · ${docDisplayPath}`
+          }
           className="h-7 px-1.5 rounded-[7px] inline-flex items-center gap-1.5 min-w-0 max-w-full hover:bg-[var(--bg-subtle-hover)] ap-ease"
           style={{
             background: pickerOpen ? 'var(--accent-soft)' : 'transparent',
@@ -569,7 +620,7 @@ export function SecondaryDocPane({
   }
 
   let modeControlEl: React.ReactNode = null;
-  if (!isPickingMode && !isSecondaryPdf) {
+  if (!isPickingMode && !isSecondaryPdf && !readError) {
     if (isSameAsPrimary) {
       modeControlEl = (
         <span
@@ -776,6 +827,18 @@ export function SecondaryDocPane({
               </Suspense>
             );
           }
+          if (readError) {
+            return (
+              <div className="h-full flex flex-col items-center justify-center gap-2 text-center px-6">
+                <div className="text-[13px] font-medium" style={{ color: 'var(--status-orange)' }}>
+                  {zh ? '当前文档无法以只读或编辑模式打开' : 'Unable to open this document'}
+                </div>
+                <div className="text-[12px] max-w-[360px] break-words" style={{ color: 'var(--text-3)' }}>
+                  {readError}
+                </div>
+              </div>
+            );
+          }
           if (loadedPath !== docRelPath) {
             return (
               <div
@@ -834,7 +897,13 @@ export function SecondaryDocPane({
               recentDocPaths={openTabs}
               imageDataMap={imageDataMap}
               onChange={handleSecondaryChange}
-              onManualSave={(latestMd) => void flushSecondary(docRelPath, latestMd)}
+              onManualSave={(latestMd) => {
+                if (latestMd !== undefined) {
+                  void flushSecondary(docRelPath, latestMd);
+                } else {
+                  void flushSecondary(docRelPath);
+                }
+              }}
               onImageStored={(mdSrc, dataUrl) =>
                 setImageDataMap((prev) => ({ ...prev, [mdSrc]: dataUrl }))
               }

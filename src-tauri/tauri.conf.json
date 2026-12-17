@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Anchor",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "identifier": "com.anchor.workbench",
   "build": {
     "beforeDevCommand": "pnpm dev",
@@ -23,6 +23,16 @@
     "shortDescription": "Anchor — Local-First Personal Workspace",
     "longDescription": "Anchor is a local-first cross-platform personal workspace built with a Deep Sea and Liquid Glass design language. It integrates Today Gauge tasks, four-column Kanban, lunar calendar scheduling, Chartroom Markdown and PDF knowledge base, global quick capture, floating sticky notes, top clothesline clipboard history, window screenshot with offline OCR translation and screen pins, Ship Log reviews, Git sync, and QR mobile access.",
     "copyright": "Copyright © 2026 Anchor. All rights reserved.",
+    "fileAssociations": [
+      {
+        "ext": ["md", "markdown"],
+        "name": "Markdown",
+        "description": "Markdown Document",
+        "role": "Editor",
+        "mimeType": "text/markdown",
+        "rank": "Alternate"
+      }
+    ],
     "createUpdaterArtifacts": true,
     "externalBin": [
       "binaries/cloudflared"

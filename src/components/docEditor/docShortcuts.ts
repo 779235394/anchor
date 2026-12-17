@@ -487,6 +487,24 @@ export const DOC_SHORTCUT_CATALOG: ReadonlyArray<DocShortcutItem> = [
     win: 'Mod+[ / ]',
     keywords: ['history', 'back', 'forward', 'ls', '后退', '前进'],
   },
+  {
+    id: 'openFile',
+    group: 'views',
+    labelZh: '打开本地文档',
+    labelEn: 'Open Local Document',
+    mac: 'Mod+O',
+    win: 'Mod+O',
+    keywords: ['open', 'file', 'doc', 'markdown', 'dk', 'wd', '打开', '文档'],
+  },
+  {
+    id: 'openFolder',
+    group: 'views',
+    labelZh: '打开本地文件夹',
+    labelEn: 'Open Local Folder',
+    mac: 'Mod+Shift+O',
+    win: 'Mod+Shift+O',
+    keywords: ['open', 'folder', 'dir', 'dk', 'wjj', '打开', '文件夹', '目录'],
+  },
 ];
 
 const SHORTCUT_MAP = new Map<string, DocShortcutItem>(

@@ -11,6 +11,7 @@ import {
   stripDocExtension,
   type DocEntry,
 } from '@/domain/docs';
+import { isSameDocRoot, parseVirtualDocPath } from '@/domain/docRoots';
 import { storageApi } from '@/services/storage';
 
 export interface DocWikilinkCandidate {
@@ -73,7 +74,10 @@ export function buildWikilinkDocCandidates(
   const currentDir = getParentRelPath(currentDocRelPath);
 
   if (hashIdx >= 0) {
-    const docPart = normalizeDocLookupToken(query.slice(0, hashIdx)).replace(/\.md$/i, '');
+    const docPart = normalizeDocLookupToken(query.slice(0, hashIdx)).replace(
+      /\.(?:md|markdown)$/i,
+      '',
+    );
     const headingPart = query.slice(hashIdx + 1).trim().toLowerCase();
 
     if (!docPart) {
@@ -126,9 +130,15 @@ export function buildWikilinkDocCandidates(
   }
 
   const q = normalizeDocLookupToken(query);
-  const qNoExt = q.replace(/\.(?:md|pdf)$/i, '');
+  const qNoExt = q.replace(/\.(?:md|markdown|pdf)$/i, '');
   const qTokens = qNoExt.split(/\s+/).filter(Boolean);
-  const docs = docEntries.filter((e) => !e.isDir && e.relPath !== currentDocRelPath);
+  // 双链补全严格限定在同一知识库根内，防止生成跨根失效相对链接
+  const docs = docEntries.filter(
+    (e) =>
+      !e.isDir &&
+      e.relPath !== currentDocRelPath &&
+      isSameDocRoot(e.relPath, currentDocRelPath),
+  );
   const recentRankMap = new Map<string, number>();
   if (recentDocPaths && recentDocPaths.length > 0) {
     recentDocPaths.forEach((p, idx) => {
@@ -140,7 +150,7 @@ export function buildWikilinkDocCandidates(
   for (const entry of docs) {
     const base = stripDocExtension(entry.name);
     const lowerBase = base.toLowerCase();
-    const lowerRel = entry.relPath.toLowerCase();
+    const lowerRel = parseVirtualDocPath(entry.relPath).relPath.toLowerCase();
     let score = 0;
     if (!q) {
       score = getParentRelPath(entry.relPath) === currentDir ? 30 : 10;
@@ -180,7 +190,8 @@ export function buildWikilinkDocCandidates(
     const isPdf = isPdfDocPath(entry.relPath);
     const title = stripDocExtension(entry.name);
     const relPath = computeRelativeDocPath(currentDocRelPath, entry.relPath);
-    const parent = getParentRelPath(entry.relPath);
+    const innerRel = parseVirtualDocPath(entry.relPath).relPath;
+    const parent = getParentRelPath(innerRel);
     const subtitle = isPdf ? `PDF · ${parent || '/'}` : parent || '/';
     return {
       id: `doc-${entry.relPath}`,
@@ -210,7 +221,10 @@ export function useWikilinkRemoteHeadings(
       setResolved(null);
       return;
     }
-    const docPart = normalizeDocLookupToken(query.slice(0, query.indexOf('#'))).replace(/\.md$/i, '');
+    const docPart = normalizeDocLookupToken(query.slice(0, query.indexOf('#'))).replace(
+      /\.(?:md|markdown)$/i,
+      '',
+    );
     if (!docPart) {
       setResolved(null);
       return;
@@ -220,9 +234,10 @@ export function useWikilinkRemoteHeadings(
         !e.isDir &&
         !isPdfDocPath(e.relPath) &&
         e.relPath !== currentDocRelPath &&
+        isSameDocRoot(e.relPath, currentDocRelPath) &&
         (stripDocExtension(e.name).toLowerCase() === docPart ||
           stripDocExtension(e.name).toLowerCase().includes(docPart) ||
-          e.relPath.toLowerCase().includes(docPart)),
+          parseVirtualDocPath(e.relPath).relPath.toLowerCase().includes(docPart)),
     );
     if (!matched) {
       setResolved(null);

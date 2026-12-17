@@ -39,6 +39,12 @@ import { rolloverPersonalTasks } from '@/domain/rollover';
 import { shouldRunFocusExternalSync } from '@/domain/focusSync';
 import { markdownToPlainText } from '@/domain/markdown';
 import {
+  buildAbsorbedFileRootsPathMap,
+  filterWorkspaceDocOrder,
+  type AbsorbedFileRoot,
+  type DocRootInfo,
+} from '@/domain/docRoots';
+import {
   defaultQuickCaptureShortcut,
   defaultStickyShortcut,
   isTauriRuntime,
@@ -229,6 +235,8 @@ function readSavedKnowledgePrefs(): SavedKnowledgePrefs {
 /** 按工作区维度持久化的知识库目录展开态与打开文档会话 */
 export interface SavedKnowledgeWorkspaceSession {
   expandedDirs: Record<string, boolean>;
+  /** 多根目录树下处于折叠态的根节点集合（键为 `__workspace__` 或外部根 `id`） */
+  collapsedRoots?: Record<string, boolean>;
   lastActiveDocPath: string | null;
   openTabs: string[];
   pinnedTabs: string[];
@@ -255,8 +263,15 @@ export function readKnowledgeWorkspaceSession(
         if (v === true) expandedDirs[k] = true;
       }
     }
+    const collapsedRoots: Record<string, boolean> = {};
+    if (hit.collapsedRoots && typeof hit.collapsedRoots === 'object') {
+      for (const [k, v] of Object.entries(hit.collapsedRoots)) {
+        if (v === true) collapsedRoots[k] = true;
+      }
+    }
     return {
       expandedDirs,
+      collapsedRoots,
       lastActiveDocPath: typeof hit.lastActiveDocPath === 'string' ? hit.lastActiveDocPath : null,
       openTabs: Array.isArray(hit.openTabs)
         ? hit.openTabs.filter((x): x is string => typeof x === 'string')
@@ -285,9 +300,16 @@ export function writeKnowledgeWorkspaceSession(
     for (const [k, v] of Object.entries(session.expandedDirs)) {
       if (v) compactExpanded[k] = true;
     }
+    const compactCollapsedRoots: Record<string, boolean> = {};
+    if (session.collapsedRoots) {
+      for (const [k, v] of Object.entries(session.collapsedRoots)) {
+        if (v) compactCollapsedRoots[k] = true;
+      }
+    }
     delete all[scopeKey];
     all[scopeKey] = {
       expandedDirs: compactExpanded,
+      collapsedRoots: compactCollapsedRoots,
       lastActiveDocPath: session.lastActiveDocPath,
       openTabs: session.openTabs.slice(0, 24),
       pinnedTabs: session.pinnedTabs.slice(0, 24),
@@ -398,6 +420,11 @@ interface WorkbenchState {
   quickCapturePreviewOpen: boolean;
   taskProjectFilter: string;
   activeDocPath: string | null;
+  /** 已挂载的外部本地文件夹与单文件根运行态列表（仅存本机，不参与 Git 同步） */
+  docRoots: DocRootInfo[];
+  /** 外部/系统打开文件夹时请求知识库展开定位的目标虚拟目录路径与递增序号 */
+  focusedDocDirPath: string | null;
+  focusedDocDirSeq: number;
   /** 从搜索面板或日程跳转到指定灵感卡片的目标编号与递增序号 */
   focusedNoteId: string | null;
   focusedNoteSeq: number;
@@ -453,6 +480,14 @@ interface WorkbenchState {
   setTaskProjectFilter: (projectId: string) => void;
   setActiveDocPath: (relPath: string | null) => void;
   openDoc: (relPath: string) => void;
+  /** 刷新已挂载外部文档根列表与可用性状态 */
+  refreshDocRoots: () => Promise<DocRootInfo[]>;
+  /** 跳转到知识库并展开定位指定虚拟目录路径 */
+  focusDocDir: (virtualDirPath: string) => void;
+  /** 消费完目录定位请求后清空标记 */
+  clearFocusedDocDir: () => void;
+  /** 将被新文件夹根吸收的旧单文件根虚拟路径同步迁移至激活文档、标签、对照与收藏列表 */
+  migrateAbsorbedDocRoots: (absorbed: AbsorbedFileRoot[], newRootId: string) => void;
   /** 跳转到灵感视图并定位高亮指定灵感卡片 */
   focusNote: (noteId: string) => void;
   /** 消费完灵感定位状态后清空标记 */
@@ -844,6 +879,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
     quickCapturePreviewOpen: false,
     taskProjectFilter: '',
     activeDocPath: null,
+    docRoots: [],
+    focusedDocDirPath: null,
+    focusedDocDirSeq: 0,
     focusedNoteId: null,
     focusedNoteSeq: 0,
     viewState: createDefaultViewState(initialToday),
@@ -1028,6 +1066,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
       });
 
       syncTrayForData(next, effectiveConfig.lang, true);
+      if (isTauriRuntime()) {
+        void get().refreshDocRoots();
+      }
 
       if (touchedShards.length > 0) {
         schedulePersist(touchedShards);
@@ -1547,6 +1588,93 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
       }
       set({ view: 'knowledge', inspector: null, activeDocPath: relPath });
     },
+    refreshDocRoots: async () => {
+      if (!isTauriRuntime()) {
+        set({ docRoots: [] });
+        return [];
+      }
+      try {
+        const roots = await storageApi.listDocRoots();
+        set({ docRoots: roots });
+        return roots;
+      } catch {
+        return get().docRoots;
+      }
+    },
+    focusDocDir: (virtualDirPath) => {
+      const seq = ++navSeq;
+      const currentView = get().view;
+      if (currentView !== 'knowledge') {
+        const pending = runBeforeFlushHooksSmart();
+        if (pending) {
+          void pending.finally(() => {
+            if (seq === navSeq) {
+              set((s) => ({
+                view: 'knowledge',
+                inspector: null,
+                focusedDocDirPath: virtualDirPath,
+                focusedDocDirSeq: s.focusedDocDirSeq + 1,
+              }));
+            }
+          });
+          return;
+        }
+      }
+      set((s) => ({
+        view: 'knowledge',
+        inspector: null,
+        focusedDocDirPath: virtualDirPath,
+        focusedDocDirSeq: s.focusedDocDirSeq + 1,
+      }));
+    },
+    clearFocusedDocDir: () => set({ focusedDocDirPath: null }),
+    migrateAbsorbedDocRoots: (absorbed, newRootId) => {
+      const pathMap = buildAbsorbedFileRootsPathMap(absorbed, newRootId);
+      if (pathMap.size === 0) return;
+
+      const remapUnique = (list: string[]): string[] => {
+        const out: string[] = [];
+        for (const p of list) {
+          const mapped = pathMap.get(p) ?? p;
+          if (!out.includes(mapped)) {
+            out.push(mapped);
+          }
+        }
+        return out;
+      };
+
+      const st = get();
+      const curActive = st.activeDocPath;
+      const nextActive = curActive ? (pathMap.get(curActive) ?? curActive) : null;
+      const kv = st.viewState.knowledge;
+      const nextOpenTabs = remapUnique(kv.openTabs);
+      const nextPinnedTabs = remapUnique(kv.pinnedTabs);
+      const nextSecondary = kv.secondaryDocPath
+        ? (pathMap.get(kv.secondaryDocPath) ?? kv.secondaryDocPath)
+        : kv.secondaryDocPath;
+
+      set((s) => ({
+        activeDocPath: nextActive,
+        viewState: {
+          ...s.viewState,
+          knowledge: {
+            ...s.viewState.knowledge,
+            openTabs: nextOpenTabs,
+            pinnedTabs: nextPinnedTabs,
+            secondaryDocPath: nextSecondary,
+          },
+        },
+      }));
+
+      const curPinned = st.config.pinnedDocs ?? [];
+      const nextPinned = remapUnique(curPinned);
+      const pinnedChanged =
+        nextPinned.length !== curPinned.length ||
+        nextPinned.some((item, idx) => item !== curPinned[idx]);
+      if (pinnedChanged) {
+        void get().updateConfig({ pinnedDocs: nextPinned });
+      }
+    },
     togglePinDoc: async (relPath) => {
       const current = get().config.pinnedDocs ?? [];
       const next = current.includes(relPath)
@@ -1555,12 +1683,13 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
       await get().updateConfig({ pinnedDocs: next });
     },
     setDocOrder: (docOrder) => {
+      const cleanOrder = filterWorkspaceDocOrder(docOrder);
       const prev = get().data;
       const next: WorkspaceData = {
         ...prev,
         meta: {
           ...prev.meta,
-          docOrder,
+          docOrder: cleanOrder,
           docOrderUpdatedAt: Date.now(),
         },
       };
@@ -1701,6 +1830,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
           syncStatus: 'saved',
         });
         syncTrayForData(next, config.lang);
+        if (isTauriRuntime()) {
+          void get().refreshDocRoots();
+        }
         if (touchedShards.length) schedulePersist(touchedShards);
         get().pushToast(config.lang === 'zh' ? '已切换数据目录' : 'Data folder switched');
       } catch (err) {
@@ -1745,6 +1877,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
           syncStatus: 'saved',
         });
         syncTrayForData(next, config.lang);
+        if (isTauriRuntime()) {
+          void get().refreshDocRoots();
+        }
         if (touchedShards.length) schedulePersist(touchedShards);
         get().pushToast(
           gitMode

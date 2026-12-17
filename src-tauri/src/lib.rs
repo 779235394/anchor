@@ -4,6 +4,7 @@ mod clipboard_monitor;
 mod clipboard_store;
 #[cfg(target_os = "windows")]
 mod clipboard_win;
+mod doc_roots;
 mod docs;
 mod git_sync;
 mod hotkey_diag; // [DEBUG-hk91]
@@ -46,13 +47,22 @@ use translate::{
     TranslateRuntime, TranslationEngineInfo, TranslationLangPackStatus,
 };
 
+use doc_roots::{
+    handle_system_open_path, import_external_doc_asset_path, list_doc_roots, mount_file_root,
+    mount_file_root_parent, mount_folder_root, prune_overlapping_roots_for_data_dirs,
+    read_external_doc_asset, relocate_doc_root, resolve_doc_root, save_external_doc_asset_bytes,
+    unmount_doc_root, DocRootInfo, PendingOpenPathsState, PickDocRootResult, ResolvedDocRoot,
+    SystemOpenPathResult,
+};
 use docs::{
-    create_doc_folder, delete_doc_entry, import_doc_paths_into_dir, import_md_file_into_dir,
-    import_md_folder_into_dir, list_doc_history, list_docs_tree, migrate_doc_history_on_rename,
-    read_doc_file, read_doc_history_snapshot, read_doc_pdf_bytes,
-    record_doc_history_snapshot_with_options,
-    rename_doc_entry_with_rewrites, resolve_doc_path, search_docs, write_doc_file, DocEntry,
-    DocFileContent, DocHistoryEntry, DocSearchHit, FolderImportResult, PathsImportResult,
+    create_doc_folder_in_root, delete_doc_entry_in_root, import_doc_paths_in_root,
+    import_md_file_in_root, import_md_folder_in_root, list_doc_history_in_root,
+    list_docs_tree_in_root, migrate_doc_history_on_rename_in_root,
+    purge_doc_history_for_external_root, purge_search_index_for_path, read_doc_file_in_root,
+    read_doc_history_snapshot_in_root, read_doc_pdf_bytes_in_root,
+    record_doc_history_snapshot_in_root, rename_doc_entry_in_root, resolve_doc_path_in_root,
+    search_docs_in_root, write_doc_file_in_root, DocEntry, DocFileContent, DocHistoryEntry,
+    DocSearchHit, FolderImportResult, PathsImportResult,
 };
 
 use git_sync::{
@@ -99,7 +109,7 @@ use mobile_server::{
     default_dist_asset_loader, MobileServerState, MobileServerStatus, MobileUiPrefs, StaticAsset,
 };
 use tray::{setup_tray, update_tray_badge, update_tray_mobile_status};
-use watcher::{start_watcher, WatcherState};
+use watcher::{start_watcher, ExternalRootsWatcher, ExternalWatcherState, WatcherState};
 
 struct ExitFlushSession {
     expected_windows: HashSet<String>,
@@ -306,6 +316,104 @@ fn current_data_dir(state: &AppRuntime) -> PathBuf {
     cfg.active_data_dir()
 }
 
+/// 根据可选 `root_id` 安全解析当前知识库根（外部根必须在本机已挂载列表中）
+fn resolve_runtime_doc_root(
+    state: &AppRuntime,
+    root_id: Option<&str>,
+) -> Result<ResolvedDocRoot, String> {
+    let cfg = state.config.lock().unwrap();
+    resolve_doc_root(&cfg, root_id)
+}
+
+/// 将当前配置中的外部挂载根列表同步到独立外部根监听器
+fn sync_external_watcher_from_config(app: &AppHandle, state: &AppRuntime) {
+    let roots = {
+        let cfg = state.config.lock().unwrap();
+        cfg.doc_roots.clone()
+    };
+    if let Some(ext_watcher) = app.try_state::<ExternalWatcherState>() {
+        if let Ok(guard) = ext_watcher.0.lock() {
+            if let Some(ref w) = *guard {
+                w.sync_roots(&roots);
+            }
+        }
+    }
+}
+
+/// 清理被卸载或因切目录冲突而移除的外部根对应的内存搜索索引与本机历史桶
+fn cleanup_removed_external_root(app: &AppHandle, root: &doc_roots::DocRootConfig) {
+    purge_search_index_for_path(&PathBuf::from(&root.path));
+    if let Ok(cache_dir) = app.path().app_cache_dir() {
+        purge_doc_history_for_external_root(&cache_dir, &root.id);
+    }
+}
+
+/// 清理被新文件夹根自动吸收的旧单文件根对应的内存搜索索引与本机历史桶
+fn cleanup_absorbed_file_roots(
+    app: &AppHandle,
+    before: &[doc_roots::DocRootConfig],
+    absorbed: &[doc_roots::AbsorbedFileRoot],
+) {
+    for item in absorbed {
+        if let Some(old_cfg) = before.iter().find(|r| r.id == item.old_root_id) {
+            cleanup_removed_external_root(app, old_cfg);
+        }
+    }
+}
+
+/// 从命令行参数中提取真实存在的本地文件或文件夹路径（供 Windows 冷启动与单实例转发使用）
+#[cfg(target_os = "windows")]
+fn extract_openable_cli_paths<I: IntoIterator<Item = String>>(args: I) -> Vec<PathBuf> {
+    args.into_iter()
+        .skip(1)
+        .filter(|arg| {
+            let trimmed = arg.trim();
+            !trimmed.is_empty() && !trimmed.starts_with('-')
+        })
+        .map(PathBuf::from)
+        .filter(|p| p.exists())
+        .collect()
+}
+
+/// 统一处理来自系统级打开（macOS `Opened` / Windows 单实例或冷启动）的路径列表
+fn process_incoming_open_paths(app: &AppHandle, paths: Vec<PathBuf>) {
+    if paths.is_empty() {
+        return;
+    }
+    let Some(pending) = app.try_state::<PendingOpenPathsState>() else {
+        return;
+    };
+    if !pending.is_frontend_ready() {
+        pending.enqueue(paths);
+        return;
+    }
+    let app_handle = app.clone();
+    std::thread::spawn(move || {
+        let state = app_handle.state::<AppRuntime>();
+        let mut results: Vec<SystemOpenPathResult> = Vec::new();
+        let before_roots = {
+            let _guard = state.shard_lock.lock().unwrap();
+            let mut cfg = state.config.lock().unwrap();
+            let before = cfg.doc_roots.clone();
+            for p in &paths {
+                results.push(handle_system_open_path(&mut cfg, p));
+            }
+            if cfg.doc_roots != before {
+                let _ = save_app_config(&state.config_path, &cfg);
+            }
+            before
+        };
+        for item in &results {
+            cleanup_absorbed_file_roots(&app_handle, &before_roots, &item.absorbed_file_roots);
+        }
+        sync_external_watcher_from_config(&app_handle, &state);
+        tray::show_main_window(&app_handle);
+        if !results.is_empty() {
+            let _ = app_handle.emit("app://open-paths", &results);
+        }
+    });
+}
+
 fn ensure_git_mode(state: &AppRuntime) -> Result<(), String> {
     let cfg = state.config.lock().unwrap();
     if cfg.storage_mode != "git" {
@@ -344,9 +452,11 @@ fn save_app_config_cmd(
         config.storage_mode = "local".to_string();
     }
     config.data_dir = config.active_data_dir().to_string_lossy().to_string();
-    save_app_config(&state.config_path, &config)?;
     let (prev_spec, prefs_changed) = {
         let mut guard = state.config.lock().unwrap();
+        // 严守安全边界：外部挂载根列表只能由后端挂载/移除命令变更，禁止前端经由通用保存配置注入任意路径
+        config.doc_roots = guard.doc_roots.clone();
+        save_app_config(&state.config_path, &config)?;
         let prev = read_shortcuts_spec(&guard);
         let changed = guard.theme != config.theme
             || guard.ui_accent != config.ui_accent
@@ -448,8 +558,13 @@ async fn switch_data_dir(
                 }
             }
             cfg.data_dir = target_str;
+            let pruned = prune_overlapping_roots_for_data_dirs(&mut cfg);
             save_app_config(&state.config_path, &cfg)?;
+            for removed in &pruned {
+                cleanup_removed_external_root(&app, removed);
+            }
         }
+        sync_external_watcher_from_config(&app, &state);
 
         if let Ok(mut w_guard) = watcher_state.0.lock() {
             *w_guard = start_watcher(app.clone(), target.clone(), state.tracker.clone()).ok();
@@ -500,9 +615,14 @@ async fn switch_storage_mode_cmd(
                     }
                 }
             }
+            let pruned = prune_overlapping_roots_for_data_dirs(&mut cfg);
             save_app_config(&state.config_path, &cfg)?;
+            for removed in &pruned {
+                cleanup_removed_external_root(&app, removed);
+            }
             (src, dst, cfg.clone())
         };
+        sync_external_watcher_from_config(&app, &state);
 
         if src_dir != dst_dir {
             if let Ok(mut w_guard) = watcher_state.0.lock() {
@@ -1640,31 +1760,249 @@ fn open_translate_cache_dir_cmd(
 
 // ================= KNOWLEDGE BASE / DOCS COMMANDS =================
 
+/// 列出全部已挂载外部根及其当前可用性（同时顺带同步外部监听）
 #[tauri::command]
-fn list_docs_tree_cmd(state: State<'_, AppRuntime>) -> Result<Vec<DocEntry>, String> {
-    let dir = current_data_dir(&state);
-    list_docs_tree(&dir)
+fn list_doc_roots_cmd(app: AppHandle, state: State<'_, AppRuntime>) -> Vec<DocRootInfo> {
+    let list = {
+        let cfg = state.config.lock().unwrap();
+        list_doc_roots(&cfg)
+    };
+    sync_external_watcher_from_config(&app, &state);
+    list
+}
+
+/// 打开原生选择框挂载外部文件夹或单个 Markdown 文件（传 `relocate_id` 时执行重新定位）
+#[tauri::command]
+async fn pick_doc_root_cmd(
+    app: AppHandle,
+    kind: String,
+    relocate_id: Option<String>,
+) -> Result<Option<PickDocRootResult>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let picked: Option<PathBuf> = if kind == "file" {
+            app.dialog()
+                .file()
+                .add_filter("Markdown", &["md", "markdown"])
+                .blocking_pick_file()
+                .map(|fp| PathBuf::from(fp.to_string()))
+        } else {
+            app.dialog()
+                .file()
+                .blocking_pick_folder()
+                .map(|fp| PathBuf::from(fp.to_string()))
+        };
+        let Some(target_path) = picked else {
+            return Ok(None);
+        };
+        let state = app.state::<AppRuntime>();
+        let (res, before_roots) = {
+            let _guard = state.shard_lock.lock().unwrap();
+            let mut cfg = state.config.lock().unwrap();
+            let before = cfg.doc_roots.clone();
+            let out = if let Some(ref rid) = relocate_id {
+                relocate_doc_root(&mut cfg, rid, &target_path)?
+            } else if kind == "file" {
+                mount_file_root(&mut cfg, &target_path)?
+            } else {
+                mount_folder_root(&mut cfg, &target_path)?
+            };
+            if cfg.doc_roots != before {
+                save_app_config(&state.config_path, &cfg)?;
+            }
+            (out, before)
+        };
+        cleanup_absorbed_file_roots(&app, &before_roots, &res.absorbed_file_roots);
+        sync_external_watcher_from_config(&app, &state);
+        Ok(Some(res))
+    })
+    .await
+    .map_err(|e| format!("打开外部文件夹/文件失败: {e}"))?
+}
+
+/// 从侧栏移除已挂载外部根（绝不删除用户文件；同步摘除监听、清理内存搜索索引与本机历史桶）
+#[tauri::command]
+fn unmount_doc_root_cmd(
+    app: AppHandle,
+    id: String,
+    state: State<'_, AppRuntime>,
+) -> Result<bool, String> {
+    let removed = {
+        let _guard = state.shard_lock.lock().unwrap();
+        let mut cfg = state.config.lock().unwrap();
+        let rem = unmount_doc_root(&mut cfg, &id);
+        if rem.is_some() {
+            save_app_config(&state.config_path, &cfg)?;
+        }
+        rem
+    };
+    if let Some(ref root_cfg) = removed {
+        cleanup_removed_external_root(&app, root_cfg);
+        sync_external_watcher_from_config(&app, &state);
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// 将已挂载的单文件根升级挂载为其所在父文件夹（后端自主解析父目录，前端不传路径）
+#[tauri::command]
+fn mount_doc_root_parent_cmd(
+    app: AppHandle,
+    id: String,
+    state: State<'_, AppRuntime>,
+) -> Result<PickDocRootResult, String> {
+    let (res, before_roots) = {
+        let _guard = state.shard_lock.lock().unwrap();
+        let mut cfg = state.config.lock().unwrap();
+        let before = cfg.doc_roots.clone();
+        let out = mount_file_root_parent(&mut cfg, &id)?;
+        save_app_config(&state.config_path, &cfg)?;
+        (out, before)
+    };
+    cleanup_absorbed_file_roots(&app, &before_roots, &res.absorbed_file_roots);
+    sync_external_watcher_from_config(&app, &state);
+    Ok(res)
+}
+
+/// 前端就绪后领取冷启动期间收到的系统级打开路径（并标记前端可接收运行期 `app://open-paths` 事件）
+#[tauri::command]
+async fn take_pending_open_paths_cmd(app: AppHandle) -> Result<Vec<SystemOpenPathResult>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let pending = app.state::<PendingOpenPathsState>();
+        let paths = pending.mark_ready_and_drain();
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let state = app.state::<AppRuntime>();
+        let mut results: Vec<SystemOpenPathResult> = Vec::new();
+        let before_roots = {
+            let _guard = state.shard_lock.lock().unwrap();
+            let mut cfg = state.config.lock().unwrap();
+            let before = cfg.doc_roots.clone();
+            for p in &paths {
+                results.push(handle_system_open_path(&mut cfg, p));
+            }
+            if cfg.doc_roots != before {
+                save_app_config(&state.config_path, &cfg)?;
+            }
+            before
+        };
+        for item in &results {
+            cleanup_absorbed_file_roots(&app, &before_roots, &item.absorbed_file_roots);
+        }
+        sync_external_watcher_from_config(&app, &state);
+        Ok(results)
+    })
+    .await
+    .map_err(|e| format!("处理冷启动打开路径失败: {e}"))?
+}
+
+/// 读取外部文档引用的本地图片（原生二进制帧：`[mime_len_u8, mime_utf8..., raw_bytes...]`）
+#[tauri::command]
+async fn read_doc_asset_cmd(
+    app: AppHandle,
+    root_id: String,
+    doc_rel_path: String,
+    src: String,
+) -> Result<tauri::ipc::Response, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppRuntime>();
+        let resolved = resolve_runtime_doc_root(&state, Some(&root_id))?;
+        let (bytes, mime) = read_external_doc_asset(&resolved, &doc_rel_path, &src)?;
+        let mime_bytes = mime.as_bytes();
+        let mut frame = Vec::with_capacity(1 + mime_bytes.len() + bytes.len());
+        frame.push(mime_bytes.len() as u8);
+        frame.extend_from_slice(mime_bytes);
+        frame.extend_from_slice(&bytes);
+        Ok(tauri::ipc::Response::new(frame))
+    })
+    .await
+    .map_err(|e| format!("读取文档本地图片失败: {e}"))?
+}
+
+/// 通过原生二进制通道将图片写入外部文档同名 `.assets/` 目录并返回相对路径
+#[tauri::command]
+async fn save_doc_asset_bytes_cmd(
+    request: tauri::ipc::Request<'_>,
+    state: State<'_, AppRuntime>,
+) -> Result<String, String> {
+    let bytes = extract_raw_ipc_bytes(&request)?;
+    let root_id = extract_decoded_header(&request, "x-root-id")?;
+    let doc_rel_path = extract_decoded_header(&request, "x-doc-rel-path")?;
+    let file_name = extract_decoded_header(&request, "x-file-name")?;
+    let resolved = resolve_runtime_doc_root(&state, Some(&root_id))?;
+    let tracker = state.tracker.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        save_external_doc_asset_bytes(&resolved, &doc_rel_path, &file_name, &bytes, &tracker)
+    })
+    .await
+    .map_err(|e| format!("保存外部文档图片失败: {e}"))?
+}
+
+/// 从本地路径复制图片至外部文档同名 `.assets/` 目录并返回相对路径（只复制、不删除源文件）
+#[tauri::command]
+async fn import_doc_asset_path_cmd(
+    app: AppHandle,
+    root_id: String,
+    doc_rel_path: String,
+    src_path: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppRuntime>();
+        let resolved = resolve_runtime_doc_root(&state, Some(&root_id))?;
+        let expanded_src = doc_roots::expand_user_tilde_path(&src_path)?;
+        import_external_doc_asset_path(
+            &resolved,
+            &doc_rel_path,
+            &expanded_src,
+            &state.tracker,
+        )
+    })
+    .await
+    .map_err(|e| format!("导入外部文档图片失败: {e}"))?
+}
+
+#[tauri::command]
+async fn list_docs_tree_cmd(
+    app: AppHandle,
+    root_id: Option<String>,
+) -> Result<Vec<DocEntry>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppRuntime>();
+        let resolved = resolve_runtime_doc_root(&state, root_id.as_deref())?;
+        let (entries, truncated) = list_docs_tree_in_root(&resolved)?;
+        if truncated {
+            if let Some(rid) = resolved.root_id() {
+                let _ = app.emit("docs://external-root-truncated", rid.to_string());
+            }
+        }
+        Ok(entries)
+    })
+    .await
+    .map_err(|e| format!("读取知识库目录失败: {e}"))?
 }
 
 #[tauri::command]
 fn read_doc_file_cmd(
     rel_path: String,
+    root_id: Option<String>,
     state: State<'_, AppRuntime>,
 ) -> Result<DocFileContent, String> {
-    let dir = current_data_dir(&state);
-    read_doc_file(&dir, &rel_path)
+    let resolved = resolve_runtime_doc_root(&state, root_id.as_deref())?;
+    read_doc_file_in_root(&resolved, &rel_path)
 }
 
 /// 异步读取知识库内 PDF 文件二进制流（零 Base64 膨胀）
 #[tauri::command]
 async fn read_doc_pdf_bytes_cmd(
     rel_path: String,
+    root_id: Option<String>,
     state: State<'_, AppRuntime>,
 ) -> Result<tauri::ipc::Response, String> {
-    let dir = current_data_dir(&state);
-    let bytes = tauri::async_runtime::spawn_blocking(move || read_doc_pdf_bytes(&dir, &rel_path))
-        .await
-        .map_err(|e| format!("Failed to read PDF file: {e}"))??;
+    let resolved = resolve_runtime_doc_root(&state, root_id.as_deref())?;
+    let bytes =
+        tauri::async_runtime::spawn_blocking(move || read_doc_pdf_bytes_in_root(&resolved, &rel_path))
+            .await
+            .map_err(|e| format!("Failed to read PDF file: {e}"))??;
     Ok(tauri::ipc::Response::new(bytes))
 }
 
@@ -1674,24 +2012,28 @@ fn write_doc_file_cmd(
     rel_path: String,
     content: String,
     force_snapshot: Option<bool>,
+    root_id: Option<String>,
     state: State<'_, AppRuntime>,
 ) -> Result<DocFileContent, String> {
-    let dir = current_data_dir(&state);
+    let resolved = resolve_runtime_doc_root(&state, root_id.as_deref())?;
+    let is_external = resolved.is_external();
     let saved = {
         let _guard = state.shard_lock.lock().unwrap();
-        write_doc_file(&dir, &rel_path, &content, &state.tracker)?
+        write_doc_file_in_root(&resolved, &rel_path, &content, &state.tracker)?
     };
     if let Ok(cache_dir) = app.path().app_cache_dir() {
-        record_doc_history_snapshot_with_options(
+        record_doc_history_snapshot_in_root(
             &cache_dir,
-            &dir,
+            &resolved,
             &saved.rel_path,
             &saved.content,
             force_snapshot.unwrap_or(false),
         );
     }
-    if let Some(mobile) = app.try_state::<MobileServerState>() {
-        mobile.broadcast_external_change("docs");
+    if !is_external {
+        if let Some(mobile) = app.try_state::<MobileServerState>() {
+            mobile.broadcast_external_change("docs");
+        }
     }
     Ok(saved)
 }
@@ -1700,52 +2042,111 @@ fn write_doc_file_cmd(
 fn create_doc_folder_cmd(
     app: AppHandle,
     rel_path: String,
+    root_id: Option<String>,
     state: State<'_, AppRuntime>,
 ) -> Result<DocEntry, String> {
-    let dir = current_data_dir(&state);
+    let resolved = resolve_runtime_doc_root(&state, root_id.as_deref())?;
+    let is_external = resolved.is_external();
     let entry = {
         let _guard = state.shard_lock.lock().unwrap();
-        create_doc_folder(&dir, &rel_path, &state.tracker)?
+        create_doc_folder_in_root(&resolved, &rel_path, &state.tracker)?
     };
-    if let Some(mobile) = app.try_state::<MobileServerState>() {
-        mobile.broadcast_external_change("docs");
+    if !is_external {
+        if let Some(mobile) = app.try_state::<MobileServerState>() {
+            mobile.broadcast_external_change("docs");
+        }
     }
     Ok(entry)
 }
 
-/// 异步重命名/移动知识库文档或文件夹（后台同步修正全库相对链接、广播受改链文档并迁移单篇本地历史桶）
+/// 异步重命名/移动知识库文档或文件夹（工作区同步改全库入链；外部根按 Typora 规则可选连带移动 `.assets/`）
 #[tauri::command]
 async fn rename_doc_entry_cmd(
     app: AppHandle,
     old_rel_path: String,
     new_rel_path: String,
+    root_id: Option<String>,
+    move_assets: Option<bool>,
 ) -> Result<String, String> {
     let app_for_task = app.clone();
-    let (renamed, rewritten_paths) = tauri::async_runtime::spawn_blocking(move || {
+    let root_id_for_emit = root_id.clone();
+    let (renamed, rewritten_paths, is_external) = tauri::async_runtime::spawn_blocking(move || {
         let state = app_for_task.state::<AppRuntime>();
-        let dir = current_data_dir(&state);
-        let (renamed, rewritten_paths) = {
+        let resolved = resolve_runtime_doc_root(&state, root_id.as_deref())?;
+        let is_ext = resolved.is_external();
+        let rename_res = {
             let _guard = state.shard_lock.lock().unwrap();
-            rename_doc_entry_with_rewrites(&dir, &old_rel_path, &new_rel_path, &state.tracker)?
+            let res = rename_doc_entry_in_root(
+                &resolved,
+                &old_rel_path,
+                &new_rel_path,
+                move_assets.unwrap_or(false),
+                &state.tracker,
+            )?;
+            // 单文件根原地重命名时同步更新配置中的路径并保留原 rootId
+            if let ResolvedDocRoot::ExternalFile {
+                ref id,
+                ref parent_dir,
+                ..
+            } = resolved
+            {
+                let mut cfg = state.config.lock().unwrap();
+                if let Some(entry) = cfg.doc_roots.iter_mut().find(|r| r.id == *id) {
+                    entry.path = parent_dir
+                        .join(&res.new_rel_path)
+                        .to_string_lossy()
+                        .to_string();
+                    let _ = save_app_config(&state.config_path, &cfg);
+                }
+            }
+            res
         };
-        if let Ok(cache_dir) = app_for_task.path().app_cache_dir() {
-            let moved_docs: Vec<String> = list_docs_tree(&dir)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|e| !e.is_dir && e.rel_path.to_lowercase().ends_with(".md"))
-                .map(|e| e.rel_path)
-                .collect();
-            migrate_doc_history_on_rename(&cache_dir, &dir, &old_rel_path, &renamed, &moved_docs);
+        if matches!(resolved, ResolvedDocRoot::ExternalFile { .. }) {
+            sync_external_watcher_from_config(&app_for_task, &state);
         }
-        Ok::<(String, Vec<String>), String>((renamed, rewritten_paths))
+        if let Ok(cache_dir) = app_for_task.path().app_cache_dir() {
+            let moved_docs: Vec<String> = if matches!(resolved, ResolvedDocRoot::ExternalFile { .. }) {
+                vec![rename_res.new_rel_path.clone()]
+            } else {
+                list_docs_tree_in_root(&resolved)
+                    .map(|(entries, _)| entries)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|e| !e.is_dir && (e.rel_path.to_lowercase().ends_with(".md") || e.rel_path.to_lowercase().ends_with(".markdown")))
+                    .map(|e| e.rel_path)
+                    .collect()
+            };
+            migrate_doc_history_on_rename_in_root(
+                &cache_dir,
+                &resolved,
+                &old_rel_path,
+                &rename_res.new_rel_path,
+                &moved_docs,
+            );
+        }
+        Ok::<(String, Vec<String>, bool), String>((
+            rename_res.new_rel_path,
+            rename_res.rewritten_paths,
+            is_ext,
+        ))
     })
     .await
     .map_err(|e| format!("Failed to rename doc entry: {e}"))??;
     if !rewritten_paths.is_empty() {
-        let _ = app.emit("docs:links-rewritten", &rewritten_paths);
+        // 外部根路径拼装为前端虚拟路径，便于已打开文档即时热刷
+        let emit_paths: Vec<String> = match root_id_for_emit.as_deref() {
+            Some(rid) if !rid.trim().is_empty() => rewritten_paths
+                .iter()
+                .map(|p| format!(".ext/{rid}/{p}"))
+                .collect(),
+            _ => rewritten_paths,
+        };
+        let _ = app.emit("docs:links-rewritten", &emit_paths);
     }
-    if let Some(mobile) = app.try_state::<MobileServerState>() {
-        mobile.broadcast_external_change("docs");
+    if !is_external {
+        if let Some(mobile) = app.try_state::<MobileServerState>() {
+            mobile.broadcast_external_change("docs");
+        }
     }
     Ok(renamed)
 }
@@ -1754,15 +2155,32 @@ async fn rename_doc_entry_cmd(
 fn delete_doc_entry_cmd(
     app: AppHandle,
     rel_path: String,
+    root_id: Option<String>,
     state: State<'_, AppRuntime>,
 ) -> Result<(), String> {
-    let dir = current_data_dir(&state);
+    let resolved = resolve_runtime_doc_root(&state, root_id.as_deref())?;
+    let is_external = resolved.is_external();
+    let mut removed_single_root: Option<doc_roots::DocRootConfig> = None;
     {
         let _guard = state.shard_lock.lock().unwrap();
-        delete_doc_entry(&dir, &rel_path, &state.tracker)?;
+        delete_doc_entry_in_root(&resolved, &rel_path, &state.tracker)?;
+        // 单文件根被删至回收站后自动从侧栏移除
+        if let ResolvedDocRoot::ExternalFile { ref id, .. } = resolved {
+            let mut cfg = state.config.lock().unwrap();
+            removed_single_root = unmount_doc_root(&mut cfg, id);
+            if removed_single_root.is_some() {
+                let _ = save_app_config(&state.config_path, &cfg);
+            }
+        }
     }
-    if let Some(mobile) = app.try_state::<MobileServerState>() {
-        mobile.broadcast_external_change("docs");
+    if let Some(ref rem) = removed_single_root {
+        cleanup_removed_external_root(&app, rem);
+        sync_external_watcher_from_config(&app, &state);
+    }
+    if !is_external {
+        if let Some(mobile) = app.try_state::<MobileServerState>() {
+            mobile.broadcast_external_change("docs");
+        }
     }
     Ok(())
 }
@@ -1771,8 +2189,14 @@ fn delete_doc_entry_cmd(
 async fn import_md_files_cmd(
     app: AppHandle,
     target_dir_rel_path: String,
+    root_id: Option<String>,
 ) -> Result<Vec<DocEntry>, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppRuntime>();
+        let resolved = resolve_runtime_doc_root(&state, root_id.as_deref())?;
+        if matches!(resolved, ResolvedDocRoot::ExternalFile { .. }) {
+            return Err("单文件模式下不支持导入其他文档".to_string());
+        }
         let picked = app
             .dialog()
             .file()
@@ -1781,21 +2205,20 @@ async fn import_md_files_cmd(
         let Some(files) = picked else {
             return Ok(vec![]);
         };
-        let state = app.state::<AppRuntime>();
-        let dir = current_data_dir(&state);
+        let is_external = resolved.is_external();
         let mut imported = Vec::new();
         {
             let _guard = state.shard_lock.lock().unwrap();
             for fp in files {
                 let src = PathBuf::from(fp.to_string());
                 if let Ok(entry) =
-                    import_md_file_into_dir(&dir, &src, &target_dir_rel_path, &state.tracker)
+                    import_md_file_in_root(&resolved, &src, &target_dir_rel_path, &state.tracker)
                 {
                     imported.push(entry);
                 }
             }
         }
-        if !imported.is_empty() {
+        if !imported.is_empty() && !is_external {
             if let Some(mobile) = app.try_state::<MobileServerState>() {
                 mobile.broadcast_external_change("docs");
             }
@@ -1810,20 +2233,25 @@ async fn import_md_files_cmd(
 async fn import_md_folder_cmd(
     app: AppHandle,
     target_dir_rel_path: String,
+    root_id: Option<String>,
 ) -> Result<Option<FolderImportResult>, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppRuntime>();
+        let resolved = resolve_runtime_doc_root(&state, root_id.as_deref())?;
+        if matches!(resolved, ResolvedDocRoot::ExternalFile { .. }) {
+            return Err("单文件模式下不支持导入文件夹".to_string());
+        }
         let picked = app.dialog().file().blocking_pick_folder();
         let Some(folder) = picked else {
             return Ok(None);
         };
-        let state = app.state::<AppRuntime>();
-        let dir = current_data_dir(&state);
+        let is_external = resolved.is_external();
         let src = PathBuf::from(folder.to_string());
         let res = {
             let _guard = state.shard_lock.lock().unwrap();
-            import_md_folder_into_dir(&dir, &src, &target_dir_rel_path, &state.tracker)?
+            import_md_folder_in_root(&resolved, &src, &target_dir_rel_path, &state.tracker)?
         };
-        if !res.imported_docs.is_empty() {
+        if !res.imported_docs.is_empty() && !is_external {
             if let Some(mobile) = app.try_state::<MobileServerState>() {
                 mobile.broadcast_external_change("docs");
             }
@@ -1840,10 +2268,12 @@ async fn import_doc_paths_cmd(
     app: AppHandle,
     paths: Vec<String>,
     target_dir_rel_path: String,
+    root_id: Option<String>,
 ) -> Result<PathsImportResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppRuntime>();
-        let dir = current_data_dir(&state);
+        let resolved = resolve_runtime_doc_root(&state, root_id.as_deref())?;
+        let is_external = resolved.is_external();
         let sources: Vec<PathBuf> = paths
             .into_iter()
             .map(|p| PathBuf::from(p.trim()))
@@ -1851,9 +2281,9 @@ async fn import_doc_paths_cmd(
             .collect();
         let res = {
             let _guard = state.shard_lock.lock().unwrap();
-            import_doc_paths_into_dir(&dir, &sources, &target_dir_rel_path, &state.tracker)?
+            import_doc_paths_in_root(&resolved, &sources, &target_dir_rel_path, &state.tracker)?
         };
-        if !res.imported_docs.is_empty() {
+        if !res.imported_docs.is_empty() && !is_external {
             if let Some(mobile) = app.try_state::<MobileServerState>() {
                 mobile.broadcast_external_change("docs");
             }
@@ -1901,11 +2331,12 @@ async fn export_json_backup_cmd(
 async fn export_doc_file_cmd(
     app: AppHandle,
     rel_path: String,
+    root_id: Option<String>,
 ) -> Result<Option<String>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppRuntime>();
-        let dir = current_data_dir(&state);
-        let file = read_doc_file(&dir, &rel_path)?;
+        let resolved = resolve_runtime_doc_root(&state, root_id.as_deref())?;
+        let file = read_doc_file_in_root(&resolved, &rel_path)?;
         let default_name = file
             .rel_path
             .rsplit('/')
@@ -1916,7 +2347,7 @@ async fn export_doc_file_cmd(
             .dialog()
             .file()
             .set_file_name(&default_name)
-            .add_filter("Markdown", &["md"])
+            .add_filter("Markdown", &["md", "markdown"])
             .blocking_save_file();
         let Some(dest) = picked else {
             return Ok(None);
@@ -2062,15 +2493,16 @@ async fn export_doc_png_cmd(
 async fn list_doc_history_cmd(
     app: AppHandle,
     rel_path: String,
+    root_id: Option<String>,
 ) -> Result<Vec<DocHistoryEntry>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppRuntime>();
-        let dir = current_data_dir(&state);
+        let resolved = resolve_runtime_doc_root(&state, root_id.as_deref())?;
         let cache_dir = app
             .path()
             .app_cache_dir()
             .map_err(|e| format!("无法获取缓存目录: {e}"))?;
-        list_doc_history(&cache_dir, &dir, &rel_path)
+        list_doc_history_in_root(&cache_dir, &resolved, &rel_path)
     })
     .await
     .map_err(|e| format!("Failed to list doc history: {e}"))?
@@ -2082,15 +2514,16 @@ async fn read_doc_history_cmd(
     app: AppHandle,
     rel_path: String,
     snapshot_id: String,
+    root_id: Option<String>,
 ) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppRuntime>();
-        let dir = current_data_dir(&state);
+        let resolved = resolve_runtime_doc_root(&state, root_id.as_deref())?;
         let cache_dir = app
             .path()
             .app_cache_dir()
             .map_err(|e| format!("无法获取缓存目录: {e}"))?;
-        read_doc_history_snapshot(&cache_dir, &dir, &rel_path, &snapshot_id)
+        read_doc_history_snapshot_in_root(&cache_dir, &resolved, &rel_path, &snapshot_id)
     })
     .await
     .map_err(|e| format!("Failed to read doc history snapshot: {e}"))?
@@ -2299,10 +2732,12 @@ async fn download_public_http_image_bytes(url_str: &str) -> Result<(Vec<u8>, Str
     Ok((raw_vec, content_type))
 }
 
-/// 异步将 Markdown 文档中的外部 HTTP(S) 图片流式下载并转存至本地工作区 `attachments/` 目录
+/// 异步将 Markdown 文档中的外部 HTTP(S) 图片流式下载并转存至本地（工作区进 `attachments/`，外部根进 `<文档名>.assets/`）
 #[tauri::command]
 async fn localize_external_image_cmd(
     url: String,
+    root_id: Option<String>,
+    doc_rel_path: Option<String>,
     state: State<'_, AppRuntime>,
 ) -> Result<StoredAttachmentMeta, String> {
     let (raw_vec, content_type) = download_public_http_image_bytes(&url).await?;
@@ -2314,6 +2749,40 @@ async fn localize_external_image_cmd(
         _ => "png",
     };
     let file_name = format!("web-image-{}.{ext}", chrono::Utc::now().timestamp_millis());
+    let resolved = resolve_runtime_doc_root(&state, root_id.as_deref())?;
+    let tracker = state.tracker.clone();
+    if resolved.is_external() {
+        let doc_rel = doc_rel_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "外部文档转存图片必须提供当前文档路径".to_string())?
+            .to_string();
+        let byte_len = raw_vec.len() as u64;
+        return tauri::async_runtime::spawn_blocking(move || {
+            let rel_path = save_external_doc_asset_bytes(
+                &resolved,
+                &doc_rel,
+                &file_name,
+                &raw_vec,
+                &tracker,
+            )?;
+            let name = rel_path
+                .rsplit('/')
+                .next()
+                .unwrap_or(&file_name)
+                .to_string();
+            Ok(StoredAttachmentMeta {
+                id: name.clone(),
+                name,
+                rel_path,
+                mime_type: content_type,
+                size: byte_len,
+            })
+        })
+        .await
+        .map_err(|e| format!("保存外部文档图片失败: {e}"))?;
+    }
     let dir = current_data_dir(&state);
     tauri::async_runtime::spawn_blocking(move || {
         save_attachment_bytes(&dir, &file_name, &content_type, &raw_vec)
@@ -2369,10 +2838,20 @@ async fn ocr_image_bytes_cmd(
 fn reveal_doc_entry_cmd(
     app: AppHandle,
     rel_path: String,
+    root_id: Option<String>,
     state: State<'_, AppRuntime>,
 ) -> Result<(), String> {
-    let dir = current_data_dir(&state);
-    let (_, full) = resolve_doc_path(&dir, &rel_path)?;
+    let full = if rel_path.trim().is_empty() {
+        let resolved = resolve_runtime_doc_root(&state, root_id.as_deref())?;
+        match resolved {
+            ResolvedDocRoot::Workspace { docs_root, .. } => docs_root,
+            ResolvedDocRoot::ExternalFolder { root_dir, .. } => root_dir,
+            ResolvedDocRoot::ExternalFile { file_path, .. } => file_path,
+        }
+    } else {
+        let resolved = resolve_runtime_doc_root(&state, root_id.as_deref())?;
+        resolve_doc_path_in_root(&resolved, &rel_path)?.1
+    };
     if !full.exists() {
         return Err("文件或文件夹不存在".to_string());
     }
@@ -2381,16 +2860,17 @@ fn reveal_doc_entry_cmd(
         .map_err(|e| format!("无法在系统中定位文件: {e}"))
 }
 
-/// 异步检索知识库增量内存搜索索引并返回相关性排序结果
+/// 异步检索知识库增量内存搜索索引并返回相关性排序结果（支持工作区与已挂载外部根）
 #[tauri::command]
 async fn search_docs_cmd(
     app: AppHandle,
     query: String,
+    root_id: Option<String>,
 ) -> Result<Vec<DocSearchHit>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppRuntime>();
-        let dir = current_data_dir(&state);
-        search_docs(&dir, &query, 20)
+        let resolved = resolve_runtime_doc_root(&state, root_id.as_deref())?;
+        search_docs_in_root(&resolved, &query, 20)
     })
     .await
     .map_err(|e| format!("Failed to search docs: {e}"))?
@@ -2426,7 +2906,8 @@ async fn import_attachment_file_cmd(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppRuntime>();
         let dir = current_data_dir(&state);
-        import_attachment_file(&dir, &PathBuf::from(source_path))
+        let expanded_src = doc_roots::expand_user_tilde_path(&source_path)?;
+        import_attachment_file(&dir, &expanded_src)
     })
     .await
     .map_err(|e| format!("Failed to import attachment file: {e}"))?
@@ -2995,7 +3476,20 @@ fn create_main_window(app: &AppHandle) -> tauri::Result<()> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let builder = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+
+    // Windows 单实例插件必须最先注册，接收二次启动通过文件关联 / 拖放传来的命令行路径
+    #[cfg(target_os = "windows")]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+        let paths = extract_openable_cli_paths(argv);
+        if paths.is_empty() {
+            tray::show_main_window(app);
+        } else {
+            process_incoming_open_paths(app, paths);
+        }
+    }));
+
+    let builder = builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_autostart::init(
@@ -3062,6 +3556,7 @@ pub fn run() {
 
             let tracker = SelfWriteTracker::default();
             let shard_lock = Arc::new(Mutex::new(()));
+            let initial_doc_roots = config.doc_roots.clone();
             let runtime = AppRuntime {
                 config_path,
                 config: Mutex::new(config),
@@ -3069,6 +3564,15 @@ pub fn run() {
                 shard_lock: shard_lock.clone(),
             };
             app.manage(runtime);
+            let pending_open_state = PendingOpenPathsState::default();
+            #[cfg(target_os = "windows")]
+            {
+                let boot_paths = extract_openable_cli_paths(std::env::args());
+                if !boot_paths.is_empty() {
+                    pending_open_state.enqueue(boot_paths);
+                }
+            }
+            app.manage(pending_open_state);
             app.manage(Arc::new(ExitFlushCoordinator::new()));
             app.manage(StickyState::new(&config_dir, shard_lock.clone()));
 
@@ -3158,6 +3662,13 @@ pub fn run() {
             let active_watcher =
                 start_watcher(app.handle().clone(), data_dir.clone(), tracker.clone()).ok();
             app.manage(WatcherState(Arc::new(Mutex::new(active_watcher))));
+            let ext_watcher = ExternalRootsWatcher::start(
+                app.handle().clone(),
+                &initial_doc_roots,
+                tracker.clone(),
+            )
+            .ok();
+            app.manage(ExternalWatcherState(Arc::new(Mutex::new(ext_watcher))));
 
             Ok(())
         })
@@ -3331,6 +3842,14 @@ pub fn run() {
             git_clone_into_dir_cmd,
             git_pull_prepare_cmd,
             git_commit_and_push_cmd,
+            list_doc_roots_cmd,
+            pick_doc_root_cmd,
+            unmount_doc_root_cmd,
+            mount_doc_root_parent_cmd,
+            take_pending_open_paths_cmd,
+            read_doc_asset_cmd,
+            save_doc_asset_bytes_cmd,
+            import_doc_asset_path_cmd,
             list_docs_tree_cmd,
             read_doc_file_cmd,
             read_doc_pdf_bytes_cmd,
@@ -3390,6 +3909,16 @@ pub fn run() {
                 tauri::RunEvent::Reopen { .. } => {
                     hotkey_diag::log_event("APP_LIFECYCLE", "reopen"); // [DEBUG-hk91]
                     tray::show_main_window(app_handle);
+                }
+                #[cfg(target_os = "macos")]
+                tauri::RunEvent::Opened { urls } => {
+                    let paths: Vec<PathBuf> = urls
+                        .into_iter()
+                        .filter_map(|u| u.to_file_path().ok())
+                        .collect();
+                    if !paths.is_empty() {
+                        process_incoming_open_paths(app_handle, paths);
+                    }
                 }
                 _ => {}
             }

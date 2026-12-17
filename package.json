@@ -2,7 +2,7 @@
   "name": "anchor",
   "private": true,
   "license": "UNLICENSED",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "description": "Anchor (锚点) — Local-first personal desktop workspace with Deep Sea & Liquid Glass design: tasks, Kanban, lunar schedule, Chartroom Markdown & PDF knowledge base, clothesline clipboard, screenshot OCR & pins, stickies, reviews, Git sync & QR mobile companion.",
   "homepage": "https://779235394.github.io/anchor/",
   "type": "module",

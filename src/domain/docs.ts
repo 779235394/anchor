@@ -1,5 +1,10 @@
 import type { Note } from './types';
 import {
+  isExternalVirtualPath,
+  parseVirtualDocPath,
+  toVirtualDocPath,
+} from './docRoots';
+import {
   extractFrontmatter,
   isCodeFenceClose,
   markdownToPlainText,
@@ -14,6 +19,8 @@ export interface DocEntry {
   isDir: boolean;
   updatedAt: number;
   size: number;
+  /** 外部文档同目录是否存在同名 `<文档名>.assets/` 资源目录（工作区缺省） */
+  hasAssets?: boolean;
 }
 
 export interface ExternalDocAssetRef {
@@ -33,6 +40,8 @@ export interface DocSearchHit {
   name: string;
   snippet: string;
   updatedAt: number;
+  /** 后端相关性评分（用于多根结果混排保持相关性顺序） */
+  score?: number;
 }
 
 export interface DocTreeNode {
@@ -136,13 +145,14 @@ export function isPdfDocPath(relPath: string | null | undefined): boolean {
   return Boolean(relPath && /\.pdf$/i.test(relPath));
 }
 
+/** 剥离 Markdown 文件扩展名（`.md` / `.markdown`） */
 export function stripMdExtension(name: string): string {
-  return name.replace(/\.md$/i, '');
+  return name.replace(/\.(?:md|markdown)$/i, '');
 }
 
-/** 剥离知识库支持的文件扩展名（`.md` 或 `.pdf`）用于标题与目录树展示 */
+/** 剥离知识库支持的文件扩展名（`.md` / `.markdown` / `.pdf`）用于标题与目录树展示 */
 export function stripDocExtension(name: string): string {
-  return name.replace(/\.(?:md|pdf)$/i, '');
+  return name.replace(/\.(?:md|markdown|pdf)$/i, '');
 }
 
 export function sanitizeEntryName(raw: string): string {
@@ -164,6 +174,28 @@ export function ensureDocFileName(raw: string, isPdf: boolean): string {
   if (!isPdf) return ensureMdFileName(raw);
   const clean = sanitizeEntryName(stripDocExtension(raw));
   return `${clean || '未命名文档'}.pdf`;
+}
+
+/** 规范化外部挂载根中的文档文件名（支持 `.md` / `.markdown` 与 `.pdf`，无后缀时沿用原扩展名或默认 `.md`） */
+export function ensureExternalDocFileName(
+  raw: string,
+  originalFileName?: string,
+): string {
+  const trimmed = raw.trim();
+  if (originalFileName && /\.pdf$/i.test(originalFileName)) {
+    const clean = sanitizeEntryName(stripDocExtension(trimmed));
+    return `${clean || '未命名文档'}.pdf`;
+  }
+  const explicitExtMatch = trimmed.match(/\.(md|markdown)$/i);
+  const originalExtMatch = originalFileName?.match(/\.(md|markdown)$/i);
+  let ext = '.md';
+  if (explicitExtMatch) {
+    ext = `.${explicitExtMatch[1].toLowerCase()}`;
+  } else if (originalExtMatch) {
+    ext = `.${originalExtMatch[1].toLowerCase()}`;
+  }
+  const clean = sanitizeEntryName(stripMdExtension(trimmed));
+  return `${clean || '未命名文档'}${ext}`;
 }
 
 export function joinDocRelPath(parentDir: string, name: string): string {
@@ -592,9 +624,12 @@ export function resolveDocRelativeLink(
   const rawPathPart = hashIdx >= 0 ? s.slice(0, hashIdx) : s;
   const rawAnchorPart = hashIdx >= 0 ? s.slice(hashIdx + 1) : '';
   const decodedPath = decodeAnchorSafely(rawPathPart).replace(/\\/g, '/');
-  if (!decodedPath || !/\.(?:md|pdf)$/i.test(decodedPath)) return null;
+  const parsedCurrent = parseVirtualDocPath(currentDocRelPath);
+  const isExternal = parsedCurrent.rootId !== null;
+  const validExtRe = isExternal ? /\.(?:md|markdown|pdf)$/i : /\.(?:md|pdf)$/i;
+  if (!decodedPath || !validExtRe.test(decodedPath)) return null;
 
-  const baseDir = getParentRelPath(currentDocRelPath);
+  const baseDir = getParentRelPath(parsedCurrent.relPath);
   const stack = baseDir ? baseDir.split('/').filter(Boolean) : [];
   for (const seg of decodedPath.split('/')) {
     if (!seg || seg === '.') continue;
@@ -606,8 +641,9 @@ export function resolveDocRelativeLink(
     }
   }
   if (stack.length === 0) return null;
+  const resolvedInner = stack.join('/');
   return {
-    targetDocRelPath: stack.join('/'),
+    targetDocRelPath: toVirtualDocPath(parsedCurrent.rootId, resolvedInner),
     anchor: rawAnchorPart ? decodeAnchorSafely(rawAnchorPart) : null,
   };
 }
@@ -705,9 +741,9 @@ export function extractExternalMarkdownAssets(markdown: string): ExternalDocAsse
     if (!cleaned) return;
     if (/^(https?:|mailto:|data:|blob:|#)/i.test(cleaned)) return;
     if (extractWorkspaceAttachmentRelPath(cleaned)) return;
-    // Skip links to other .md docs or non-file paths without an extension
+    // Skip links to other Markdown docs or non-file paths without an extension
     if (!isImage) {
-      if (/\.md(#.*)?$/i.test(cleaned)) return;
+      if (/\.(?:md|markdown)(#.*)?$/i.test(cleaned)) return;
       if (!/\.[a-zA-Z0-9]{1,8}$/.test(cleaned)) return;
     }
     if (seen.has(cleaned)) return;
@@ -1045,13 +1081,18 @@ function encodeMarkdownLinkSegment(raw: string): string {
     .replace(/#/g, '%23');
 }
 
-/** 计算从当前文档路径指向目标文档路径的标准相对路径（如 `./架构.md` 或 `../设计/规范.md`） */
+/** 计算从当前文档路径指向目标文档路径的标准相对路径（跨根拒绝并返回空串，同根剥离虚拟前缀） */
 export function computeRelativeDocPath(
   fromDocRelPath: string,
   targetDocRelPath: string,
 ): string {
-  const fromDir = getParentRelPath(fromDocRelPath);
-  const targetNorm = normalizeDocRelPath(targetDocRelPath);
+  const fromParsed = parseVirtualDocPath(fromDocRelPath);
+  const targetParsed = parseVirtualDocPath(targetDocRelPath);
+  if (fromParsed.rootId !== targetParsed.rootId) {
+    return '';
+  }
+  const fromDir = getParentRelPath(fromParsed.relPath);
+  const targetNorm = normalizeDocRelPath(targetParsed.relPath);
   if (!targetNorm) return '';
 
   const fromParts = fromDir ? fromDir.split('/').filter(Boolean) : [];
@@ -1073,13 +1114,14 @@ export function computeRelativeDocPath(
   return `${'../'.repeat(upCount)}${downParts.join('/')}`;
 }
 
-/** 构造跨文档或带章节锚点的标准 Markdown 引用链接（可直接粘贴并在应用内直达） */
+/** 构造跨文档或带章节锚点的标准 Markdown 引用链接（可直接粘贴并在应用内直达；跨根返回空串） */
 export function buildDocMarkdownLink(
   fromDocRelPath: string,
   targetDocRelPath: string,
   anchorText?: string,
 ): string {
   const relPath = computeRelativeDocPath(fromDocRelPath, targetDocRelPath);
+  if (!relPath) return '';
   const docTitle = escapeMdBracketText(stripDocExtension(getBaseName(targetDocRelPath))) || '文档';
   const cleanAnchor = anchorText ? escapeMdBracketText(anchorText) : '';
   if (!cleanAnchor) {
@@ -1136,7 +1178,7 @@ export function flattenVisibleTreeNodes(
   return result;
 }
 
-/** 为「创建副本」在同级目录下生成大小写不敏感的无碰撞副本路径（自动递增编号） */
+/** 为「创建副本」在同级目录下生成大小写不敏感的无碰撞副本路径（外部 `.markdown` 保留原扩展名） */
 export function resolveDuplicateDocRelPath(
   existingRelPaths: string[],
   sourceRelPath: string,
@@ -1146,21 +1188,25 @@ export function resolveDuplicateDocRelPath(
     existingRelPaths.map((p) => normalizeDocRelPath(p).toLowerCase()),
   );
   const parentDir = getParentRelPath(sourceRelPath);
-  const baseName = stripMdExtension(getBaseName(sourceRelPath)) || (lang === 'en' ? 'Untitled' : '未命名文档');
+  const rawBaseName = getBaseName(sourceRelPath);
+  const keepMarkdownExt =
+    isExternalVirtualPath(sourceRelPath) && /\.markdown$/i.test(rawBaseName);
+  const ext = keepMarkdownExt ? '.markdown' : '.md';
+  const baseName = stripMdExtension(rawBaseName) || (lang === 'en' ? 'Untitled' : '未命名文档');
   const suffixWord = lang === 'en' ? 'Copy' : '副本';
 
-  const firstCandidate = joinDocRelPath(parentDir, `${baseName} ${suffixWord}.md`);
+  const firstCandidate = joinDocRelPath(parentDir, `${baseName} ${suffixWord}${ext}`);
   if (!existingLower.has(firstCandidate.toLowerCase())) {
     return firstCandidate;
   }
 
   let idx = 2;
   while (idx < 1000) {
-    const candidate = joinDocRelPath(parentDir, `${baseName} ${suffixWord} ${idx}.md`);
+    const candidate = joinDocRelPath(parentDir, `${baseName} ${suffixWord} ${idx}${ext}`);
     if (!existingLower.has(candidate.toLowerCase())) {
       return candidate;
     }
     idx += 1;
   }
-  return joinDocRelPath(parentDir, `${baseName} ${suffixWord} ${Date.now()}.md`);
+  return joinDocRelPath(parentDir, `${baseName} ${suffixWord} ${Date.now()}${ext}`);
 }

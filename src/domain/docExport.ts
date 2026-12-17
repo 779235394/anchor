@@ -4,13 +4,55 @@ import { markdownToHtml } from './markdown';
 /** 导出排版使用的 5 档系统强调色精确映射（与 tokens.css 保持一致） */
 const EXPORT_ACCENT_MAP: Record<
   AccentColor,
-  { light: string; dark: string; inkLight: string; inkDark: string }
+  {
+    light: string;
+    dark: string;
+    inkLight: string;
+    inkDark: string;
+    softLight: string;
+    softDark: string;
+  }
 > = {
-  brass: { light: '#9A7330', dark: '#C9A063', inkLight: '#FFFFFF', inkDark: '#1B1406' },
-  blue: { light: '#007AFF', dark: '#3D8EF0', inkLight: '#FFFFFF', inkDark: '#FFFFFF' },
-  chart: { light: '#2B7FA8', dark: '#6AAFCF', inkLight: '#FFFFFF', inkDark: '#06202B' },
-  green: { light: '#1F9D63', dark: '#4CC38A', inkLight: '#FFFFFF', inkDark: '#062417' },
-  graphite: { light: '#3A3A3C', dark: '#B4B6BA', inkLight: '#FFFFFF', inkDark: '#111111' },
+  brass: {
+    light: '#9A7330',
+    dark: '#D2AA6B',
+    inkLight: '#FFFFFF',
+    inkDark: '#1B1406',
+    softLight: 'rgba(154, 115, 48, 0.13)',
+    softDark: 'rgba(210, 170, 107, 0.20)',
+  },
+  blue: {
+    light: '#007AFF',
+    dark: '#4A9BFF',
+    inkLight: '#FFFFFF',
+    inkDark: '#FFFFFF',
+    softLight: 'rgba(0, 122, 255, 0.12)',
+    softDark: 'rgba(74, 155, 255, 0.22)',
+  },
+  chart: {
+    light: '#2B7FA8',
+    dark: '#70B9DC',
+    inkLight: '#FFFFFF',
+    inkDark: '#06202B',
+    softLight: 'rgba(43, 127, 168, 0.13)',
+    softDark: 'rgba(112, 185, 220, 0.20)',
+  },
+  green: {
+    light: '#1F9D63',
+    dark: '#4ECA90',
+    inkLight: '#FFFFFF',
+    inkDark: '#062417',
+    softLight: 'rgba(31, 157, 99, 0.13)',
+    softDark: 'rgba(78, 202, 144, 0.20)',
+  },
+  graphite: {
+    light: '#3A3A3C',
+    dark: '#C0C8D0',
+    inkLight: '#FFFFFF',
+    inkDark: '#11161C',
+    softLight: 'rgba(58, 58, 60, 0.12)',
+    softDark: 'rgba(192, 200, 208, 0.20)',
+  },
 };
 
 /** 读取当前文档生效的系统强调色，缺省为 brass 黄铜 */
@@ -81,7 +123,7 @@ function decodeBasicHtmlEntities(raw: string): string {
     .replace(/&amp;/g, '&');
 }
 
-/** 构建导出共享的高保真双主题排版样式表（遵循 D7：HTML/PNG 同步海图白/深海石墨 + 深色代码仪表面板，PDF 保持白纸深字打印规范） */
+/** 构建导出共享的高保真双主题排版样式表（遵循 D7：HTML/PNG 同步海图白/午夜海图 + 内凹代码卡，PDF 保持白纸深字打印规范） */
 function buildExportStyles(
   theme: 'light' | 'dark',
   isPrintPdf: boolean,
@@ -89,28 +131,36 @@ function buildExportStyles(
 ): string {
   const isDark = theme === 'dark' && !isPrintPdf;
   const accentMeta = EXPORT_ACCENT_MAP[resolveActiveExportAccent(uiAccent)];
-  const bg = isPrintPdf ? '#FFFFFF' : isDark ? '#12181C' : '#E9F0F1';
-  const paperBg = isPrintPdf ? '#FFFFFF' : isDark ? '#161D22' : '#FFFFFF';
-  const subtleBg = isDark ? 'rgba(255,255,255,0.045)' : 'rgba(15,35,43,0.045)';
-  const text1 = isDark ? '#E3E8EB' : '#0F232B';
-  const text2 = isDark ? '#98A3AA' : '#4A616A';
-  const text3 = isDark ? '#5E6A72' : '#81969E';
-  const border = isDark ? '#252E35' : '#D3DEE0';
+  let bg = '#E9F0F1';
+  let paperBg = '#FFFFFF';
+  if (isPrintPdf) {
+    bg = '#FFFFFF';
+    paperBg = '#FFFFFF';
+  } else if (isDark) {
+    bg = '#151E26';
+    paperBg = '#1F2A35';
+  }
+  const subtleBg = isDark ? 'rgba(182,218,240,0.07)' : 'rgba(15,35,43,0.045)';
+  const text1 = isDark ? '#EDF3F7' : '#0F232B';
+  const text2 = isDark ? '#ABBBC8' : '#4A616A';
+  const text3 = isDark ? '#8094A4' : '#81969E';
+  const border = isDark ? '#314252' : '#D3DEE0';
   const accent = isDark ? accentMeta.dark : accentMeta.light;
   const accentInk = isDark ? accentMeta.inkDark : accentMeta.inkLight;
-  const accentSoft = isDark ? 'rgba(201,160,99,0.16)' : 'rgba(154,115,48,0.12)';
+  const accentSoft = isDark ? accentMeta.softDark : accentMeta.softLight;
 
-  // 代码块跟随浅/深主题纸面：浅色与 A4 打印采用海图浅雾底，深色采用深海石墨底
+  // 代码块跟随浅/深主题纸面：浅色与 A4 打印采用海图浅雾底，深色采用内凹午夜代码卡
   const useLightCode = isPrintPdf || !isDark;
-  const codeBg = useLightCode ? '#F3F7F8' : '#0E1316';
-  const codeFg = useLightCode ? '#132B35' : '#E3E8EB';
-  const codeKeyword = useLightCode ? '#9A7330' : '#D9B26E';
-  const codeString = useLightCode ? '#1B8754' : '#86CBA4';
-  const codeNumber = useLightCode ? '#A66D19' : '#D9B26E';
-  const codeFunction = useLightCode ? '#236E94' : '#86BCD6';
-  const codeType = useLightCode ? '#2B7FA8' : '#86BCD6';
-  const codeVar = useLightCode ? '#C83E3B' : '#E06C66';
-  const codeComment = useLightCode ? '#768B94' : '#5A6A72';
+  const codeBg = useLightCode ? '#F3F7F8' : '#10171E';
+  const codeBorder = useLightCode ? '#D3DEE0' : '#2B3A48';
+  const codeFg = useLightCode ? '#132B35' : '#E9F0F5';
+  const codeKeyword = useLightCode ? '#9A7330' : '#E0B972';
+  const codeString = useLightCode ? '#1B8754' : '#8AD1AA';
+  const codeNumber = useLightCode ? '#A66D19' : '#E0B972';
+  const codeFunction = useLightCode ? '#236E94' : '#88C2DE';
+  const codeType = useLightCode ? '#2B7FA8' : '#88C2DE';
+  const codeVar = useLightCode ? '#C83E3B' : '#EC7872';
+  const codeComment = useLightCode ? '#768B94' : '#728898';
 
   return `
   ${isPrintPdf ? '@page { size: A4 portrait; margin: 16mm 15mm; }' : ''}
@@ -167,7 +217,7 @@ function buildExportStyles(
   code { font-family: "SF Mono", Menlo, Monaco, Consolas, "Courier New", monospace; font-size: 0.88em; background: ${accentSoft}; color: ${accent}; padding: 1px 5px; border-radius: 4px; }
   pre {
     background: ${codeBg};
-    border: 1px solid ${border};
+    border: 1px solid ${codeBorder};
     border-radius: 10px;
     padding: 13px 16px;
     margin: 14px 0;
@@ -199,16 +249,16 @@ function buildExportStyles(
   .ap-callout { margin: 12px 0; padding: 10px 14px; border-radius: 8px; border: 1px solid ${border}; border-left-width: 3px; break-inside: avoid; page-break-inside: avoid; }
   .ap-callout-header { display: flex; align-items: center; gap: 6px; font-size: 12.5px; font-weight: 650; margin-bottom: 4px; }
   .ap-callout-icon { flex-shrink: 0; }
-  .ap-callout-note { background: ${isDark ? 'rgba(106,175,207,0.10)' : 'rgba(43,127,168,0.09)'}; border-left-color: ${isDark ? '#6AAFCF' : '#2B7FA8'}; }
-  .ap-callout-note .ap-callout-header { color: ${isDark ? '#6AAFCF' : '#2B7FA8'}; }
-  .ap-callout-tip { background: ${isDark ? 'rgba(76,195,138,0.10)' : 'rgba(31,157,99,0.09)'}; border-left-color: ${isDark ? '#4CC38A' : '#1F9D63'}; }
-  .ap-callout-tip .ap-callout-header { color: ${isDark ? '#4CC38A' : '#1F9D63'}; }
-  .ap-callout-important { background: ${isDark ? 'rgba(201,160,99,0.10)' : 'rgba(154,115,48,0.09)'}; border-left-color: ${isDark ? '#C9A063' : '#9A7330'}; }
-  .ap-callout-important .ap-callout-header { color: ${isDark ? '#C9A063' : '#9A7330'}; }
-  .ap-callout-warning { background: ${isDark ? 'rgba(214,165,90,0.10)' : 'rgba(183,121,31,0.09)'}; border-left-color: ${isDark ? '#D6A55A' : '#B7791F'}; }
-  .ap-callout-warning .ap-callout-header { color: ${isDark ? '#D6A55A' : '#B7791F'}; }
-  .ap-callout-caution { background: ${isDark ? 'rgba(224,108,102,0.10)' : 'rgba(212,63,60,0.09)'}; border-left-color: ${isDark ? '#E06C66' : '#D43F3C'}; }
-  .ap-callout-caution .ap-callout-header { color: ${isDark ? '#E06C66' : '#D43F3C'}; }
+  .ap-callout-note { background: ${isDark ? 'rgba(110,184,218,0.11)' : 'rgba(43,127,168,0.09)'}; border-left-color: ${isDark ? '#6EB8DA' : '#2B7FA8'}; }
+  .ap-callout-note .ap-callout-header { color: ${isDark ? '#6EB8DA' : '#2B7FA8'}; }
+  .ap-callout-tip { background: ${isDark ? 'rgba(80,204,145,0.11)' : 'rgba(31,157,99,0.09)'}; border-left-color: ${isDark ? '#50CC91' : '#1F9D63'}; }
+  .ap-callout-tip .ap-callout-header { color: ${isDark ? '#50CC91' : '#1F9D63'}; }
+  .ap-callout-important { background: ${isDark ? 'rgba(210,170,107,0.11)' : 'rgba(154,115,48,0.09)'}; border-left-color: ${isDark ? '#D2AA6B' : '#9A7330'}; }
+  .ap-callout-important .ap-callout-header { color: ${isDark ? '#D2AA6B' : '#9A7330'}; }
+  .ap-callout-warning { background: ${isDark ? 'rgba(224,174,96,0.11)' : 'rgba(183,121,31,0.09)'}; border-left-color: ${isDark ? '#E0AE60' : '#B7791F'}; }
+  .ap-callout-warning .ap-callout-header { color: ${isDark ? '#E0AE60' : '#B7791F'}; }
+  .ap-callout-caution { background: ${isDark ? 'rgba(236,120,114,0.11)' : 'rgba(212,63,60,0.09)'}; border-left-color: ${isDark ? '#EC7872' : '#D43F3C'}; }
+  .ap-callout-caution .ap-callout-header { color: ${isDark ? '#EC7872' : '#D43F3C'}; }
   .ap-frontmatter-card { margin: 0 0 16px; padding: 8px 12px; border-radius: 9px; background: ${subtleBg}; border: 1px solid ${border}; }
   .ap-fm-list { display: flex; flex-wrap: wrap; gap: 6px 10px; }
   .ap-fm-pill { display: inline-flex; gap: 5px; padding: 2px 8px; border-radius: 4px; background: ${paperBg}; border: 1px solid ${border}; font-size: 12px; }
@@ -607,7 +657,7 @@ export async function renderDocToLongPngBytes(options: {
   });
   const cardWidth = 820;
   const styles = `${buildExportStyles(theme, false)}\n${extraMathCss}`;
-  const bg = theme === 'dark' ? '#12181C' : '#E9F0F1';
+  const bg = theme === 'dark' ? '#1F2A35' : '#E9F0F1';
 
   // 若含内联 KaTeX 数学字体，临时在主文档 head 挂载 @font-face 触发 WKWebView 字体加载（finally 必移除防污染）
   let tempFontStyleEl: HTMLStyleElement | null = null;

@@ -1,4 +1,8 @@
-use crate::storage::{atomic_write_text, SelfWriteTracker};
+use crate::doc_roots::{
+    doc_stem_for_assets, is_external_markdown_name, normalize_path_for_compare, paths_overlap,
+    ResolvedDocRoot,
+};
+use crate::storage::{atomic_write_bytes, atomic_write_text, SelfWriteTracker};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -12,8 +16,10 @@ static RENAME_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// 知识库全文搜索单文档正文缓存体积上限（2 MB，超限文档仅索引文件名与路径）
 const MAX_INDEXED_DOC_BYTES: u64 = 2 * 1024 * 1024;
-/// 最多同时缓存 4 个工作区目录的搜索索引，避免切换多目录后内存无界增长
-const MAX_INDEXED_WORKSPACES: usize = 4;
+/// 最多同时缓存 32 个知识库根目录的搜索索引（覆盖工作区 + 最多 20 个外部挂载根防抖动）
+const MAX_INDEXED_WORKSPACES: usize = 32;
+/// 外部挂载目录树单次扫描条目上限，防止误选超大目录导致卡顿
+pub const MAX_EXTERNAL_TREE_ENTRIES: usize = 20_000;
 
 #[derive(Debug, Clone)]
 struct CachedDocIndexEntry {
@@ -44,6 +50,18 @@ pub struct DocEntry {
     pub is_dir: bool,
     pub updated_at: u64,
     pub size: u64,
+    /// 外部文档同级目录是否存在同名 `<文档名>.assets/` 资源文件夹（工作区省略）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub has_assets: Option<bool>,
+}
+
+/// 重命名 / 移动文档结果（包含是否连带移动图片文件夹与正文改写路径集合）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenameDocResult {
+    pub new_rel_path: String,
+    pub rewritten_paths: Vec<String>,
+    pub assets_moved: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -61,6 +79,8 @@ pub struct DocSearchHit {
     pub name: String,
     pub snippet: String,
     pub updated_at: u64,
+    #[serde(default)]
+    pub score: u16,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -225,6 +245,7 @@ fn walk_docs_dir(root: &Path, current: &Path, out: &mut Vec<DocEntry>) -> Result
             is_dir,
             updated_at,
             size,
+            has_assets: None,
         });
 
         if is_dir {
@@ -308,6 +329,7 @@ pub fn create_doc_folder(
         is_dir: true,
         updated_at: file_updated_ms(&full),
         size: 0,
+        has_assets: None,
     })
 }
 
@@ -395,7 +417,7 @@ fn fix_moved_docs_attachment_paths(
 }
 
 /// 对链接路径中的 UTF-8 百分号编码（如 `%20`、`%28`、`%29`）执行安全解码
-fn percent_decode_utf8(raw: &str) -> String {
+pub(crate) fn percent_decode_utf8(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0usize;
@@ -1163,22 +1185,63 @@ pub fn rename_doc_entry_with_rewrites(
     Ok((new_norm, rewritten_paths))
 }
 
+/// 将文件或文件夹移至系统废纸篓 / 回收站（绝不静默降级为永久删除）
+pub fn move_path_to_os_trash(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        use trash::macos::{DeleteMethod, TrashContextExtMacos};
+        let mut ctx = trash::TrashContext::new();
+        // 使用 NSFileManager 系统文件接口，避免默认 Finder AppleScript 弹出「控制访达」授权提示
+        ctx.set_delete_method(DeleteMethod::NsFileManager);
+        ctx.delete(path)
+            .map_err(|e| format!("移至废纸篓失败（原文件已保留）：{e}"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        trash::delete(path).map_err(|e| format!("移至回收站失败（原文件已保留）：{e}"))
+    }
+}
+
+/// 删除工作区知识库文档或文件夹（统一移至系统回收站，回收失败直接报错不永久删除）
 pub fn delete_doc_entry(
     data_dir: &Path,
     rel_path: &str,
     tracker: &SelfWriteTracker,
 ) -> Result<(), String> {
-    let (norm, full) = resolve_doc_path(data_dir, rel_path)?;
+    let root = ResolvedDocRoot::Workspace {
+        data_dir: data_dir.to_path_buf(),
+        docs_root: docs_root(data_dir),
+    };
+    delete_doc_entry_in_root(&root, rel_path, tracker)
+}
+
+/// 按指定根删除文档或文件夹（可注入删除回调，便于单测验证失败不降级且不污染本机回收站）
+pub fn delete_doc_entry_in_root_with<F>(
+    root: &ResolvedDocRoot,
+    rel_path: &str,
+    tracker: &SelfWriteTracker,
+    deleter: F,
+) -> Result<(), String>
+where
+    F: FnOnce(&Path) -> Result<(), String>,
+{
+    let (_, full) = resolve_doc_path_in_root(root, rel_path)?;
     if !full.exists() {
         return Ok(());
     }
     tracker.record(&full);
-    if full.is_dir() {
-        fs::remove_dir_all(&full).map_err(|e| format!("删除文件夹 {norm} 失败: {e}"))?;
-    } else {
-        fs::remove_file(&full).map_err(|e| format!("删除文档 {norm} 失败: {e}"))?;
-    }
+    deleter(&full)?;
+    tracker.record(&full);
     Ok(())
+}
+
+/// 按指定根将知识库文档或文件夹移至系统回收站
+pub fn delete_doc_entry_in_root(
+    root: &ResolvedDocRoot,
+    rel_path: &str,
+    tracker: &SelfWriteTracker,
+) -> Result<(), String> {
+    delete_doc_entry_in_root_with(root, rel_path, tracker, move_path_to_os_trash)
 }
 
 pub fn import_md_file_into_dir(
@@ -1260,6 +1323,7 @@ pub fn import_md_file_into_dir(
             is_dir: false,
             updated_at,
             size,
+            has_assets: None,
         });
     }
     let content = fs::read_to_string(source)
@@ -1271,6 +1335,7 @@ pub fn import_md_file_into_dir(
         is_dir: false,
         updated_at: saved.updated_at,
         size: saved.content.len() as u64,
+        has_assets: None,
     })
 }
 
@@ -1641,6 +1706,7 @@ pub fn search_docs(data_dir: &Path, raw_query: &str, limit: usize) -> Result<Vec
                             name: entry.name.clone(),
                             snippet,
                             updated_at: entry.updated_at,
+                            score,
                         },
                     ));
                 }
@@ -1689,6 +1755,1373 @@ fn extract_snippet(content: &str, query_lower: &str) -> String {
         .chars()
         .take(MAX_SNIPPET_CHARS)
         .collect()
+}
+
+/// 校验外部根路径段（允许既有文件保留末尾空格/点，仅拦截隐藏项、路径穿越与非法分隔符）
+fn is_forbidden_external_segment(seg: &str) -> bool {
+    if seg.is_empty() || seg == "." || seg == ".." || seg.starts_with('.') {
+        return true;
+    }
+    seg.chars().any(|c| {
+        matches!(
+            c,
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0'
+        ) || c.is_control()
+    })
+}
+
+/// 按指定根校验并解析文档或目录路径（工作区沿用严格规则，外部根放宽既有文件名兼容并严守根边界）
+pub fn resolve_doc_path_in_root(
+    root: &ResolvedDocRoot,
+    rel_path: &str,
+) -> Result<(String, PathBuf), String> {
+    match root {
+        ResolvedDocRoot::Workspace { data_dir, .. } => resolve_doc_path(data_dir, rel_path),
+        ResolvedDocRoot::ExternalFile {
+            file_name,
+            file_path,
+            ..
+        } => {
+            let trimmed = rel_path.trim().replace('\\', "/");
+            let stripped = trimmed.trim_matches('/');
+            if stripped.is_empty() || stripped.contains('/') || is_forbidden_external_segment(stripped)
+            {
+                return Err("单文件模式下文档路径非法".to_string());
+            }
+            let matched = if cfg!(any(target_os = "macos", target_os = "windows")) {
+                stripped.to_lowercase() == file_name.to_lowercase()
+            } else {
+                stripped == file_name.as_str()
+            };
+            if !matched {
+                return Err(format!("单文件模式下仅允许访问已打开的文档：{file_name}"));
+            }
+            Ok((file_name.clone(), file_path.clone()))
+        }
+        ResolvedDocRoot::ExternalFolder { root_dir, .. } => {
+            let raw = rel_path.trim();
+            if raw.starts_with('/') || raw.starts_with('\\') {
+                return Err("文档路径必须是相对路径".to_string());
+            }
+            let trimmed = raw.replace('\\', "/");
+            let stripped = trimmed.trim_end_matches('/');
+            if stripped.is_empty() {
+                return Err("文档路径不能为空".to_string());
+            }
+            let mut clean_segments: Vec<&str> = Vec::new();
+            for seg in stripped.split('/') {
+                if is_forbidden_external_segment(seg) {
+                    return Err(format!("包含非法路径或文件名字符：{seg}"));
+                }
+                clean_segments.push(seg);
+            }
+            let normalized = clean_segments.join("/");
+            let mut full = root_dir.clone();
+            for seg in &clean_segments {
+                full.push(seg);
+            }
+            Ok((normalized, full))
+        }
+    }
+}
+
+/// 按指定根解析可选目标目录（空字符串表示根目录；单文件根拒绝目录操作）
+pub fn resolve_doc_dir_path_in_root(
+    root: &ResolvedDocRoot,
+    rel_dir: &str,
+) -> Result<(String, PathBuf), String> {
+    match root {
+        ResolvedDocRoot::Workspace { data_dir, .. } => resolve_doc_dir_path(data_dir, rel_dir),
+        ResolvedDocRoot::ExternalFile { .. } => {
+            Err("单文件模式下不支持创建文件夹或导入目录".to_string())
+        }
+        ResolvedDocRoot::ExternalFolder { root_dir, .. } => {
+            let trimmed = rel_dir.trim().replace('\\', "/");
+            let stripped = trimmed.trim_matches('/');
+            if stripped.is_empty() {
+                return Ok((String::new(), root_dir.clone()));
+            }
+            resolve_doc_path_in_root(root, stripped)
+        }
+    }
+}
+
+/// 递归扫描外部文件夹并自底向上剪枝不含支持文档（`.md` / `.markdown` / `.pdf`）的纯代码目录
+fn walk_external_docs_dir(
+    root: &Path,
+    current: &Path,
+    out: &mut Vec<DocEntry>,
+    truncated: &mut bool,
+) -> Result<bool, String> {
+    if out.len() >= MAX_EXTERNAL_TREE_ENTRIES {
+        *truncated = true;
+        return Ok(false);
+    }
+    let read_dir = match fs::read_dir(current) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Ok(false),
+        Err(e) => return Err(format!("读取外部目录失败 {}: {e}", current.display())),
+    };
+
+    let mut dir_items: Vec<(String, PathBuf, fs::Metadata, bool)> = Vec::new();
+    let mut sibling_assets_stems: HashSet<String> = HashSet::new();
+
+    for entry_res in read_dir {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        // 跳过符号链接防止循环目录与越界遍历
+        if ft.is_symlink() {
+            continue;
+        }
+        let file_name_os = entry.file_name();
+        let Some(name) = file_name_os.to_str() else {
+            continue;
+        };
+        if name.starts_with('.') || name.ends_with(".tmp") || name.ends_with(".bak") {
+            continue;
+        }
+        let is_dir = ft.is_dir();
+        if is_dir {
+            let lower = name.to_lowercase();
+            if let Some(stem) = lower.strip_suffix(".assets") {
+                sibling_assets_stems.insert(stem.to_string());
+                continue;
+            }
+            if is_skipped_import_dir(name) {
+                continue;
+            }
+        } else if !is_external_markdown_name(name) && !is_pdf_path(name) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        dir_items.push((name.to_string(), entry.path(), meta, is_dir));
+    }
+
+    let mut subtree_has_supported_doc = false;
+
+    for (name, path, meta, is_dir) in dir_items {
+        if out.len() >= MAX_EXTERNAL_TREE_ENTRIES {
+            *truncated = true;
+            break;
+        }
+        let rel = path
+            .strip_prefix(root)
+            .map_err(|e| format!("路径解析失败: {e}"))?;
+        let rel_path = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_string())
+            .collect::<Vec<_>>()
+            .join("/");
+        let updated_at = meta.modified().map(system_time_ms).unwrap_or(0);
+
+        if is_dir {
+            let start_idx = out.len();
+            let dir_entry = DocEntry {
+                rel_path,
+                name,
+                is_dir: true,
+                updated_at,
+                size: 0,
+                has_assets: None,
+            };
+            out.push(dir_entry);
+            let child_has_doc = walk_external_docs_dir(root, &path, out, truncated)?;
+            if child_has_doc {
+                subtree_has_supported_doc = true;
+            } else {
+                // 自底向上剪枝纯代码或无支持文档的目录
+                out.truncate(start_idx);
+            }
+        } else {
+            let has_assets = if is_external_markdown_name(&name) {
+                let stem_lower = doc_stem_for_assets(&name).to_lowercase();
+                Some(sibling_assets_stems.contains(&stem_lower))
+            } else {
+                None
+            };
+            out.push(DocEntry {
+                rel_path,
+                name,
+                is_dir: false,
+                updated_at,
+                size: meta.len(),
+                has_assets,
+            });
+            subtree_has_supported_doc = true;
+        }
+    }
+
+    Ok(subtree_has_supported_doc)
+}
+
+/// 按指定根列出目录树（工作区保留空目录；外部文件夹剪枝纯代码目录并返回是否触发条目上限截断）
+pub fn list_docs_tree_in_root(root: &ResolvedDocRoot) -> Result<(Vec<DocEntry>, bool), String> {
+    match root {
+        ResolvedDocRoot::Workspace { data_dir, .. } => {
+            list_docs_tree(data_dir).map(|entries| (entries, false))
+        }
+        ResolvedDocRoot::ExternalFile {
+            parent_dir,
+            file_name,
+            file_path,
+            ..
+        } => {
+            let meta = fs::metadata(file_path)
+                .map_err(|e| format!("读取文档 {file_name} 元信息失败: {e}"))?;
+            let assets_dir = parent_dir.join(format!("{}.assets", doc_stem_for_assets(file_name)));
+            let entry = DocEntry {
+                rel_path: file_name.clone(),
+                name: file_name.clone(),
+                is_dir: false,
+                updated_at: meta.modified().map(system_time_ms).unwrap_or(0),
+                size: meta.len(),
+                has_assets: Some(assets_dir.is_dir()),
+            };
+            Ok((vec![entry], false))
+        }
+        ResolvedDocRoot::ExternalFolder { root_dir, .. } => {
+            let mut entries = Vec::new();
+            let mut truncated = false;
+            walk_external_docs_dir(root_dir, root_dir, &mut entries, &mut truncated)?;
+            entries.sort_by(|a, b| {
+                b.is_dir
+                    .cmp(&a.is_dir)
+                    .then_with(|| a.rel_path.to_lowercase().cmp(&b.rel_path.to_lowercase()))
+            });
+            Ok((entries, truncated))
+        }
+    }
+}
+
+/// 探测原文件字节流中的 UTF-8 BOM 与 CRLF 行尾习惯（供外部根无损保真写回）
+fn detect_text_bom_and_crlf(raw: &[u8]) -> Result<(bool, bool), String> {
+    let has_bom = raw.starts_with(&[0xEF, 0xBB, 0xBF]);
+    let body = if has_bom { &raw[3..] } else { raw };
+    let text = std::str::from_utf8(body).map_err(|_| {
+        "暂不支持该文件编码（仅支持 UTF-8 文本），为避免损坏原文件已拒绝操作".to_string()
+    })?;
+    let mut crlf_count = 0usize;
+    let mut lf_only_count = 0usize;
+    let bytes = text.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'\n' {
+            if idx > 0 && bytes[idx - 1] == b'\r' {
+                crlf_count += 1;
+            } else {
+                lf_only_count += 1;
+            }
+        }
+    }
+    let has_crlf = crlf_count > 0 && crlf_count >= lf_only_count;
+    Ok((has_bom, has_crlf))
+}
+
+/// 按指定 BOM 与换行风格编码文本字节流
+fn encode_text_with_format(content: &str, has_bom: bool, has_crlf: bool) -> Vec<u8> {
+    let normalized = content.replace("\r\n", "\n");
+    let final_str = if has_crlf {
+        normalized.replace('\n', "\r\n")
+    } else {
+        normalized
+    };
+    let mut out = Vec::with_capacity(final_str.len() + if has_bom { 3 } else { 0 });
+    if has_bom {
+        out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+    }
+    out.extend_from_slice(final_str.as_bytes());
+    out
+}
+
+/// 按指定根读取 Markdown 文档（外部根拒绝非 UTF-8 编码，剥离前端展示用 BOM 与 CRLF）
+pub fn read_doc_file_in_root(
+    root: &ResolvedDocRoot,
+    rel_path: &str,
+) -> Result<DocFileContent, String> {
+    if !root.is_external() {
+        if let ResolvedDocRoot::Workspace { data_dir, .. } = root {
+            return read_doc_file(data_dir, rel_path);
+        }
+    }
+    let (norm, full) = resolve_doc_path_in_root(root, rel_path)?;
+    if !is_external_markdown_name(&norm) {
+        return Err("仅支持读取 .md 或 .markdown 格式文档".to_string());
+    }
+    let raw = fs::read(&full).map_err(|e| format!("读取文档 {norm} 失败: {e}"))?;
+    let (has_bom, _) = detect_text_bom_and_crlf(&raw)?;
+    let body = if has_bom { &raw[3..] } else { &raw[..] };
+    let text = std::str::from_utf8(body).map_err(|_| {
+        "暂不支持该文件编码（仅支持 UTF-8 文本），为避免损坏原文件已拒绝读取".to_string()
+    })?;
+    let updated_at = file_updated_ms(&full);
+    Ok(DocFileContent {
+        rel_path: norm,
+        content: text.replace("\r\n", "\n"),
+        updated_at,
+    })
+}
+
+/// 按指定根读取 PDF 二进制流
+pub fn read_doc_pdf_bytes_in_root(
+    root: &ResolvedDocRoot,
+    rel_path: &str,
+) -> Result<Vec<u8>, String> {
+    if let ResolvedDocRoot::Workspace { data_dir, .. } = root {
+        return read_doc_pdf_bytes(data_dir, rel_path);
+    }
+    let (norm, full) = resolve_doc_path_in_root(root, rel_path)?;
+    ensure_pdf_extension(&norm)?;
+    fs::read(&full).map_err(|e| format!("读取 PDF 文件 {norm} 失败: {e}"))
+}
+
+/// 按指定根写入 Markdown 文档（工作区不变；外部根保留原文件 CRLF 与 UTF-8 BOM）
+pub fn write_doc_file_in_root(
+    root: &ResolvedDocRoot,
+    rel_path: &str,
+    content: &str,
+    tracker: &SelfWriteTracker,
+) -> Result<DocFileContent, String> {
+    if let ResolvedDocRoot::Workspace { data_dir, .. } = root {
+        return write_doc_file(data_dir, rel_path, content, tracker);
+    }
+    let (norm, full) = resolve_doc_path_in_root(root, rel_path)?;
+    if !is_external_markdown_name(&norm) {
+        return Err("仅支持写入 .md 或 .markdown 格式文档".to_string());
+    }
+    let (has_bom, has_crlf) = if full.is_file() {
+        let existing = fs::read(&full).map_err(|e| format!("读取原文档格式失败: {e}"))?;
+        detect_text_bom_and_crlf(&existing)?
+    } else {
+        (false, false)
+    };
+    let encoded = encode_text_with_format(content, has_bom, has_crlf);
+    tracker.record(&full);
+    atomic_write_bytes(&full, &encoded)?;
+    tracker.record(&full);
+    let updated_at = file_updated_ms(&full);
+    Ok(DocFileContent {
+        rel_path: norm,
+        content: content.replace("\r\n", "\n"),
+        updated_at,
+    })
+}
+
+/// 按指定根创建文件夹（单文件根明确拒绝）
+pub fn create_doc_folder_in_root(
+    root: &ResolvedDocRoot,
+    rel_path: &str,
+    tracker: &SelfWriteTracker,
+) -> Result<DocEntry, String> {
+    match root {
+        ResolvedDocRoot::Workspace { data_dir, .. } => create_doc_folder(data_dir, rel_path, tracker),
+        ResolvedDocRoot::ExternalFile { .. } => {
+            Err("单文件模式下不支持新建文件夹".to_string())
+        }
+        ResolvedDocRoot::ExternalFolder { .. } => {
+            let (norm, full) = resolve_doc_path_in_root(root, rel_path)?;
+            if full.exists() && !full.is_dir() {
+                return Err(format!("同名文件已存在：{norm}"));
+            }
+            tracker.record(&full);
+            fs::create_dir_all(&full).map_err(|e| format!("创建文件夹失败 {norm}: {e}"))?;
+            let name = full
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&norm)
+                .to_string();
+            Ok(DocEntry {
+                rel_path: norm,
+                name,
+                is_dir: true,
+                updated_at: file_updated_ms(&full),
+                size: 0,
+                has_assets: None,
+            })
+        }
+    }
+}
+
+/// 改写单篇外部文档中指向 `<旧名>.assets/` 的图片相对引用为 `<新名>.assets/`（严格跳过代码块与行内代码）
+fn rewrite_assets_folder_refs_in_content(
+    content: &str,
+    old_assets_name: &str,
+    new_assets_name: &str,
+) -> Option<String> {
+    if old_assets_name == new_assets_name {
+        return None;
+    }
+    let old_lower = old_assets_name.to_lowercase();
+    let rewrite_target = |raw_target: &str| -> Option<String> {
+        let decoded = percent_decode_utf8(raw_target.trim()).replace('\\', "/");
+        let (dot_prefix, rest) = if let Some(r) = decoded.strip_prefix("./") {
+            ("./", r)
+        } else {
+            ("", decoded.as_str())
+        };
+        let (first_seg, tail) = rest.split_once('/')?;
+        let matches_old = if cfg!(any(target_os = "macos", target_os = "windows")) {
+            first_seg.to_lowercase() == old_lower
+        } else {
+            first_seg == old_assets_name
+        };
+        if !matches_old {
+            return None;
+        }
+        // 若原写法含 `%20` 等百分号编码且未包尖括号，继续对新目录名中的空格与括号做最小编码
+        let use_percent = raw_target.contains('%') && !raw_target.trim().starts_with('<');
+        let next_folder = if use_percent {
+            encode_md_link_segment(new_assets_name)
+        } else {
+            new_assets_name.to_string()
+        };
+        let next_tail = if use_percent {
+            tail.split('/')
+                .map(encode_md_link_segment)
+                .collect::<Vec<_>>()
+                .join("/")
+        } else {
+            tail.to_string()
+        };
+        Some(format!("{dot_prefix}{next_folder}/{next_tail}"))
+    };
+
+    let mut changed = false;
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut in_fence: Option<(char, usize)> = None;
+
+    for line in content.split('\n') {
+        let trimmed = line.trim_start();
+        if let Some((f_char, f_len)) = in_fence {
+            out_lines.push(line.to_string());
+            let marker_len = trimmed.chars().take_while(|c| *c == f_char).count();
+            if marker_len >= f_len && trimmed[marker_len..].trim().is_empty() {
+                in_fence = None;
+            }
+            continue;
+        }
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            let f_char = trimmed.chars().next().unwrap_or('`');
+            let f_len = trimmed.chars().take_while(|c| *c == f_char).count();
+            let info_rest = &trimmed[f_len..];
+            if f_len >= 3 && !(f_char == '`' && info_rest.contains('`')) {
+                in_fence = Some((f_char, f_len));
+                out_lines.push(line.to_string());
+                continue;
+            }
+        }
+
+        let bytes = line.as_bytes();
+        let mut cursor = 0usize;
+        let mut rebuilt = String::with_capacity(line.len());
+
+        while cursor < bytes.len() {
+            // 跳过行内代码
+            if bytes[cursor] == b'`' {
+                let mut tick_count = 0usize;
+                while cursor + tick_count < bytes.len() && bytes[cursor + tick_count] == b'`' {
+                    tick_count += 1;
+                }
+                let mut search = cursor + tick_count;
+                let mut found_end: Option<usize> = None;
+                while search < bytes.len() {
+                    if bytes[search] == b'`' {
+                        let mut close_ticks = 0usize;
+                        while search + close_ticks < bytes.len()
+                            && bytes[search + close_ticks] == b'`'
+                        {
+                            close_ticks += 1;
+                        }
+                        if close_ticks == tick_count {
+                            found_end = Some(search + close_ticks);
+                            break;
+                        }
+                        search += close_ticks;
+                        continue;
+                    }
+                    search += 1;
+                }
+                let next_pos = found_end.unwrap_or(cursor + tick_count);
+                rebuilt.push_str(&line[cursor..next_pos]);
+                cursor = next_pos;
+                continue;
+            }
+
+            // 匹配 Markdown 图片语法 `![...](...)`
+            if bytes[cursor] == b']' && cursor + 1 < bytes.len() && bytes[cursor + 1] == b'(' {
+                let prefix_slice = &line[..cursor];
+                let is_img = prefix_slice
+                    .rfind('[')
+                    .map(|open_idx| open_idx > 0 && bytes[open_idx - 1] == b'!')
+                    .unwrap_or(false);
+                if is_img {
+                    if let Some(close_rel) = find_md_link_close_paren(&line[cursor + 2..]) {
+                        let raw_inside = &line[cursor + 2..cursor + 2 + close_rel];
+                        let trimmed_inside = raw_inside.trim();
+                        let was_angle = trimmed_inside.starts_with('<');
+                        let (inner_unwrapped, opt_title) =
+                            split_md_link_target_and_title(trimmed_inside);
+                        if let Some(next_target) = rewrite_target(inner_unwrapped) {
+                            let formatted_target =
+                                if was_angle || (next_target.contains(' ') && !next_target.contains('%')) {
+                                    format!("<{next_target}>")
+                                } else {
+                                    next_target
+                                };
+                            let formatted = match opt_title {
+                                Some(t) => format!("{formatted_target} {t}"),
+                                None => formatted_target,
+                            };
+                            changed = true;
+                            rebuilt.push_str("](");
+                            rebuilt.push_str(&formatted);
+                            rebuilt.push(')');
+                            cursor += 2 + close_rel + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            // 匹配 HTML `<img ... src="...">` 属性
+            if line[cursor..].len() >= 6 {
+                let slice_lower_head = &line[cursor..];
+                if (slice_lower_head.starts_with("src=\"")
+                    || slice_lower_head.starts_with("SRC=\"")
+                    || slice_lower_head.starts_with("src='")
+                    || slice_lower_head.starts_with("SRC='"))
+                    && (cursor == 0 || bytes[cursor - 1].is_ascii_whitespace())
+                {
+                    let quote = bytes[cursor + 4];
+                    if let Some(end_rel) = line[cursor + 5..].find(quote as char) {
+                        let attr_val = &line[cursor + 5..cursor + 5 + end_rel];
+                        if let Some(next_val) = rewrite_target(attr_val) {
+                            changed = true;
+                            rebuilt.push_str(&line[cursor..cursor + 5]);
+                            rebuilt.push_str(&next_val);
+                            rebuilt.push(quote as char);
+                            cursor += 5 + end_rel + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            let ch = line[cursor..].chars().next().unwrap();
+            rebuilt.push(ch);
+            cursor += ch.len_utf8();
+        }
+        out_lines.push(rebuilt);
+    }
+
+    if !changed {
+        return None;
+    }
+    Some(out_lines.join("\n"))
+}
+
+/// 执行带大小写仅改名两步临时交换的原子重命名
+fn rename_path_case_safe(old_full: &Path, new_full: &Path, case_only: bool) -> Result<(), String> {
+    if case_only {
+        let seq = RENAME_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = old_full.with_extension(format!(
+            "anchor_rename_{}_{}.tmp",
+            std::process::id(),
+            seq
+        ));
+        fs::rename(old_full, &tmp).map_err(|e| format!("重命名失败: {e}"))?;
+        if let Err(e) = fs::rename(&tmp, new_full) {
+            let _ = fs::rename(&tmp, old_full);
+            return Err(format!("重命名失败: {e}"));
+        }
+        return Ok(());
+    }
+    fs::rename(old_full, new_full).map_err(|e| format!("移动/重命名失败: {e}"))
+}
+
+/// 按指定根重命名或移动文档/文件夹（工作区保持自动修入链；外部根按 Typora 规则可选连带移动 `.assets/` 且不改入链）
+pub fn rename_doc_entry_in_root(
+    root: &ResolvedDocRoot,
+    old_rel_path: &str,
+    new_rel_path: &str,
+    move_assets: bool,
+    tracker: &SelfWriteTracker,
+) -> Result<RenameDocResult, String> {
+    if let ResolvedDocRoot::Workspace { data_dir, .. } = root {
+        let (new_rel, rewritten) =
+            rename_doc_entry_with_rewrites(data_dir, old_rel_path, new_rel_path, tracker)?;
+        return Ok(RenameDocResult {
+            new_rel_path: new_rel,
+            rewritten_paths: rewritten,
+            assets_moved: false,
+        });
+    }
+
+    let (old_norm, old_full) = resolve_doc_path_in_root(root, old_rel_path)?;
+    let (new_norm, new_full) = match root {
+        ResolvedDocRoot::ExternalFile { parent_dir, .. } => {
+            let trimmed = new_rel_path.trim().replace('\\', "/");
+            let stripped = trimmed.trim_matches('/');
+            if stripped.is_empty() || stripped.contains('/') || is_forbidden_external_segment(stripped)
+            {
+                return Err("单文件模式下仅支持在原目录内重命名".to_string());
+            }
+            (stripped.to_string(), parent_dir.join(stripped))
+        }
+        ResolvedDocRoot::ExternalFolder { .. } => resolve_doc_path_in_root(root, new_rel_path)?,
+        ResolvedDocRoot::Workspace { .. } => unreachable!(),
+    };
+
+    if !old_full.exists() {
+        return Err(format!("源文件或文件夹不存在：{old_norm}"));
+    }
+    if old_norm == new_norm {
+        return Ok(RenameDocResult {
+            new_rel_path: new_norm,
+            rewritten_paths: Vec::new(),
+            assets_moved: false,
+        });
+    }
+
+    let is_dir = old_full.is_dir();
+    if !is_dir {
+        if is_pdf_path(&old_norm) {
+            ensure_pdf_extension(&new_norm)?;
+        } else if !is_external_markdown_name(&new_norm) {
+            return Err("文档仅支持 .md 或 .markdown 扩展名".to_string());
+        }
+    }
+
+    let old_lower = old_norm.to_lowercase();
+    let new_lower = new_norm.to_lowercase();
+    if is_dir
+        && (new_norm == old_norm
+            || new_norm.starts_with(&format!("{old_norm}/"))
+            || new_lower.starts_with(&format!("{old_lower}/")))
+    {
+        return Err("不能将文件夹移动到自身子目录内".to_string());
+    }
+
+    let case_only_rename = old_lower == new_lower;
+    if new_full.exists() && !case_only_rename {
+        return Err(format!("目标已存在：{new_norm}"));
+    }
+
+    // 预检同名 `<文档名>.assets/` 冲突，防止移动一半产生脏状态
+    let assets_plan: Option<(PathBuf, PathBuf, String, String, bool)> =
+        if !is_dir && move_assets && is_external_markdown_name(&old_norm) {
+            let old_name = old_full.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let new_name = new_full.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let old_assets_name = format!("{}.assets", doc_stem_for_assets(old_name));
+            let new_assets_name = format!("{}.assets", doc_stem_for_assets(new_name));
+            let old_assets_dir = old_full
+                .parent()
+                .map(|p| p.join(&old_assets_name))
+                .unwrap_or_default();
+            let new_assets_dir = new_full
+                .parent()
+                .map(|p| p.join(&new_assets_name))
+                .unwrap_or_default();
+            if old_assets_dir.is_dir() && old_assets_dir != new_assets_dir {
+                let assets_case_only = normalize_path_for_compare(&old_assets_dir)
+                    == normalize_path_for_compare(&new_assets_dir);
+                if new_assets_dir.exists() && !assets_case_only {
+                    return Err(format!(
+                        "目标位置已存在同名图片文件夹「{new_assets_name}」，已取消操作以避免覆盖"
+                    ));
+                }
+                Some((
+                    old_assets_dir,
+                    new_assets_dir,
+                    old_assets_name,
+                    new_assets_name,
+                    assets_case_only,
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+    if let Some(parent) = new_full.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建目标目录失败: {e}"))?;
+    }
+
+    tracker.record(&old_full);
+    tracker.record(&new_full);
+    rename_path_case_safe(&old_full, &new_full, case_only_rename)?;
+
+    let mut assets_moved = false;
+    let mut rewritten_paths: Vec<String> = Vec::new();
+
+    if let Some((old_assets_dir, new_assets_dir, old_assets_name, new_assets_name, assets_case_only)) =
+        assets_plan
+    {
+        tracker.record(&old_assets_dir);
+        tracker.record(&new_assets_dir);
+        if let Err(err) = rename_path_case_safe(&old_assets_dir, &new_assets_dir, assets_case_only) {
+            // 移动图片文件夹失败时回滚文档重命名，保证原子一致
+            let _ = rename_path_case_safe(&new_full, &old_full, case_only_rename);
+            return Err(format!("移动图片文件夹失败，已还原文档：{err}"));
+        }
+        assets_moved = true;
+
+        if old_assets_name != new_assets_name {
+            if let Ok(raw) = fs::read(&new_full) {
+                if let Ok((has_bom, has_crlf)) = detect_text_bom_and_crlf(&raw) {
+                    let body = if has_bom { &raw[3..] } else { &raw[..] };
+                    if let Ok(text) = std::str::from_utf8(body) {
+                        let normalized = text.replace("\r\n", "\n");
+                        if let Some(rewritten) = rewrite_assets_folder_refs_in_content(
+                            &normalized,
+                            &old_assets_name,
+                            &new_assets_name,
+                        ) {
+                            let encoded = encode_text_with_format(&rewritten, has_bom, has_crlf);
+                            tracker.record(&new_full);
+                            if atomic_write_bytes(&new_full, &encoded).is_ok() {
+                                rewritten_paths.push(new_norm.clone());
+                            }
+                            tracker.record(&new_full);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(RenameDocResult {
+        new_rel_path: new_norm,
+        rewritten_paths,
+        assets_moved,
+    })
+}
+
+/// 按指定根导入单篇外部 Markdown / PDF 文件（外部文件夹根保留 `.markdown` 原后缀，单文件根拒绝）
+pub fn import_md_file_in_root(
+    root: &ResolvedDocRoot,
+    source: &Path,
+    target_dir_rel: &str,
+    tracker: &SelfWriteTracker,
+) -> Result<DocEntry, String> {
+    if let ResolvedDocRoot::Workspace { data_dir, .. } = root {
+        return import_md_file_into_dir(data_dir, source, target_dir_rel, tracker);
+    }
+    if matches!(root, ResolvedDocRoot::ExternalFile { .. }) {
+        return Err("单文件模式下不支持拖入或导入其他文档".to_string());
+    }
+    if !source.exists() || !source.is_file() {
+        return Err(format!("源文件不存在：{}", source.display()));
+    }
+    let raw_name = source
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| "无法识别导入文件名".to_string())?;
+    let raw_lower = raw_name.to_lowercase();
+    let (stem, target_ext) = if raw_lower.ends_with(".pdf") {
+        (&raw_name[..raw_name.len() - 4], "pdf")
+    } else if raw_lower.ends_with(".markdown") {
+        (&raw_name[..raw_name.len() - 9], "markdown")
+    } else if raw_lower.ends_with(".md") {
+        (&raw_name[..raw_name.len() - 3], "md")
+    } else {
+        (raw_name, "md")
+    };
+    let base_stem = sanitize_segment_name(stem, "imported-doc");
+    let (dir_norm, dir_full) = resolve_doc_dir_path_in_root(root, target_dir_rel)?;
+    fs::create_dir_all(&dir_full).map_err(|e| format!("创建目标目录失败: {e}"))?;
+
+    let mut candidate_name = format!("{base_stem}.{target_ext}");
+    let mut counter = 1usize;
+    while dir_full.join(&candidate_name).exists() {
+        candidate_name = format!("{base_stem}-{counter}.{target_ext}");
+        counter += 1;
+    }
+    let rel_path = if dir_norm.is_empty() {
+        candidate_name.clone()
+    } else {
+        format!("{dir_norm}/{candidate_name}")
+    };
+
+    if target_ext == "pdf" {
+        let dest_full = dir_full.join(&candidate_name);
+        tracker.record(&dest_full);
+        fs::copy(source, &dest_full)
+            .map_err(|e| format!("导入 PDF 文件 {} 失败: {e}", source.display()))?;
+        tracker.record(&dest_full);
+        return Ok(DocEntry {
+            rel_path,
+            name: candidate_name,
+            is_dir: false,
+            updated_at: file_updated_ms(&dest_full),
+            size: fs::metadata(&dest_full).map(|m| m.len()).unwrap_or(0),
+            has_assets: None,
+        });
+    }
+
+    let raw = fs::read(source)
+        .map_err(|e| format!("读取导入文件 {} 失败: {e}", source.display()))?;
+    let (has_bom, has_crlf) = detect_text_bom_and_crlf(&raw)?;
+    let body = if has_bom { &raw[3..] } else { &raw[..] };
+    let text = std::str::from_utf8(body).map_err(|_| "导入文件不是有效的 UTF-8 文本".to_string())?;
+    let encoded = encode_text_with_format(text, has_bom, has_crlf);
+    let dest_full = dir_full.join(&candidate_name);
+    tracker.record(&dest_full);
+    atomic_write_bytes(&dest_full, &encoded)?;
+    tracker.record(&dest_full);
+    Ok(DocEntry {
+        rel_path,
+        name: candidate_name,
+        is_dir: false,
+        updated_at: file_updated_ms(&dest_full),
+        size: encoded.len() as u64,
+        has_assets: Some(false),
+    })
+}
+
+/// 按指定根递归复制导入外部文件夹
+pub fn import_md_folder_in_root(
+    root: &ResolvedDocRoot,
+    source_dir: &Path,
+    target_dir_rel: &str,
+    tracker: &SelfWriteTracker,
+) -> Result<FolderImportResult, String> {
+    if let ResolvedDocRoot::Workspace { data_dir, .. } = root {
+        return import_md_folder_into_dir(data_dir, source_dir, target_dir_rel, tracker);
+    }
+    if matches!(root, ResolvedDocRoot::ExternalFile { .. }) {
+        return Err("单文件模式下不支持导入文件夹".to_string());
+    }
+    if !source_dir.exists() || !source_dir.is_dir() {
+        return Err(format!("源文件夹不存在：{}", source_dir.display()));
+    }
+    if paths_overlap(source_dir, root.base_dir()) {
+        return Err("不能将目标文件夹本身或其父/子目录直接复制导入自身".to_string());
+    }
+
+    let mut md_files: Vec<(Vec<String>, PathBuf)> = Vec::new();
+    let mut rel_dirs: Vec<String> = Vec::new();
+    let mut skipped_count = 0usize;
+    collect_md_files_recursive(
+        source_dir,
+        source_dir,
+        &mut rel_dirs,
+        &mut md_files,
+        &mut skipped_count,
+    );
+    if md_files.is_empty() {
+        return Ok(FolderImportResult {
+            root_folder_rel_path: String::new(),
+            imported_docs: Vec::new(),
+            skipped_count,
+        });
+    }
+
+    let raw_folder_name = source_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("imported-folder");
+    let base_folder = sanitize_segment_name(raw_folder_name, "imported-folder");
+    let (parent_norm, parent_full) = resolve_doc_dir_path_in_root(root, target_dir_rel)?;
+    fs::create_dir_all(&parent_full).map_err(|e| format!("创建目标目录失败: {e}"))?;
+
+    let mut folder_name = base_folder.clone();
+    let mut counter = 1usize;
+    while parent_full.join(&folder_name).exists() {
+        folder_name = format!("{base_folder}-{counter}");
+        counter += 1;
+    }
+    let root_folder_rel = if parent_norm.is_empty() {
+        folder_name.clone()
+    } else {
+        format!("{parent_norm}/{folder_name}")
+    };
+    create_doc_folder_in_root(root, &root_folder_rel, tracker)?;
+
+    let mut imported_docs = Vec::new();
+    for (sub_dirs, file_path) in md_files {
+        let dest_dir_rel = if sub_dirs.is_empty() {
+            root_folder_rel.clone()
+        } else {
+            format!("{root_folder_rel}/{}", sub_dirs.join("/"))
+        };
+        match import_md_file_in_root(root, &file_path, &dest_dir_rel, tracker) {
+            Ok(entry) => imported_docs.push(entry),
+            Err(_) => skipped_count += 1,
+        }
+    }
+    Ok(FolderImportResult {
+        root_folder_rel_path: root_folder_rel,
+        imported_docs,
+        skipped_count,
+    })
+}
+
+/// 按指定根批量导入混合外部路径（文件与文件夹）
+pub fn import_doc_paths_in_root(
+    root: &ResolvedDocRoot,
+    sources: &[PathBuf],
+    target_dir_rel: &str,
+    tracker: &SelfWriteTracker,
+) -> Result<PathsImportResult, String> {
+    if let ResolvedDocRoot::Workspace { data_dir, .. } = root {
+        return import_doc_paths_into_dir(data_dir, sources, target_dir_rel, tracker);
+    }
+    if matches!(root, ResolvedDocRoot::ExternalFile { .. }) {
+        return Err("单文件模式下不支持拖入导入".to_string());
+    }
+    let mut imported_docs = Vec::new();
+    let mut imported_folders = Vec::new();
+    let mut skipped_count = 0usize;
+    for src in sources {
+        if !src.exists() {
+            skipped_count += 1;
+            continue;
+        }
+        if src.is_dir() {
+            let res = import_md_folder_in_root(root, src, target_dir_rel, tracker)?;
+            skipped_count += res.skipped_count;
+            if !res.root_folder_rel_path.is_empty() {
+                imported_folders.push(res.root_folder_rel_path);
+            }
+            imported_docs.extend(res.imported_docs);
+        } else if src.is_file() {
+            let is_supported = src
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| is_external_markdown_name(n) || is_pdf_path(n))
+                .unwrap_or(false);
+            if !is_supported {
+                skipped_count += 1;
+                continue;
+            }
+            match import_md_file_in_root(root, src, target_dir_rel, tracker) {
+                Ok(entry) => imported_docs.push(entry),
+                Err(_) => skipped_count += 1,
+            }
+        } else {
+            skipped_count += 1;
+        }
+    }
+    Ok(PathsImportResult {
+        imported_docs,
+        imported_folders,
+        skipped_count,
+    })
+}
+
+/// 按指定根检索文档增量内存索引（工作区与外部根按各自根路径独立分桶）
+pub fn search_docs_in_root(
+    root: &ResolvedDocRoot,
+    raw_query: &str,
+    limit: usize,
+) -> Result<Vec<DocSearchHit>, String> {
+    if let ResolvedDocRoot::Workspace { data_dir, .. } = root {
+        return search_docs(data_dir, raw_query, limit);
+    }
+    let q = raw_query.trim().to_lowercase();
+    if q.is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let (all_entries, _) = list_docs_tree_in_root(root)?;
+    let entries: Vec<DocEntry> = all_entries.into_iter().filter(|e| !e.is_dir).collect();
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let base_dir = root.base_dir();
+    let index_path_raw = match root {
+        ResolvedDocRoot::ExternalFile { file_path, .. } => file_path.as_path(),
+        _ => base_dir,
+    };
+    let workspace_key = fs::canonicalize(index_path_raw).unwrap_or_else(|_| index_path_raw.to_path_buf());
+    let live_paths: HashSet<String> = entries.iter().map(|e| e.rel_path.clone()).collect();
+
+    let stale_entries: Vec<DocEntry> = {
+        let mut all_ws = docs_search_index()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !all_ws.contains_key(&workspace_key) && all_ws.len() >= MAX_INDEXED_WORKSPACES {
+            all_ws.clear();
+        }
+        let ws_map = all_ws.entry(workspace_key.clone()).or_default();
+        ws_map.retain(|rel, _| live_paths.contains(rel));
+        entries
+            .iter()
+            .filter(|entry| match ws_map.get(&entry.rel_path) {
+                Some(cached) => {
+                    cached.modified_ms != entry.updated_at || cached.byte_len != entry.size
+                }
+                None => true,
+            })
+            .cloned()
+            .collect()
+    };
+
+    if !stale_entries.is_empty() {
+        let mut refreshed: Vec<(String, CachedDocIndexEntry)> = Vec::with_capacity(stale_entries.len());
+        for entry in stale_entries {
+            let full = base_dir.join(entry.rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
+            let content = if is_external_markdown_name(&entry.rel_path)
+                && entry.size <= MAX_INDEXED_DOC_BYTES
+            {
+                fs::read_to_string(&full).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            refreshed.push((
+                entry.rel_path.clone(),
+                CachedDocIndexEntry {
+                    modified_ms: entry.updated_at,
+                    byte_len: entry.size,
+                    name_lower: entry.name.to_lowercase(),
+                    stem_lower: lowercase_doc_stem(&entry.name),
+                    path_lower: entry.rel_path.to_lowercase(),
+                    content_lower: content.to_lowercase(),
+                    content,
+                },
+            ));
+        }
+        let mut all_ws = docs_search_index()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !all_ws.contains_key(&workspace_key) && all_ws.len() >= MAX_INDEXED_WORKSPACES {
+            all_ws.clear();
+        }
+        let ws_map = all_ws.entry(workspace_key.clone()).or_default();
+        for (rel, cached) in refreshed {
+            if !live_paths.contains(&rel) {
+                continue;
+            }
+            let keep_existing = ws_map
+                .get(&rel)
+                .map(|cur| cur.modified_ms > cached.modified_ms)
+                .unwrap_or(false);
+            if !keep_existing {
+                ws_map.insert(rel, cached);
+            }
+        }
+    }
+
+    let mut scored: Vec<(u16, u64, DocSearchHit)> = Vec::new();
+    {
+        let all_ws = docs_search_index()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(ws_map) = all_ws.get(&workspace_key) {
+            for entry in &entries {
+                let Some(cached) = ws_map.get(&entry.rel_path) else {
+                    continue;
+                };
+                let mut score: u16 = 0;
+                if cached.stem_lower == q || cached.name_lower == q {
+                    score += 100;
+                } else if cached.stem_lower.starts_with(&q) || cached.name_lower.starts_with(&q) {
+                    score += 60;
+                } else if cached.name_lower.contains(&q) {
+                    score += 40;
+                }
+                if cached.path_lower.contains(&q) {
+                    score += 20;
+                }
+                if !cached.content_lower.is_empty() && cached.content_lower.contains(&q) {
+                    let extra_hits = cached
+                        .content_lower
+                        .matches(&q)
+                        .take(16)
+                        .count()
+                        .saturating_sub(1)
+                        .min(15) as u16;
+                    score += 10 + extra_hits;
+                }
+                if score > 0 {
+                    let snippet = extract_snippet(&cached.content, &q);
+                    scored.push((
+                        score,
+                        entry.updated_at,
+                        DocSearchHit {
+                            rel_path: entry.rel_path.clone(),
+                            name: entry.name.clone(),
+                            snippet,
+                            updated_at: entry.updated_at,
+                            score,
+                        },
+                    ));
+                }
+            }
+        }
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    Ok(scored.into_iter().take(limit).map(|(_, _, hit)| hit).collect())
+}
+
+/// 卸载外部根时清理对应的全文搜索内存索引条目，避免常驻内存泄漏
+pub fn purge_search_index_for_path(path: &Path) {
+    let key_raw = path.to_path_buf();
+    let key_canon = fs::canonicalize(path).unwrap_or_else(|_| key_raw.clone());
+    let mut all_ws = docs_search_index()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    all_ws.remove(&key_raw);
+    all_ws.remove(&key_canon);
+}
+
+/// 按所属根计算单篇文档历史快照目录（工作区沿用原哈希路径；外部根按 `ext-<rootId>` 子目录分组便于卸载整桶清理）
+fn doc_history_bucket_dir_for_root(
+    cache_dir: &Path,
+    root: &ResolvedDocRoot,
+    rel_path: &str,
+) -> PathBuf {
+    match root {
+        ResolvedDocRoot::Workspace { data_dir, .. } => {
+            doc_history_bucket_dir(cache_dir, data_dir, rel_path)
+        }
+        ResolvedDocRoot::ExternalFolder { id, .. } | ResolvedDocRoot::ExternalFile { id, .. } => {
+            let mut hasher = Sha256::new();
+            hasher.update(rel_path.as_bytes());
+            let digest = format!("{:x}", hasher.finalize());
+            cache_dir
+                .join("doc-history")
+                .join(format!("ext-{id}"))
+                .join(&digest[..24])
+        }
+    }
+}
+
+/// 清理指定外部根在本机缓存目录中的全部单篇历史快照（卸载外部根时调用，防孤儿残留）
+pub fn purge_doc_history_for_external_root(cache_dir: &Path, root_id: &str) {
+    let clean_id = root_id.trim();
+    if clean_id.is_empty()
+        || !clean_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return;
+    }
+    let dir = cache_dir.join("doc-history").join(format!("ext-{clean_id}"));
+    if dir.is_dir() {
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+/// 按指定根写入单篇本地历史快照（工作区沿用既有逻辑，外部根仅写本机缓存绝不污染用户目录）
+pub fn record_doc_history_snapshot_in_root(
+    cache_dir: &Path,
+    root: &ResolvedDocRoot,
+    rel_path: &str,
+    content: &str,
+    force_snapshot: bool,
+) {
+    if let ResolvedDocRoot::Workspace { data_dir, .. } = root {
+        record_doc_history_snapshot_with_options(cache_dir, data_dir, rel_path, content, force_snapshot);
+        return;
+    }
+    const MAX_HISTORY_PER_DOC: usize = 20;
+    const COALESCE_WINDOW_MS: u64 = 30_000;
+    const MAX_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
+    if content.is_empty() || content.len() > MAX_SNAPSHOT_BYTES {
+        return;
+    }
+    let bucket = doc_history_bucket_dir_for_root(cache_dir, root, rel_path);
+    if fs::create_dir_all(&bucket).is_err() {
+        return;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(content.as_bytes());
+    let short_hash = format!("{:x}", hasher.finalize())[..8].to_string();
+    let now_ms = system_time_ms(SystemTime::now());
+
+    let mut existing: Vec<(u64, String, PathBuf, u64)> = Vec::new();
+    if let Ok(rd) = fs::read_dir(&bucket) {
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.ends_with(".md") {
+                continue;
+            }
+            let stem = name.trim_end_matches(".md");
+            let Some((ts_str, hash_part)) = stem.split_once('_') else {
+                continue;
+            };
+            if let Ok(ts) = ts_str.parse::<u64>() {
+                let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                existing.push((ts, hash_part.to_string(), path, len));
+            }
+        }
+    }
+    existing.sort_by_key(|item| item.0);
+
+    if let Some((last_ts, last_hash, last_path, last_len)) = existing.last() {
+        let last_hash_base = last_hash.split('_').next().unwrap_or(last_hash.as_str());
+        let last_protected = last_hash.ends_with("_keep");
+        if last_hash_base == short_hash.as_str() {
+            if force_snapshot && !last_protected {
+                let protected_dest = bucket.join(format!("{last_ts}_{short_hash}_keep.md"));
+                let _ = fs::rename(last_path, protected_dest);
+            }
+            return;
+        }
+        let len_diff = last_len.abs_diff(content.len() as u64);
+        if !force_snapshot
+            && !last_protected
+            && now_ms.saturating_sub(*last_ts) < COALESCE_WINDOW_MS
+            && len_diff < 40
+        {
+            let _ = fs::remove_file(last_path);
+            existing.pop();
+        }
+    }
+    let file_name = if force_snapshot {
+        format!("{now_ms}_{short_hash}_keep.md")
+    } else {
+        format!("{now_ms}_{short_hash}.md")
+    };
+    let _ = atomic_write_text(&bucket.join(&file_name), content);
+    while existing.len() + 1 > MAX_HISTORY_PER_DOC {
+        let oldest = existing.remove(0);
+        let _ = fs::remove_file(oldest.2);
+    }
+}
+
+/// 按指定根在重命名 / 移动后迁移单篇本地历史快照桶
+pub fn migrate_doc_history_on_rename_in_root(
+    cache_dir: &Path,
+    root: &ResolvedDocRoot,
+    old_rel_path: &str,
+    new_rel_path: &str,
+    moved_docs_new_rels: &[String],
+) {
+    if let ResolvedDocRoot::Workspace { data_dir, .. } = root {
+        migrate_doc_history_on_rename(cache_dir, data_dir, old_rel_path, new_rel_path, moved_docs_new_rels);
+        return;
+    }
+    let old_norm = old_rel_path.trim().replace('\\', "/").trim_matches('/').to_string();
+    let new_norm = new_rel_path.trim().replace('\\', "/").trim_matches('/').to_string();
+    if old_norm.is_empty() || new_norm.is_empty() || old_norm == new_norm {
+        return;
+    }
+    let move_bucket = |old_doc: &str, new_doc: &str| {
+        let src_dir = doc_history_bucket_dir_for_root(cache_dir, root, old_doc);
+        if !src_dir.is_dir() {
+            return;
+        }
+        let dst_dir = doc_history_bucket_dir_for_root(cache_dir, root, new_doc);
+        if src_dir == dst_dir {
+            return;
+        }
+        if dst_dir.exists() {
+            let _ = fs::remove_dir_all(&dst_dir);
+        }
+        if let Some(p) = dst_dir.parent() {
+            let _ = fs::create_dir_all(p);
+        }
+        let _ = fs::rename(&src_dir, &dst_dir);
+    };
+    if moved_docs_new_rels.is_empty() {
+        move_bucket(&old_norm, &new_norm);
+        return;
+    }
+    let new_prefix = format!("{new_norm}/");
+    for new_doc in moved_docs_new_rels {
+        if new_doc == &new_norm {
+            move_bucket(&old_norm, new_doc);
+        } else if let Some(rest) = new_doc.strip_prefix(&new_prefix) {
+            move_bucket(&format!("{old_norm}/{rest}"), new_doc);
+        }
+    }
+}
+
+/// 按指定根列出单篇文档的全部本地历史快照元数据
+pub fn list_doc_history_in_root(
+    cache_dir: &Path,
+    root: &ResolvedDocRoot,
+    rel_path: &str,
+) -> Result<Vec<DocHistoryEntry>, String> {
+    if let ResolvedDocRoot::Workspace { data_dir, .. } = root {
+        return list_doc_history(cache_dir, data_dir, rel_path);
+    }
+    let (norm, _) = resolve_doc_path_in_root(root, rel_path)?;
+    let bucket = doc_history_bucket_dir_for_root(cache_dir, root, &norm);
+    if !bucket.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut items: Vec<DocHistoryEntry> = Vec::new();
+    let rd = fs::read_dir(&bucket).map_err(|e| format!("读取历史快照目录失败: {e}"))?;
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.ends_with(".md") {
+            continue;
+        }
+        let stem = name.trim_end_matches(".md");
+        let Some((ts_str, _)) = stem.split_once('_') else {
+            continue;
+        };
+        let Ok(saved_at) = ts_str.parse::<u64>() else {
+            continue;
+        };
+        let byte_len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        let preview = fs::read_to_string(&path)
+            .ok()
+            .and_then(|txt| {
+                txt.lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty() && *l != "---")
+                    .map(|l| l.chars().take(72).collect::<String>())
+            })
+            .unwrap_or_default();
+        items.push(DocHistoryEntry {
+            id: name.to_string(),
+            saved_at,
+            byte_len,
+            preview,
+        });
+    }
+    items.sort_by(|a, b| b.saved_at.cmp(&a.saved_at));
+    Ok(items)
+}
+
+/// 按指定根读取单篇文档指定历史快照正文
+pub fn read_doc_history_snapshot_in_root(
+    cache_dir: &Path,
+    root: &ResolvedDocRoot,
+    rel_path: &str,
+    snapshot_id: &str,
+) -> Result<String, String> {
+    if let ResolvedDocRoot::Workspace { data_dir, .. } = root {
+        return read_doc_history_snapshot(cache_dir, data_dir, rel_path, snapshot_id);
+    }
+    let (norm, _) = resolve_doc_path_in_root(root, rel_path)?;
+    let clean_id = snapshot_id.trim();
+    if clean_id.is_empty()
+        || !clean_id.ends_with(".md")
+        || clean_id.contains('/')
+        || clean_id.contains('\\')
+        || clean_id.contains("..")
+        || !clean_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-')
+    {
+        return Err("无效的历史快照标识".to_string());
+    }
+    let path = doc_history_bucket_dir_for_root(cache_dir, root, &norm).join(clean_id);
+    fs::read_to_string(&path).map_err(|e| format!("读取历史快照失败: {e}"))
 }
 
 #[cfg(test)]
@@ -1763,7 +3196,14 @@ mod tests {
         // Cannot move folder into itself
         assert!(rename_doc_entry_with_rewrites(&dir, "工作", "工作/子目录", &tracker).is_err());
 
-        delete_doc_entry(&dir, "工作", &tracker).unwrap();
+        let ws_root = ResolvedDocRoot::Workspace {
+            data_dir: dir.clone(),
+            docs_root: docs_root(&dir),
+        };
+        delete_doc_entry_in_root_with(&ws_root, "工作", &tracker, |p| {
+            fs::remove_dir_all(p).map_err(|e| e.to_string())
+        })
+        .unwrap();
         assert!(list_docs_tree(&dir).unwrap().is_empty());
 
         let _ = fs::remove_dir_all(&dir);
@@ -1848,5 +3288,158 @@ mod tests {
 
         let _ = fs::remove_dir_all(&data);
         let _ = fs::remove_dir_all(&ext);
+    }
+
+    #[test]
+    fn external_root_prunes_code_only_dirs_and_detects_assets() {
+        let ext = temp_dir("ext_prune");
+        fs::create_dir_all(ext.join("src").join("components")).unwrap();
+        fs::create_dir_all(ext.join("public").join("icons")).unwrap();
+        fs::create_dir_all(ext.join("docs").join("guide.assets")).unwrap();
+        fs::write(ext.join("src").join("components").join("App.tsx"), "export {};").unwrap();
+        fs::write(ext.join("public").join("icons").join("logo.png"), &[0u8; 8]).unwrap();
+        fs::write(ext.join("docs").join("guide.markdown"), "# 指南").unwrap();
+        fs::write(ext.join("docs").join("guide.assets").join("a.png"), &[0u8; 8]).unwrap();
+
+        let root = ResolvedDocRoot::ExternalFolder {
+            id: "r_prune".to_string(),
+            root_dir: ext.clone(),
+        };
+        let (entries, truncated) = list_docs_tree_in_root(&root).unwrap();
+        assert!(!truncated);
+        // 仅保留含文档的 docs 目录与 guide.markdown；纯代码目录 src / public 与 .assets 均隐藏
+        let paths: Vec<&str> = entries.iter().map(|e| e.rel_path.as_str()).collect();
+        assert_eq!(paths, vec!["docs", "docs/guide.markdown"]);
+        assert_eq!(entries[1].has_assets, Some(true));
+
+        let _ = fs::remove_dir_all(&ext);
+    }
+
+    #[test]
+    fn external_root_preserves_crlf_and_utf8_bom_on_write() {
+        let ext = temp_dir("ext_crlf");
+        let tracker = SelfWriteTracker::default();
+        let file_path = ext.join("win.md");
+        let mut initial = vec![0xEFu8, 0xBB, 0xBF];
+        initial.extend_from_slice(b"# Title\r\nLine 1\r\n");
+        fs::write(&file_path, &initial).unwrap();
+
+        let root = ResolvedDocRoot::ExternalFolder {
+            id: "r_crlf".to_string(),
+            root_dir: ext.clone(),
+        };
+        let loaded = read_doc_file_in_root(&root, "win.md").unwrap();
+        assert_eq!(loaded.content, "# Title\nLine 1\n");
+
+        write_doc_file_in_root(&root, "win.md", "# Title\nLine 2\n", &tracker).unwrap();
+        let disk = fs::read(&file_path).unwrap();
+        assert!(disk.starts_with(&[0xEF, 0xBB, 0xBF]));
+        assert_eq!(&disk[3..], b"# Title\r\nLine 2\r\n");
+
+        // 非 UTF-8 文件拒绝读取且不覆盖
+        let bad_file = ext.join("gbk.md");
+        fs::write(&bad_file, &[0xC4, 0xE3, 0xBA, 0xC3]).unwrap();
+        assert!(read_doc_file_in_root(&root, "gbk.md").is_err());
+
+        let _ = fs::remove_dir_all(&ext);
+    }
+
+    #[test]
+    fn external_root_rename_moves_assets_on_confirm_rejects_conflict_and_skips_incoming_links() {
+        let ext = temp_dir("ext_rename_assets");
+        let tracker = SelfWriteTracker::default();
+        fs::create_dir_all(ext.join("old.assets")).unwrap();
+        fs::create_dir_all(ext.join("sub")).unwrap();
+        fs::write(ext.join("old.assets").join("shot.png"), &[0u8; 8]).unwrap();
+        fs::write(
+            ext.join("old.md"),
+            "# 标题\n![图](old.assets/shot.png)\n```md\n![忽略](old.assets/shot.png)\n```\n",
+        )
+        .unwrap();
+        fs::write(ext.join("other.md"), "参考 [旧文档](./old.md)\n").unwrap();
+
+        let root = ResolvedDocRoot::ExternalFolder {
+            id: "r_ren".to_string(),
+            root_dir: ext.clone(),
+        };
+
+        // 1. 目标存在同名 .assets 时拒绝整个操作且原文档与资源原封不动
+        fs::create_dir_all(ext.join("sub").join("taken.assets")).unwrap();
+        assert!(rename_doc_entry_in_root(&root, "old.md", "sub/taken.md", true, &tracker).is_err());
+        assert!(ext.join("old.md").exists());
+        assert!(ext.join("old.assets").is_dir());
+
+        // 2. move_assets = true：连带移动 .assets/ 并改写本文档内引用（跳过代码块），绝不改写 other.md 入链
+        let res = rename_doc_entry_in_root(&root, "old.md", "sub/fresh.md", true, &tracker).unwrap();
+        assert_eq!(res.new_rel_path, "sub/fresh.md");
+        assert!(res.assets_moved);
+        assert_eq!(res.rewritten_paths, vec!["sub/fresh.md".to_string()]);
+        assert!(!ext.join("old.assets").exists());
+        assert!(ext.join("sub").join("fresh.assets").join("shot.png").is_file());
+        let moved_body = fs::read_to_string(ext.join("sub").join("fresh.md")).unwrap();
+        assert!(moved_body.contains("![图](fresh.assets/shot.png)"));
+        assert!(moved_body.contains("![忽略](old.assets/shot.png)"));
+        // 其他文档指向它的链接绝对不能被改写（对齐 Typora）
+        assert_eq!(
+            fs::read_to_string(ext.join("other.md")).unwrap(),
+            "参考 [旧文档](./old.md)\n"
+        );
+
+        // 3. move_assets = false：只移动文档，不动 .assets/ 也不改写正文
+        let res2 =
+            rename_doc_entry_in_root(&root, "sub/fresh.md", "sub/only-doc.md", false, &tracker)
+                .unwrap();
+        assert!(!res2.assets_moved);
+        assert!(res2.rewritten_paths.is_empty());
+        assert!(ext.join("sub").join("fresh.assets").is_dir());
+        assert!(fs::read_to_string(ext.join("sub").join("only-doc.md"))
+            .unwrap()
+            .contains("![图](fresh.assets/shot.png)"));
+
+        let _ = fs::remove_dir_all(&ext);
+    }
+
+    #[test]
+    fn trash_delete_failure_never_falls_back_to_permanent_removal() {
+        let ws = temp_dir("trash_guard_ws");
+        let tracker = SelfWriteTracker::default();
+        write_doc_file(&ws, "keep.md", "# 重要", &tracker).unwrap();
+        let root = ResolvedDocRoot::Workspace {
+            data_dir: ws.clone(),
+            docs_root: docs_root(&ws),
+        };
+
+        let err = delete_doc_entry_in_root_with(&root, "keep.md", &tracker, |_| {
+            Err("模拟网络盘不支持回收站".to_string())
+        });
+        assert!(err.is_err());
+        // 回收失败后原文件必须完整保留，绝不永久删除
+        assert!(docs_root(&ws).join("keep.md").is_file());
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn external_history_and_search_index_purge_cleanly_on_unmount() {
+        let ext = temp_dir("ext_purge");
+        let cache = temp_dir("ext_cache");
+        let tracker = SelfWriteTracker::default();
+        let root = ResolvedDocRoot::ExternalFolder {
+            id: "r_clean".to_string(),
+            root_dir: ext.clone(),
+        };
+        write_doc_file_in_root(&root, "note.md", "# 搜索词 AnchorExtTest\n", &tracker).unwrap();
+        record_doc_history_snapshot_in_root(&cache, &root, "note.md", "# 搜索词 AnchorExtTest\n", true);
+        assert_eq!(list_doc_history_in_root(&cache, &root, "note.md").unwrap().len(), 1);
+        let hits = search_docs_in_root(&root, "AnchorExtTest", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].score > 0);
+
+        purge_doc_history_for_external_root(&cache, "r_clean");
+        purge_search_index_for_path(&ext);
+        assert!(list_doc_history_in_root(&cache, &root, "note.md").unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&ext);
+        let _ = fs::remove_dir_all(&cache);
     }
 }

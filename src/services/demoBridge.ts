@@ -299,7 +299,7 @@ Anchor uses a four-tier Liquid Glass hierarchy paired with Chart White & Deep Se
 
 ## Four Glass Tiers (G0–G3)
 
-- **G0 Contour Canvas**: Deep Sea Graphite (\`#12181C\`) / Chart White (\`#E9F0F1\`) with subtle bathymetric contour rings.
+- **G0 Contour Canvas**: Midnight Slate (\`#151E26\`) / Chart White (\`#E9F0F1\`) with subtle bathymetric contour rings.
 - **G1 Floating Sidebar**: Translucent Liquid Glass navigation rail with native window vibrancy and today's anchor gauge dial.
 - **G2 Controls & Lens**: Compact segmented pills, lens switches, and interactive badges with crisp specular rim highlights.
 - **G3 Thick Glass**: Persistent right inspector, floating drawers, menus, and global capture islands (\`⌥ Space\`).
@@ -360,7 +360,7 @@ Anchor 在 macOS 与 Windows 上采用统一的「深海 · 液态玻璃」四�
 
 ## 四级液态玻璃层级
 
-- **G0 深海等深线画布**：海图白（\`#E9F0F1\`）与深海石墨（\`#12181C\`）底板叠加低饱和等深线纹理。
+- **G0 深海等深线画布**：海图白（\`#E9F0F1\`）与午夜海图（\`#151E26\`）底板叠加低饱和等深线纹理。
 - **G1 悬浮侧栏玻璃**：配合原生窗口材质（macOS Vibrancy / Windows Acrylic）的悬浮导航侧栏与今日锚点刻度表盘。
 - **G2 控件透镜玻璃**：分段切换胶囊、交互镜头与轻量操作条，清晰顶边高光与零视觉负担。
 - **G3 厚玻璃面板层**：右侧常驻任务详情面板、悬浮菜单、\`⌥ Space\` 快捷速记与多开置顶便签。

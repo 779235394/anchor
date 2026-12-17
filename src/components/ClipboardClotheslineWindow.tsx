@@ -1325,6 +1325,12 @@ export const ClipboardClotheslineWindow: React.FC = () => {
               : isEn
                 ? `${item.charCount ?? 0} chars`
                 : `${item.charCount ?? 0} 个字符`;
+            let cardBorder = '1.5px solid rgba(15,23,42,0.12)';
+            if (isSelected) {
+              cardBorder = '2px solid var(--accent)';
+            } else if (isDark) {
+              cardBorder = '1.5px solid rgba(176,212,235,0.18)';
+            }
 
             return (
               <div
@@ -1405,13 +1411,9 @@ export const ClipboardClotheslineWindow: React.FC = () => {
                       marginTop: -6,
                       borderRadius: 14,
                       transformOrigin: '50% 0%',
-                      background: isDark ? 'rgba(24, 29, 43, 0.96)' : 'rgba(255, 255, 255, 0.97)',
-                      color: isDark ? '#f1f5f9' : '#0f172a',
-                      border: isSelected
-                        ? '2px solid #007AFF'
-                        : isDark
-                          ? '1.5px solid rgba(255,255,255,0.14)'
-                          : '1.5px solid rgba(15,23,42,0.12)',
+                      background: isDark ? 'rgba(31, 42, 53, 0.96)' : 'rgba(255, 255, 255, 0.97)',
+                      color: isDark ? '#EDF3F7' : '#0f172a',
+                      border: cardBorder,
                       boxShadow: isSelected
                         ? '0 0 0 2.5px rgba(0, 122, 255, 0.34), 0 18px 34px -8px rgba(0, 0, 0, 0.42)'
                         : '0 14px 30px -8px rgba(0, 0, 0, 0.35), 0 2px 8px rgba(0, 0, 0, 0.14)',
@@ -1679,8 +1681,8 @@ export const ClipboardClotheslineWindow: React.FC = () => {
                             ? {
                                 padding: '1px 8px',
                                 borderRadius: 6,
-                                background: isDark ? 'rgba(51,65,85,0.85)' : 'rgba(226,232,240,0.85)',
-                                color: isDark ? '#cbd5e1' : '#475569',
+                                background: isDark ? 'rgba(49, 66, 82, 0.85)' : 'rgba(226,232,240,0.85)',
+                                color: isDark ? '#C9D6E0' : '#475569',
                               }
                             : { opacity: 0.55 }
                         }
@@ -1700,9 +1702,9 @@ export const ClipboardClotheslineWindow: React.FC = () => {
               <div
                 className="px-4 py-2 rounded-full text-xs font-medium border shadow-lg"
                 style={{
-                  background: isDark ? 'rgba(18,24,38,0.92)' : 'rgba(255,255,255,0.94)',
-                  borderColor: isDark ? 'rgba(255,255,255,0.14)' : 'rgba(15,23,42,0.10)',
-                  color: isDark ? '#cbd5e1' : '#475569',
+                  background: isDark ? 'rgba(27, 38, 49, 0.94)' : 'rgba(255,255,255,0.94)',
+                  borderColor: isDark ? 'rgba(176,212,235,0.18)' : 'rgba(15,23,42,0.10)',
+                  color: isDark ? '#ABBBC8' : '#475569',
                 }}
               >
                 {query || filter !== 'all'
@@ -1729,9 +1731,9 @@ export const ClipboardClotheslineWindow: React.FC = () => {
               }}
               className="absolute left-3 top-[170px] z-30 w-8 h-8 rounded-full border shadow-lg flex items-center justify-center cursor-pointer hover:scale-105 transition-transform"
               style={{
-                background: isDark ? 'rgba(24,32,48,0.92)' : 'rgba(255,255,255,0.94)',
-                borderColor: isDark ? 'rgba(255,255,255,0.16)' : 'rgba(15,23,42,0.12)',
-                color: isDark ? '#e2e8f0' : '#334155',
+                background: isDark ? 'rgba(35, 48, 60, 0.94)' : 'rgba(255,255,255,0.94)',
+                borderColor: isDark ? 'rgba(176,212,235,0.20)' : 'rgba(15,23,42,0.12)',
+                color: isDark ? '#EDF3F7' : '#334155',
               }}
             >
               <ChevronLeft className="w-4 h-4" />
@@ -1746,9 +1748,9 @@ export const ClipboardClotheslineWindow: React.FC = () => {
               }}
               className="absolute right-3 top-[170px] z-30 w-8 h-8 rounded-full border shadow-lg flex items-center justify-center cursor-pointer hover:scale-105 transition-transform"
               style={{
-                background: isDark ? 'rgba(24,32,48,0.92)' : 'rgba(255,255,255,0.94)',
-                borderColor: isDark ? 'rgba(255,255,255,0.16)' : 'rgba(15,23,42,0.12)',
-                color: isDark ? '#e2e8f0' : '#334155',
+                background: isDark ? 'rgba(35, 48, 60, 0.94)' : 'rgba(255,255,255,0.94)',
+                borderColor: isDark ? 'rgba(176,212,235,0.20)' : 'rgba(15,23,42,0.12)',
+                color: isDark ? '#EDF3F7' : '#334155',
               }}
             >
               <ChevronRight className="w-4 h-4" />
@@ -1775,9 +1777,9 @@ export const ClipboardClotheslineWindow: React.FC = () => {
             <div
               className="relative w-full h-full max-w-[1040px] rounded-2xl border shadow-2xl flex flex-col overflow-hidden"
               style={{
-                background: isDark ? 'rgba(20, 26, 40, 0.96)' : 'rgba(255, 255, 255, 0.97)',
-                borderColor: isDark ? 'rgba(255,255,255,0.16)' : 'rgba(15,23,42,0.12)',
-                color: isDark ? '#f1f5f9' : '#0f172a',
+                background: isDark ? 'rgba(31, 42, 53, 0.96)' : 'rgba(255, 255, 255, 0.97)',
+                borderColor: isDark ? 'rgba(176,212,235,0.20)' : 'rgba(15,23,42,0.12)',
+                color: isDark ? '#EDF3F7' : '#0f172a',
               }}
             >
               {/* Preview Top Header */}
@@ -1954,9 +1956,9 @@ export const ClipboardClotheslineWindow: React.FC = () => {
             style={{
               left: contextMenu.x,
               top: contextMenu.y,
-              background: isDark ? 'rgba(22, 28, 42, 0.97)' : 'rgba(255, 255, 255, 0.97)',
-              borderColor: isDark ? 'rgba(255,255,255,0.14)' : 'rgba(15,23,42,0.12)',
-              color: isDark ? '#f1f5f9' : '#0f172a',
+              background: isDark ? 'rgba(35, 48, 60, 0.97)' : 'rgba(255, 255, 255, 0.97)',
+              borderColor: isDark ? 'rgba(176,212,235,0.18)' : 'rgba(15,23,42,0.12)',
+              color: isDark ? '#EDF3F7' : '#0f172a',
             }}
           >
             <button
@@ -2036,9 +2038,9 @@ export const ClipboardClotheslineWindow: React.FC = () => {
             <div
               className="w-[360px] rounded-2xl border p-4 shadow-2xl space-y-3"
               style={{
-                background: isDark ? 'rgba(22, 28, 42, 0.98)' : 'rgba(255, 255, 255, 0.98)',
-                borderColor: isDark ? 'rgba(255,255,255,0.14)' : 'rgba(15,23,42,0.12)',
-                color: isDark ? '#f1f5f9' : '#0f172a',
+                background: isDark ? 'rgba(35, 48, 60, 0.98)' : 'rgba(255, 255, 255, 0.98)',
+                borderColor: isDark ? 'rgba(176,212,235,0.18)' : 'rgba(15,23,42,0.12)',
+                color: isDark ? '#EDF3F7' : '#0f172a',
               }}
             >
               <div className="text-sm font-semibold">

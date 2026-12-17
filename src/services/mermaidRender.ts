@@ -22,14 +22,49 @@ async function loadMermaid(theme: 'light' | 'dark'): Promise<MermaidApi> {
   const mermaid = await mermaidLoader;
   if (lastInitializedTheme !== theme) {
     lastInitializedTheme = theme;
-    mermaid.initialize({
-      startOnLoad: false,
-      securityLevel: 'strict',
-      theme: theme === 'dark' ? 'dark' : 'default',
-      fontFamily:
-        '-apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", sans-serif',
-      suppressErrorRendering: true,
-    });
+    // 暗黑模式使用午夜海图定制色板，替代 Mermaid 默认偏灰紫配色以融入磨砂纸面
+    if (theme === 'dark') {
+      mermaid.initialize({
+        startOnLoad: false,
+        securityLevel: 'strict',
+        theme: 'base',
+        themeVariables: {
+          darkMode: true,
+          background: '#1F2A35',
+          primaryColor: '#263544',
+          primaryTextColor: '#EDF3F7',
+          primaryBorderColor: '#4A647B',
+          secondaryColor: '#1B2733',
+          secondaryTextColor: '#D6E2EC',
+          secondaryBorderColor: '#3B5164',
+          tertiaryColor: '#162029',
+          tertiaryTextColor: '#ABBBC8',
+          tertiaryBorderColor: '#314252',
+          lineColor: '#88A2B6',
+          textColor: '#EDF3F7',
+          mainBkg: '#263544',
+          nodeBorder: '#4A647B',
+          clusterBkg: '#17212B',
+          clusterBorder: '#35495B',
+          edgeLabelBackground: '#1A2530',
+          noteBkgColor: '#293744',
+          noteTextColor: '#EDF3F7',
+          noteBorderColor: '#4A647B',
+        },
+        fontFamily:
+          '-apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", sans-serif',
+        suppressErrorRendering: true,
+      });
+    } else {
+      mermaid.initialize({
+        startOnLoad: false,
+        securityLevel: 'strict',
+        theme: 'default',
+        fontFamily:
+          '-apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", sans-serif',
+        suppressErrorRendering: true,
+      });
+    }
   }
   return mermaid;
 }
@@ -133,7 +168,7 @@ export async function renderMermaidSvgToPngBlob(
   const fullW = width + pad * 2;
   const fullH = height + pad * 2;
   const scale = fullW * 2 > 4096 || fullH * 2 > 4096 ? 1 : 2;
-  const bg = theme === 'dark' ? '#141925' : '#FFFFFF';
+  const bg = theme === 'dark' ? '#1F2A35' : '#FFFFFF';
 
   const normalizedSvg = svgMarkup.includes('xmlns=')
     ? svgMarkup

@@ -163,6 +163,10 @@ pub struct AppConfig {
     pub docs_sort_by: Option<String>,
     #[serde(default = "default_mobile_auto_stop_minutes")]
     pub mobile_auto_stop_minutes: u32,
+    #[serde(default)]
+    pub doc_roots: Vec<crate::doc_roots::DocRootConfig>,
+    #[serde(default)]
+    pub auto_move_doc_assets_on_rename: bool,
 }
 
 pub fn derive_sibling_dir(base: &Path, name: &str) -> PathBuf {
@@ -213,6 +217,8 @@ impl AppConfig {
             docs_sidebar_width: None,
             docs_sort_by: None,
             mobile_auto_stop_minutes: default_mobile_auto_stop_minutes(),
+            doc_roots: Vec::new(),
+            auto_move_doc_assets_on_rename: false,
         }
     }
 

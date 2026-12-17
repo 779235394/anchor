@@ -15,6 +15,7 @@ import { useShallow } from 'zustand/react/shallow';
 import {
   AlertTriangle,
   AlignLeft,
+  Anchor,
   ArrowUpDown,
   BookOpen,
   Check,
@@ -46,6 +47,7 @@ import {
   PanelLeftOpen,
   Pencil,
   Plus,
+  RefreshCw,
   Search,
   SlidersHorizontal,
   Star,
@@ -92,6 +94,7 @@ import {
   countFolderDocsMap,
   DEFAULT_DOCS_SIDEBAR_WIDTH,
   ensureDocFileName,
+  ensureExternalDocFileName,
   ensureMdFileName,
   extractExternalMarkdownAssets,
   extractToc,
@@ -126,6 +129,18 @@ import {
   type ExternalDocAssetRef,
 } from '@/domain/docs';
 import { buildEnhancedDocHtml, renderDocToLongPngBytes } from '@/domain/docExport';
+import {
+  buildExternalAssetCacheKey,
+  buildRootDisplayNameMap,
+  classifyDocAssetRef,
+  getDocRootId,
+  isExternalVirtualPath,
+  isSameDocRoot,
+  makeExternalRootVirtualPath,
+  parseVirtualDocPath,
+  toVirtualDocPath,
+  type DocRootInfo,
+} from '@/domain/docRoots';
 import { formatMarkdownDocument } from '@/domain/markdownFormat';
 import { parseMarkdownImageTarget, toggleMarkdownTaskItem } from '@/domain/markdown';
 import { resolveCurrentThemeMode } from '@/services/mermaidRender';
@@ -192,8 +207,20 @@ interface ContextMenuState {
   y: number;
 }
 
+interface RootContextMenuState {
+  root: DocRootInfo;
+  x: number;
+  y: number;
+}
+
+interface MoveAssetsPromptState {
+  docName: string;
+}
+
 interface ExternalAssetNoticeState {
   assets: ExternalDocAssetRef[];
+  /** 若导入发生在外部挂载根，记录首个导入文档虚拟路径以便底部按钮直达所在文件夹 */
+  revealPath?: string;
 }
 
 interface TreePointerDragState {
@@ -315,14 +342,21 @@ export function KnowledgeView() {
     docsSidebarWidth,
     dataDir,
     storageMode,
+    autoMoveDocAssetsOnRename,
     docOrderRaw,
     activeDocPath,
+    docRoots,
+    focusedDocDirPath,
+    focusedDocDirSeq,
     commandPaletteOpen,
     mobileModalOpen,
     updateModalOpen,
     knowledgeViewState,
     patchViewState,
     setActiveDocPath,
+    refreshDocRoots,
+    clearFocusedDocDir,
+    migrateAbsorbedDocRoots,
     togglePinDoc,
     setDocOrder,
     updateConfig,
@@ -335,14 +369,21 @@ export function KnowledgeView() {
       docsSidebarWidth: s.config.docsSidebarWidth,
       dataDir: s.config.dataDir,
       storageMode: s.config.storageMode,
+      autoMoveDocAssetsOnRename: Boolean(s.config.autoMoveDocAssetsOnRename),
       docOrderRaw: s.data.meta.docOrder,
       activeDocPath: s.activeDocPath,
+      docRoots: s.docRoots,
+      focusedDocDirPath: s.focusedDocDirPath,
+      focusedDocDirSeq: s.focusedDocDirSeq,
       commandPaletteOpen: s.commandPaletteOpen,
       mobileModalOpen: s.mobileModalOpen,
       updateModalOpen: s.updateModalOpen,
       knowledgeViewState: s.viewState.knowledge,
       patchViewState: s.patchViewState,
       setActiveDocPath: s.setActiveDocPath,
+      refreshDocRoots: s.refreshDocRoots,
+      clearFocusedDocDir: s.clearFocusedDocDir,
+      migrateAbsorbedDocRoots: s.migrateAbsorbedDocRoots,
       togglePinDoc: s.togglePinDoc,
       setDocOrder: s.setDocOrder,
       updateConfig: s.updateConfig,
@@ -353,6 +394,16 @@ export function KnowledgeView() {
   const pinnedDocs = pinnedDocsRaw ?? [];
   const pinnedDocsRef = useRef<string[]>(pinnedDocs);
   pinnedDocsRef.current = pinnedDocs;
+  const docRootsRef = useRef<DocRootInfo[]>(docRoots);
+  docRootsRef.current = docRoots;
+  const docRootsMap = useMemo(() => new Map(docRoots.map((r) => [r.id, r])), [docRoots]);
+  const rootDisplayNames = useMemo(() => buildRootDisplayNameMap(docRoots), [docRoots]);
+  const docRootsSig = useMemo(
+    () => docRoots.map((r) => `${r.id}:${r.path}:${r.available ? 1 : 0}`).join('|'),
+    [docRoots],
+  );
+  const autoMoveAssetsRef = useRef(autoMoveDocAssetsOnRename);
+  autoMoveAssetsRef.current = autoMoveDocAssetsOnRename;
   const docOrder: DocOrderMap = useMemo(() => docOrderRaw ?? {}, [docOrderRaw]);
   const sortBy: DocSortBy = docsSortBy ?? 'manual';
 
@@ -407,11 +458,18 @@ export function KnowledgeView() {
   const zh = lang !== 'en';
   const isActivePdf = isPdfDocPath(activeDocPath);
   const [pdfRefreshTick, setPdfRefreshTick] = useState(0);
-  const isVisualEdit = !isActivePdf && displayMode === 'edit' && !editSourceMode;
-  const isSourceEdit = !isActivePdf && displayMode === 'edit' && editSourceMode;
-  const isPreviewMode = !isActivePdf && displayMode === 'preview';
+  /** 当前文档读盘失败原因（如非 UTF-8 编码或无权限，期间强制只读禁写并收起编辑/分屏栏） */
+  const [docReadError, setDocReadError] = useState<string | null>(null);
+  const docReadErrorRef = useRef<string | null>(null);
+  docReadErrorRef.current = docReadError;
+  const [docReloadTick, setDocReloadTick] = useState(0);
+  const isEditableDocBlocked = isActivePdf || Boolean(docReadError);
+  const isVisualEdit = !isEditableDocBlocked && displayMode === 'edit' && !editSourceMode;
+  const isSourceEdit = !isEditableDocBlocked && displayMode === 'edit' && editSourceMode;
+  const isPreviewMode = !isEditableDocBlocked && displayMode === 'preview';
   /** 当前主编辑区（单栏编辑或预览左栏）是否挂载所见即所得可视化编辑器 */
-  const hasVisualEditor = !isActivePdf && (displayMode === 'edit' || isPreviewMode) && !editSourceMode;
+  const hasVisualEditor =
+    !isEditableDocBlocked && (displayMode === 'edit' || isPreviewMode) && !editSourceMode;
   /** 当前预览模式左栏是否切换为 CodeMirror 6 源码子态 */
   const isPreviewSource = isPreviewMode && editSourceMode;
   const isThreePane = isPreviewMode && isSecondaryPaneOpen;
@@ -484,15 +542,13 @@ export function KnowledgeView() {
 
   const [titleDraft, setTitleDraft] = useState('');
   const [newMenuOpen, setNewMenuOpen] = useState(false);
+  const [openMenuOpen, setOpenMenuOpen] = useState(false);
   const [importMenuOpen, setImportMenuOpen] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [editorPrefsOpen, setEditorPrefsOpen] = useState(false);
   const [statsPopoverOpen, setStatsPopoverOpen] = useState(false);
-  /** 阅读态顶栏自动收起状态（向下滚动隐藏，向上滚动或移至顶缘唤回） */
-  const [readingHeaderHidden, setReadingHeaderHidden] = useState(false);
-  /** 上一次阅读态滚动位置，用于判定上下滚动方向 */
-  const lastViewerScrollTopRef = useRef(0);
   const newBtnRef = useRef<HTMLButtonElement | null>(null);
+  const openBtnRef = useRef<HTMLButtonElement | null>(null);
   const importBtnRef = useRef<HTMLButtonElement | null>(null);
   const statsBtnRef = useRef<HTMLButtonElement | null>(null);
   const prefsBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -553,6 +609,44 @@ export function KnowledgeView() {
   const skipHistoryPushRef = useRef(false);
   const pendingAnchorRef = useRef<string | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+  const [rootContextMenu, setRootContextMenu] = useState<RootContextMenuState | null>(null);
+  const [collapsedRoots, setCollapsedRoots] = useState<Record<string, boolean>>(
+    () => readKnowledgeWorkspaceSession(`${storageMode}:${dataDir}`)?.collapsedRoots ?? {},
+  );
+  /** 外部根中在本次会话内新建但尚无文档的空文件夹（仅本次会话可见，不落盘） */
+  const [sessionEmptyDirs, setSessionEmptyDirs] = useState<Record<string, DocEntry>>({});
+  const sessionEmptyDirsRef = useRef<Record<string, DocEntry>>(sessionEmptyDirs);
+  sessionEmptyDirsRef.current = sessionEmptyDirs;
+  /** 同步更新会话级外部空目录状态与 Ref，确保紧随其后的 `refreshTree()` 立即感知新目录 */
+  const updateSessionEmptyDirs = useCallback(
+    (
+      updater:
+        | Record<string, DocEntry>
+        | ((prev: Record<string, DocEntry>) => Record<string, DocEntry>),
+    ) => {
+      const next =
+        typeof updater === 'function' ? updater(sessionEmptyDirsRef.current) : updater;
+      sessionEmptyDirsRef.current = next;
+      setSessionEmptyDirs(next);
+    },
+    [],
+  );
+  /** 判断虚拟路径是否归属于「已挂载但当前不可用」的外部根（用于保护离线根标签不被误清） */
+  const isUnavailableExternalPath = useCallback(
+    (virtualPath: string | null | undefined, roots: DocRootInfo[]): boolean => {
+      const rid = getDocRootId(virtualPath);
+      if (!rid) return false;
+      const matched = roots.find((r) => r.id === rid);
+      return Boolean(matched && !matched.available);
+    },
+    [],
+  );
+  /** 移动/重命名含同名 .assets 文件夹的外部文档时的确认弹窗状态 */
+  const [moveAssetsPrompt, setMoveAssetsPrompt] = useState<MoveAssetsPromptState | null>(null);
+  const [moveAssetsRemember, setMoveAssetsRemember] = useState(false);
+  const moveAssetsResolveRef = useRef<((choice: 'move' | 'only-doc' | 'cancel') => void) | null>(
+    null,
+  );
   const [inlineEdit, setInlineEdit] = useState<InlineTreeEditState | null>(null);
   const inlineInputRef = useRef<HTMLInputElement | null>(null);
   const inlineSubmittingRef = useRef(false);
@@ -611,9 +705,20 @@ export function KnowledgeView() {
   const recentlyClosedTabsRef = useRef<string[]>([]);
   const contextMenuRef = useRef<HTMLDivElement | null>(null);
   const [contextMenuPos, setContextMenuPos] = useState<{ top: number; left: number } | null>(null);
+  const rootContextMenuRef = useRef<HTMLDivElement | null>(null);
+  const [rootContextMenuPos, setRootContextMenuPos] = useState<{ top: number; left: number } | null>(
+    null,
+  );
   const editorControlRef = useRef<DocMarkdownEditorHandle | null>(null);
 
   useDialogA11y(!!assetNotice, () => setAssetNotice(null));
+  useDialogA11y(!!moveAssetsPrompt, () => {
+    const resolver = moveAssetsResolveRef.current;
+    moveAssetsResolveRef.current = null;
+    setMoveAssetsPrompt(null);
+    setMoveAssetsRemember(false);
+    resolver?.('cancel');
+  });
 
   /** 将 0 ~ 1 滚动比例归一化为整数百分比并仅在变化时刷新阅读进度状态 */
   const updateScrollProgress = useCallback((ratio: number) => {
@@ -646,6 +751,31 @@ export function KnowledgeView() {
     setContextMenuPos({ top, left });
   }, [contextMenu]);
 
+  // 实测外部根右键菜单真实宽高并钳位至安全视口范围
+  useLayoutEffect(() => {
+    if (!rootContextMenu) {
+      setRootContextMenuPos(null);
+      return;
+    }
+    const margin = 8;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const rect = rootContextMenuRef.current?.getBoundingClientRect();
+    const menuW = rect?.width || 184;
+    const menuH = rect?.height || 180;
+
+    let left = rootContextMenu.x;
+    if (left + menuW > vw - margin) {
+      left = Math.max(margin, vw - menuW - margin);
+    }
+    let top = rootContextMenu.y;
+    if (top + menuH > vh - margin) {
+      const flippedTop = rootContextMenu.y - menuH;
+      top = flippedTop >= margin ? flippedTop : Math.max(margin, vh - menuH - margin);
+    }
+    setRootContextMenuPos({ top, left });
+  }, [rootContextMenu]);
+
   contentRef.current = content;
   diskContentRef.current = diskContent;
   activePathRef.current = activeDocPath;
@@ -654,22 +784,61 @@ export function KnowledgeView() {
   sortByRef.current = sortBy;
   expandedDirsRef.current = expandedDirs;
 
-  const refreshTree = useCallback(async () => {
-    try {
-      const list = await storageApi.listDocsTree();
-      setEntries(list);
-      return list;
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : String(err), 'err');
-      return [];
-    } finally {
-      setLoadingTree(false);
-    }
-  }, [pushToast]);
+  /** 按工作区与外部根拆分逻辑挑出回退首篇文档路径，避免虚拟 `.ext` 路径误导 `buildDocTree` */
+  const pickFallbackFirstDoc = useCallback((list: DocEntry[]): string | null => {
+    const wsList = list.filter((e) => !isExternalVirtualPath(e.relPath));
+    const orderedWs = buildDocTree(wsList, sortByRef.current, docOrderRef.current);
+    const firstWsDoc = orderedWs.find((n) => !n.entry.isDir)?.entry.relPath ?? null;
+    if (firstWsDoc) return firstWsDoc;
+    const firstAny = list.find((e) => !e.isDir)?.relPath ?? null;
+    return firstAny;
+  }, []);
+
+  /** 并发刷新工作区知识库与全部可用外部挂载根的目录树，并保留当次会话新建的外部空文件夹 */
+  const refreshTree = useCallback(
+    async (overrideRoots?: DocRootInfo[]) => {
+      try {
+        const roots = overrideRoots ?? docRootsRef.current;
+        const availableRoots = isTauriRuntime() ? roots.filter((r) => r.available) : [];
+        const [wsList, ...extLists] = await Promise.all([
+          storageApi.listDocsTree(),
+          ...availableRoots.map((r) => storageApi.listDocsTree(r.id).catch(() => [] as DocEntry[])),
+        ]);
+        const merged: DocEntry[] = [...wsList];
+        const existingSet = new Set(wsList.map((e) => e.relPath));
+        for (const extList of extLists) {
+          for (const item of extList) {
+            if (!existingSet.has(item.relPath)) {
+              existingSet.add(item.relPath);
+              merged.push(item);
+            }
+          }
+        }
+        const availRootIds = new Set(availableRoots.map((r) => r.id));
+        const pendingSessionEmpty = sessionEmptyDirsRef.current;
+        for (const [vPath, dirEntry] of Object.entries(pendingSessionEmpty)) {
+          const rid = getDocRootId(vPath);
+          if (rid && availRootIds.has(rid) && !existingSet.has(vPath)) {
+            existingSet.add(vPath);
+            merged.push(dirEntry);
+          }
+        }
+        setEntries(merged);
+        return merged;
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : String(err), 'err');
+        return [];
+      } finally {
+        setLoadingTree(false);
+      }
+    },
+    [pushToast],
+  );
 
   const prevWorkspaceKeyRef = useRef(workspaceSessionKey);
+  const prevDocRootsSigRef = useRef(docRootsSig);
 
-  // 初始化与切换工作区时加载目录树，并严格恢复本工作区会话（首次无记录默认全折叠，绝不按码点盲撑开子目录）
+  // 初始化与切换工作区时加载外部根与目录树，并严格恢复本工作区会话（首次无记录默认全折叠，绝不按码点盲撑开子目录）
   useEffect(() => {
     let mounted = true;
     const nextWsKey = `${storageMode}:${dataDir}`;
@@ -677,6 +846,8 @@ export function KnowledgeView() {
     if (prevWorkspaceKeyRef.current !== nextWsKey) {
       prevWorkspaceKeyRef.current = nextWsKey;
       setExpandedDirs({});
+      setCollapsedRoots({});
+      updateSessionEmptyDirs({});
       setActiveDocPath(null);
       setSelectedText('');
       setLastClosedSecondaryPath(null);
@@ -690,32 +861,50 @@ export function KnowledgeView() {
       });
       setNavHistoryState({ stack: [], idx: -1 });
     }
-    void refreshTree().then((list) => {
+    const loadAll = async () => {
+      const roots = isTauriRuntime() ? await refreshDocRoots() : [];
+      if (!mounted) return;
+      const list = await refreshTree(roots);
       if (!mounted) return;
       const validFiles = new Set(list.filter((e) => !e.isDir).map((e) => e.relPath));
       const validDirs = new Set(list.filter((e) => e.isDir).map((e) => e.relPath));
       const savedSession = readKnowledgeWorkspaceSession(nextWsKey);
 
       if (savedSession) {
-        // 严格恢复上次折叠/展开态与多标签/对照会话，100% 尊重用户收起状态
+        // 严格恢复上次折叠/展开态与多标签/对照会话，100% 尊重用户收起状态；离线不可用外部根的标签与目录予以保留以便重新定位后无缝恢复
+        const canKeepDoc = (p: string) =>
+          validFiles.has(p) || isUnavailableExternalPath(p, roots);
+        const canKeepDir = (p: string) =>
+          validDirs.has(p) || isUnavailableExternalPath(p, roots);
         const nextExpanded: Record<string, boolean> = {};
         for (const [dirPath, isOpen] of Object.entries(savedSession.expandedDirs)) {
-          if (isOpen && validDirs.has(dirPath)) {
+          if (isOpen && canKeepDir(dirPath)) {
             nextExpanded[dirPath] = true;
           }
         }
         setExpandedDirs(nextExpanded);
 
-        const restoredTabs = savedSession.openTabs.filter((p) => validFiles.has(p));
-        const restoredPinned = savedSession.pinnedTabs.filter((p) => validFiles.has(p));
+        const validRootIds = new Set<string>(['__workspace__', ...roots.map((r) => r.id)]);
+        const nextCollapsedRoots: Record<string, boolean> = {};
+        if (savedSession.collapsedRoots) {
+          for (const [rootKey, isCollapsed] of Object.entries(savedSession.collapsedRoots)) {
+            if (isCollapsed && validRootIds.has(rootKey)) {
+              nextCollapsedRoots[rootKey] = true;
+            }
+          }
+        }
+        setCollapsedRoots(nextCollapsedRoots);
+
+        const restoredTabs = savedSession.openTabs.filter(canKeepDoc);
+        const restoredPinned = savedSession.pinnedTabs.filter(canKeepDoc);
         const restoredSecondary =
-          savedSession.secondaryDocPath && validFiles.has(savedSession.secondaryDocPath)
+          savedSession.secondaryDocPath && canKeepDoc(savedSession.secondaryDocPath)
             ? savedSession.secondaryDocPath
             : null;
 
         // 若外部跳转（如全局搜索/复盘/灵感 openDoc）在树加载前已指定目标文档，确保并入标签栏防被旧会话抹除
         const cur = activePathRef.current;
-        if (cur && validFiles.has(cur) && !restoredTabs.includes(cur)) {
+        if (cur && canKeepDoc(cur) && !restoredTabs.includes(cur)) {
           restoredTabs.push(cur);
           while (restoredTabs.length > 24) {
             const dropIdx = restoredTabs.findIndex(
@@ -732,8 +921,8 @@ export function KnowledgeView() {
           secondaryDocPath: restoredSecondary,
         });
 
-        if (!cur || !validFiles.has(cur)) {
-          if (savedSession.lastActiveDocPath && validFiles.has(savedSession.lastActiveDocPath)) {
+        if (!cur || !canKeepDoc(cur)) {
+          if (savedSession.lastActiveDocPath && canKeepDoc(savedSession.lastActiveDocPath)) {
             setActiveDocPath(savedSession.lastActiveDocPath);
           } else if (restoredTabs.length > 0) {
             setActiveDocPath(restoredTabs[0]);
@@ -750,24 +939,68 @@ export function KnowledgeView() {
           if (firstPinnedDoc) {
             setActiveDocPath(firstPinnedDoc);
           } else {
-            const orderedRoots = buildDocTree(list, sortByRef.current, docOrderRef.current);
-            const firstRootDoc = orderedRoots.find((n) => !n.entry.isDir)?.entry.relPath ?? null;
-            setActiveDocPath(firstRootDoc);
+            setActiveDocPath(pickFallbackFirstDoc(list));
           }
         }
       }
       sessionHydratedKeyRef.current = nextWsKey;
-    });
+    };
+    void loadAll();
     return () => {
       mounted = false;
     };
-  }, [dataDir, storageMode, patchViewState, refreshTree, setActiveDocPath]);
+  }, [
+    dataDir,
+    isUnavailableExternalPath,
+    storageMode,
+    patchViewState,
+    pickFallbackFirstDoc,
+    refreshDocRoots,
+    refreshTree,
+    setActiveDocPath,
+    updateSessionEmptyDirs,
+  ]);
 
-  // 实时按工作区持久化目录展开态、上次停留文档与多标签/对照会话
+  // 当系统级打开或外部窗口操作更新了 docRoots 挂载列表后，自动刷新合并目录树；离线根恢复可用时自动重试当前报错文档
+  useEffect(() => {
+    if (prevDocRootsSigRef.current === docRootsSig) return;
+    prevDocRootsSigRef.current = docRootsSig;
+    if (sessionHydratedKeyRef.current !== workspaceSessionKey) return;
+    void refreshTree(docRoots).then(() => {
+      const cur = activePathRef.current;
+      if (!cur || !docReadErrorRef.current) return;
+      const rid = getDocRootId(cur);
+      if (rid && docRoots.some((r) => r.id === rid && r.available)) {
+        setDocReloadTick((n) => n + 1);
+      }
+    });
+  }, [docRoots, docRootsSig, refreshTree, workspaceSessionKey]);
+
+  // 窗口重新获得焦点时轻量化复查外部挂载根的可用性（例如外接磁盘重新接入或目录恢复）
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const onFocus = () => {
+      if (docRootsRef.current.length === 0) return;
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null;
+        void refreshDocRoots();
+      }, 450);
+    };
+    window.addEventListener('focus', onFocus);
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      if (timer) clearTimeout(timer);
+    };
+  }, [refreshDocRoots]);
+
+  // 实时按工作区持久化目录展开态、根节点折叠态、上次停留文档与多标签/对照会话
   useEffect(() => {
     if (sessionHydratedKeyRef.current !== workspaceSessionKey) return;
     writeKnowledgeWorkspaceSession(workspaceSessionKey, {
       expandedDirs,
+      collapsedRoots,
       lastActiveDocPath: activeDocPath,
       openTabs,
       pinnedTabs,
@@ -776,6 +1009,7 @@ export function KnowledgeView() {
   }, [
     workspaceSessionKey,
     expandedDirs,
+    collapsedRoots,
     activeDocPath,
     openTabs,
     pinnedTabs,
@@ -1054,6 +1288,7 @@ export function KnowledgeView() {
       }
       const p = targetPath ?? activePathRef.current;
       if (!p) return;
+      if (p === activePathRef.current && docReadErrorRef.current) return;
 
       const hasExplicitContent = targetContent !== undefined;
       const editorDirty = editorControlRef.current?.isDirty() ?? false;
@@ -1274,6 +1509,8 @@ export function KnowledgeView() {
   useEffect(() => {
     setExternalConflict(false);
     docDirtyRef.current = false;
+    docReadErrorRef.current = null;
+    setDocReadError(null);
     setContentDocKey(null);
     setSelectedText('');
     setActiveTocIndex(0);
@@ -1310,24 +1547,30 @@ export function KnowledgeView() {
       .then((file) => {
         if (cancelled) return;
         docDirtyRef.current = false;
+        docReadErrorRef.current = null;
+        setDocReadError(null);
         setContent(file.content);
         setContentDocKey(targetScopeKey);
         setDiskContent(file.content);
         setSaveState('saved');
       })
-      .catch(() => {
+      .catch((err) => {
         if (!cancelled) {
+          const msg = err instanceof Error ? err.message : String(err);
           docDirtyRef.current = false;
+          docReadErrorRef.current = msg || (zh ? '无法读取该文档' : 'Failed to read document');
+          setDocReadError(docReadErrorRef.current);
           setContent('');
-          setContentDocKey(targetScopeKey);
+          setContentDocKey(null);
           setDiskContent('');
+          setSaveState('saved');
         }
       });
 
     return () => {
       cancelled = true;
     };
-  }, [activeDocPath, dataDir, storageMode]);
+  }, [activeDocPath, dataDir, docReloadTick, storageMode, zh]);
 
   const printHtmlFallback = useCallback((html: string) => {
     const iframe = document.createElement('iframe');
@@ -1375,39 +1618,57 @@ export function KnowledgeView() {
     }
   }, []);
 
-  /** 为多格式导出（PDF / HTML / PNG / 富文本）统一预解析文档引用的全部工作区本地图片 Data URL */
+  /** 为多格式导出（PDF / HTML / PNG / 富文本）统一预解析文档引用的工作区或外部挂载根本地图片 Data URL */
   const resolveDocImagesForExport = useCallback(
     async (latestMd: string): Promise<Record<string, string>> => {
       const resolvedImages: Record<string, string> = { ...imageDataMap };
-      if (!isTauriRuntime() || !latestMd.includes('![')) {
+      const curPath = activePathRef.current;
+      if (!curPath || !isTauriRuntime() || !latestMd.includes('![')) {
         return resolvedImages;
       }
+      const rootId = getDocRootId(curPath);
       const regex = /!\[[^\]]*\]\(([^)\n]+)\)/g;
       let match: RegExpExecArray | null;
-      const missing: Array<{ mdSrc: string; attRel: string }> = [];
+      const missing: Array<{ mdSrc: string; cacheKey: string; attRel?: string }> = [];
+      const seen = new Set<string>();
       while ((match = regex.exec(latestMd)) !== null) {
         const mdSrc = parseMarkdownImageTarget(match[1]);
-        if (!mdSrc || resolvedImages[mdSrc]) continue;
-        const attRel = extractWorkspaceAttachmentRelPath(mdSrc);
-        if (attRel) missing.push({ mdSrc, attRel });
+        if (!mdSrc || resolvedImages[mdSrc] || seen.has(mdSrc)) continue;
+        seen.add(mdSrc);
+        if (rootId) {
+          const ref = classifyDocAssetRef(mdSrc);
+          if (ref.kind === 'local' && ref.target) {
+            missing.push({
+              mdSrc,
+              cacheKey: buildExternalAssetCacheKey(rootId, curPath, ref.target),
+            });
+          }
+        } else {
+          const attRel = extractWorkspaceAttachmentRelPath(mdSrc);
+          if (attRel) {
+            missing.push({ mdSrc, cacheKey: attRel, attRel });
+          }
+        }
       }
       for (const item of missing) {
-        const cached = workspaceImageCache.get(item.attRel);
+        const cached = workspaceImageCache.get(item.cacheKey);
         if (cached) {
           resolvedImages[item.mdSrc] = cached;
           continue;
         }
-        if (workspaceImageCache.hasFailed(item.attRel)) continue;
+        if (workspaceImageCache.hasFailed(item.cacheKey)) continue;
         try {
-          const url = await storageApi.readAttachmentDataUrl(item.attRel);
+          const url = rootId
+            ? await storageApi.readDocAssetDataUrl(curPath, item.mdSrc)
+            : await storageApi.readAttachmentDataUrl(item.attRel ?? '');
           if (url) {
-            workspaceImageCache.set(item.attRel, url);
+            workspaceImageCache.set(item.cacheKey, url);
             resolvedImages[item.mdSrc] = url;
           } else {
-            workspaceImageCache.markFailed(item.attRel);
+            workspaceImageCache.markFailed(item.cacheKey);
           }
         } catch {
-          workspaceImageCache.markFailed(item.attRel);
+          workspaceImageCache.markFailed(item.cacheKey);
         }
       }
       return resolvedImages;
@@ -1685,7 +1946,7 @@ export function KnowledgeView() {
     }
   }, [pushToast, resolveDocImagesForExport, zh]);
 
-  /** 将文档中的外部网络图片一键下载并转存至本地工作区 attachments/ 目录 */
+  /** 将文档中的外部网络图片一键下载并转存至本地（工作区进 attachments/，外部根进文档同名 .assets/） */
   const handleLocalizeExternalImage = useCallback(
     async (
       url: string,
@@ -1695,14 +1956,34 @@ export function KnowledgeView() {
       const curPath = targetDocRelPath ?? activePathRef.current;
       if (!curPath) return;
       try {
-        const meta = await storageApi.localizeExternalImage(url);
-        const dataUrl = await storageApi.readAttachmentDataUrl(meta.relPath);
-        const relImgPath = computeAttachmentRelPath(curPath, meta.relPath);
+        const rootId = getDocRootId(curPath);
+        const meta = await storageApi.localizeExternalImage(url, curPath);
+        let relImgPath = meta.relPath;
+        let dataUrl = '';
+        if (rootId) {
+          dataUrl = await storageApi.readDocAssetDataUrl(curPath, meta.relPath);
+          if (dataUrl) {
+            const cacheKey = buildExternalAssetCacheKey(rootId, curPath, meta.relPath);
+            workspaceImageCache.set(cacheKey, dataUrl);
+          }
+        } else {
+          dataUrl = await storageApi.readAttachmentDataUrl(meta.relPath);
+          relImgPath = computeAttachmentRelPath(curPath, meta.relPath);
+          if (dataUrl) {
+            workspaceImageCache.set(meta.relPath, dataUrl);
+          }
+        }
         if (dataUrl && curPath === activePathRef.current) {
           setImageDataMap((prev) => ({ ...prev, [relImgPath]: dataUrl }));
         }
         updateSrc(relImgPath, dataUrl || relImgPath);
-        pushToast(zh ? '外链图片已转存到本地附件目录' : 'Image localized to workspace', 'ok');
+        let okMsg = zh ? '外链图片已转存到本地附件目录' : 'Image localized to workspace';
+        if (rootId) {
+          okMsg = zh
+            ? '外链图片已转存到文档同名 .assets 文件夹'
+            : 'Image localized to document .assets folder';
+        }
+        pushToast(okMsg, 'ok');
       } catch (err) {
         pushToast(err instanceof Error ? err.message : String(err), 'err');
       }
@@ -1710,34 +1991,48 @@ export function KnowledgeView() {
     [pushToast, zh],
   );
 
-  /** 对文档内任意图片调用系统原生离线 OCR 提字并复制至剪贴板（外链走 Rust 端下载彻底规避 WebView CORS） */
+  /** 对文档内任意图片调用系统原生离线 OCR 提字并复制至剪贴板（外链走 Rust 端下载，外部根本地图直读原始字节） */
   const handleOcrDocImage = useCallback(
-    async (src: string, mdSrc: string) => {
+    async (src: string, mdSrc: string, targetDocRelPath?: string) => {
       try {
-        let dataUrl = src;
-        const attRel = !dataUrl.startsWith('data:image/')
-          ? extractWorkspaceAttachmentRelPath(mdSrc)
-          : null;
-        if (attRel) {
-          dataUrl = await storageApi.readAttachmentDataUrl(attRel);
-        }
-
+        const curDocPath = targetDocRelPath ?? activePathRef.current;
         let extracted = '';
-        if (dataUrl.startsWith('data:image/')) {
-          const commaIdx = dataUrl.indexOf(',');
-          const b64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : '';
-          const bin = atob(b64);
-          const bytes = new Uint8Array(bin.length);
-          for (let i = 0; i < bin.length; i += 1) {
-            bytes[i] = bin.charCodeAt(i);
-          }
-          extracted = (await storageApi.ocrImageBytes(bytes)).trim();
-        } else if (/^https?:\/\//i.test(dataUrl) && isTauriRuntime()) {
-          extracted = (await storageApi.ocrExternalImageUrl(dataUrl)).trim();
+
+        if (
+          curDocPath &&
+          isExternalVirtualPath(curDocPath) &&
+          isTauriRuntime() &&
+          !src.startsWith('data:image/') &&
+          !/^https?:\/\//i.test(src)
+        ) {
+          const asset = await storageApi.readDocAssetBytes(curDocPath, mdSrc || src);
+          extracted = (await storageApi.ocrImageBytes(asset.bytes)).trim();
         } else {
-          const resp = await fetch(dataUrl);
-          const bytes = new Uint8Array(await resp.arrayBuffer());
-          extracted = (await storageApi.ocrImageBytes(bytes)).trim();
+          let dataUrl = src;
+          const attRel =
+            !dataUrl.startsWith('data:image/') && (!curDocPath || !isExternalVirtualPath(curDocPath))
+              ? extractWorkspaceAttachmentRelPath(mdSrc)
+              : null;
+          if (attRel) {
+            dataUrl = await storageApi.readAttachmentDataUrl(attRel);
+          }
+
+          if (dataUrl.startsWith('data:image/')) {
+            const commaIdx = dataUrl.indexOf(',');
+            const b64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : '';
+            const bin = atob(b64);
+            const bytes = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i += 1) {
+              bytes[i] = bin.charCodeAt(i);
+            }
+            extracted = (await storageApi.ocrImageBytes(bytes)).trim();
+          } else if (/^https?:\/\//i.test(dataUrl) && isTauriRuntime()) {
+            extracted = (await storageApi.ocrExternalImageUrl(dataUrl)).trim();
+          } else {
+            const resp = await fetch(dataUrl);
+            const bytes = new Uint8Array(await resp.arrayBuffer());
+            extracted = (await storageApi.ocrImageBytes(bytes)).trim();
+          }
         }
 
         if (!extracted) {
@@ -1802,15 +2097,17 @@ export function KnowledgeView() {
       .onDocsExternalChange(() => {
         clearWorkspaceImageFailedKeys();
         void refreshTree().then(async (list) => {
-          // 同步裁剪已被外部程序删除的目录展开态、打开标签、导航历史与右侧对照面板路径
+          // 同步裁剪已被外部程序删除的工作区目录展开态、打开标签、导航历史与右侧对照面板路径（绝不误清外部根及离线根标签）
           const validDocSet = new Set(list.filter((e) => !e.isDir).map((e) => e.relPath));
           const validDirSet = new Set(list.filter((e) => e.isDir).map((e) => e.relPath));
+          const keepDocForWsChange = (p: string) => isExternalVirtualPath(p) || validDocSet.has(p);
+          const keepDirForWsChange = (k: string) => isExternalVirtualPath(k) || validDirSet.has(k);
           setExpandedDirs((prev) => {
             const keys = Object.keys(prev);
             let changed = false;
             const next: Record<string, boolean> = {};
             for (const k of keys) {
-              if (prev[k] && validDirSet.has(k)) {
+              if (prev[k] && keepDirForWsChange(k)) {
                 next[k] = true;
               } else {
                 changed = true;
@@ -1823,7 +2120,7 @@ export function KnowledgeView() {
             const kept: string[] = [];
             let nextIdx = prev.idx;
             prev.stack.forEach((p, idx) => {
-              if (validDocSet.has(p)) {
+              if (keepDocForWsChange(p)) {
                 kept.push(p);
               } else if (idx <= prev.idx) {
                 nextIdx -= 1;
@@ -1836,12 +2133,12 @@ export function KnowledgeView() {
             };
           });
           const kv = useWorkbenchStore.getState().viewState.knowledge;
-          const prunedTabs = kv.openTabs.filter((p) => validDocSet.has(p));
-          const prunedPinned = kv.pinnedTabs.filter((p) => validDocSet.has(p));
+          const prunedTabs = kv.openTabs.filter(keepDocForWsChange);
+          const prunedPinned = kv.pinnedTabs.filter(keepDocForWsChange);
           let prunedSecondary: string | null = null;
           if (kv.secondaryDocPath === '') {
             prunedSecondary = '';
-          } else if (kv.secondaryDocPath && validDocSet.has(kv.secondaryDocPath)) {
+          } else if (kv.secondaryDocPath && keepDocForWsChange(kv.secondaryDocPath)) {
             prunedSecondary = kv.secondaryDocPath;
           }
           if (
@@ -1857,16 +2154,14 @@ export function KnowledgeView() {
           }
 
           const cur = activePathRef.current;
-          if (!cur) return;
+          if (!cur || isExternalVirtualPath(cur)) return;
           const stillExists = validDocSet.has(cur);
           if (!stillExists) {
             const nextFromTab = prunedTabs[0] ?? null;
             if (nextFromTab) {
               setActiveDocPath(nextFromTab);
             } else {
-              const orderedRoots = buildDocTree(list, sortByRef.current, docOrderRef.current);
-              const firstRootDoc = orderedRoots.find((n) => !n.entry.isDir)?.entry.relPath ?? null;
-              setActiveDocPath(firstRootDoc);
+              setActiveDocPath(pickFallbackFirstDoc(list));
             }
             return;
           }
@@ -1914,7 +2209,105 @@ export function KnowledgeView() {
     return () => {
       unlisten?.();
     };
-  }, [patchViewState, refreshTree, setActiveDocPath]);
+  }, [patchViewState, pickFallbackFirstDoc, refreshTree, setActiveDocPath]);
+
+  // 监听外部挂载根的文件变更与超限截断事件（按 rootId 隔离热刷新，绝不触发工作区同步）
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let unlistenChange: (() => void) | null = null;
+    let unlistenTruncated: (() => void) | null = null;
+
+    void storageApi
+      .onExternalRootChange((changedRootId) => {
+        clearWorkspaceImageFailedKeys();
+        void refreshTree().then(async (list) => {
+          const changedRoot = docRootsRef.current.find((r) => r.id === changedRootId);
+          const canPruneChangedRoot = Boolean(changedRoot?.available);
+          const validDocSet = new Set(list.filter((e) => !e.isDir).map((e) => e.relPath));
+          // 仅裁剪本次变更且当前仍可用的目标外部根内已删文档，绝不误伤其他根或离线根的标签
+          const keepDocForExtChange = (p: string) =>
+            !canPruneChangedRoot || getDocRootId(p) !== changedRootId || validDocSet.has(p);
+          const kv = useWorkbenchStore.getState().viewState.knowledge;
+          const prunedTabs = kv.openTabs.filter(keepDocForExtChange);
+          const prunedPinned = kv.pinnedTabs.filter(keepDocForExtChange);
+          let prunedSecondary: string | null = null;
+          if (kv.secondaryDocPath === '') {
+            prunedSecondary = '';
+          } else if (kv.secondaryDocPath && keepDocForExtChange(kv.secondaryDocPath)) {
+            prunedSecondary = kv.secondaryDocPath;
+          }
+          if (
+            prunedTabs.length !== kv.openTabs.length ||
+            prunedPinned.length !== kv.pinnedTabs.length ||
+            prunedSecondary !== kv.secondaryDocPath
+          ) {
+            patchViewState('knowledge', {
+              openTabs: prunedTabs,
+              pinnedTabs: prunedPinned,
+              secondaryDocPath: prunedSecondary,
+            });
+          }
+          if (kv.secondaryDocPath && getDocRootId(kv.secondaryDocPath) === changedRootId) {
+            setSecondaryRefreshTick((n) => n + 1);
+          }
+
+          const cur = activePathRef.current;
+          if (!cur || getDocRootId(cur) !== changedRootId) return;
+          if (!canPruneChangedRoot) return;
+          if (!validDocSet.has(cur)) {
+            setActiveDocPath(prunedTabs[0] ?? pickFallbackFirstDoc(list));
+            return;
+          }
+          if (isPdfDocPath(cur)) {
+            setPdfRefreshTick((n) => n + 1);
+            return;
+          }
+          try {
+            const expectedScope = workspaceScopeRef.current;
+            const expectedKey = buildDocScopeKey(
+              expectedScope.storageMode,
+              expectedScope.dataDir,
+              cur,
+            );
+            const latest = await storageApi.readDocFile(cur);
+            if (cur !== activePathRef.current) return;
+            if (latest.content === contentRef.current) {
+              setDiskContent(latest.content);
+              setContentDocKey(expectedKey);
+              return;
+            }
+            if (contentRef.current === diskContentRef.current) {
+              setContent(latest.content);
+              setContentDocKey(expectedKey);
+              setDiskContent(latest.content);
+              setSaveState('saved');
+            } else {
+              setExternalConflict(true);
+            }
+          } catch {
+            // ignore
+          }
+        });
+      })
+      .then((fn) => {
+        unlistenChange = fn;
+      });
+
+    void storageApi
+      .onExternalRootTruncated((rootId) => {
+        const displayNames = buildRootDisplayNameMap(docRootsRef.current);
+        const rootName = displayNames[rootId] ?? rootId;
+        pushToast(t.kbRootTruncatedWarn(rootName), 'info');
+      })
+      .then((fn) => {
+        unlistenTruncated = fn;
+      });
+
+    return () => {
+      unlistenChange?.();
+      unlistenTruncated?.();
+    };
+  }, [patchViewState, pickFallbackFirstDoc, pushToast, refreshTree, setActiveDocPath, t]);
 
   // 切换文档或工作区时释放上一篇文档的局部图片映射并清理失败标记，防止旧图常驻内存
   useEffect(() => {
@@ -1922,16 +2315,18 @@ export function KnowledgeView() {
     clearWorkspaceImageFailedKeys();
   }, [activeDocPath, dataDir, storageMode]);
 
-  // 解析当前 Markdown 文档引用的工作区附件图片：仅在 `content` 归属当前「工作区 + 文档」时解析，避免切文档或切库后图片错配或漏刷
+  // 解析当前 Markdown 文档引用的工作区附件或外部挂载根本地图片：仅在 `content` 归属当前「工作区 + 文档」时解析，避免切文档或切库后图片错配或漏刷
   useEffect(() => {
     if (!isTauriRuntime() || !activeDocScopeKey || contentDocKey !== activeDocScopeKey) return;
-    if (!content || !content.includes('![')) {
+    const curPath = activePathRef.current;
+    if (!curPath || !content || !content.includes('![')) {
       setImageDataMap((prev) => (Object.keys(prev).length > 0 ? {} : prev));
       return;
     }
     let cancelled = false;
+    const rootId = getDocRootId(curPath);
     const regex = /!\[[^\]]*\]\(([^)\n]+)\)/g;
-    const needed: Array<{ mdSrc: string; attRel: string }> = [];
+    const needed: Array<{ mdSrc: string; cacheKey: string; attRel?: string }> = [];
     const currentCachedMap: Record<string, string> = {};
     const seenSrc = new Set<string>();
     let match: RegExpExecArray | null;
@@ -1939,15 +2334,28 @@ export function KnowledgeView() {
       const mdSrc = parseMarkdownImageTarget(match[1]);
       if (!mdSrc || seenSrc.has(mdSrc)) continue;
       seenSrc.add(mdSrc);
-      const attRel = extractWorkspaceAttachmentRelPath(mdSrc);
-      if (!attRel) continue;
-      const hit = workspaceImageCache.get(attRel);
-      if (hit) {
-        currentCachedMap[mdSrc] = hit;
-        continue;
+      if (rootId) {
+        const ref = classifyDocAssetRef(mdSrc);
+        if (ref.kind !== 'local' || !ref.target) continue;
+        const cacheKey = buildExternalAssetCacheKey(rootId, curPath, ref.target);
+        const hit = workspaceImageCache.get(cacheKey);
+        if (hit) {
+          currentCachedMap[mdSrc] = hit;
+          continue;
+        }
+        if (workspaceImageCache.hasFailed(cacheKey)) continue;
+        needed.push({ mdSrc, cacheKey });
+      } else {
+        const attRel = extractWorkspaceAttachmentRelPath(mdSrc);
+        if (!attRel) continue;
+        const hit = workspaceImageCache.get(attRel);
+        if (hit) {
+          currentCachedMap[mdSrc] = hit;
+          continue;
+        }
+        if (workspaceImageCache.hasFailed(attRel)) continue;
+        needed.push({ mdSrc, cacheKey: attRel, attRel });
       }
-      if (workspaceImageCache.hasFailed(attRel)) continue;
-      needed.push({ mdSrc, attRel });
     }
 
     // 按当前文档实际引用的键值同步裁剪并填充已命中缓存项，彻底丢弃上一篇文档的残留图片引用
@@ -1972,17 +2380,19 @@ export function KnowledgeView() {
 
     const timer = setTimeout(() => {
       void Promise.all(
-        needed.map(async ({ mdSrc, attRel }) => {
+        needed.map(async ({ mdSrc, cacheKey, attRel }) => {
           try {
-            const dataUrl = await storageApi.readAttachmentDataUrl(attRel);
+            const dataUrl = rootId
+              ? await storageApi.readDocAssetDataUrl(curPath, mdSrc)
+              : await storageApi.readAttachmentDataUrl(attRel ?? '');
             if (!dataUrl) {
-              workspaceImageCache.markFailed(attRel);
+              workspaceImageCache.markFailed(cacheKey);
               return null;
             }
-            workspaceImageCache.set(attRel, dataUrl);
+            workspaceImageCache.set(cacheKey, dataUrl);
             return [mdSrc, dataUrl] as const;
           } catch {
-            workspaceImageCache.markFailed(attRel);
+            workspaceImageCache.markFailed(cacheKey);
             return null;
           }
         }),
@@ -2007,21 +2417,25 @@ export function KnowledgeView() {
   /** 统一关闭顶栏、侧栏及树右键全部弹出浮层 */
   const closeAllPopovers = useCallback(() => {
     setNewMenuOpen(false);
+    setOpenMenuOpen(false);
     setImportMenuOpen(false);
     setMoreMenuOpen(false);
     setEditorPrefsOpen(false);
     setStatsPopoverOpen(false);
     setContextMenu(null);
+    setRootContextMenu(null);
   }, []);
 
   const anyPopoverOpenRef = useRef(false);
   anyPopoverOpenRef.current = Boolean(
     newMenuOpen ||
+      openMenuOpen ||
       importMenuOpen ||
       moreMenuOpen ||
       editorPrefsOpen ||
       statsPopoverOpen ||
-      contextMenu,
+      contextMenu ||
+      rootContextMenu,
   );
   const inlineEditRef = useRef<InlineTreeEditState | null>(null);
   inlineEditRef.current = inlineEdit;
@@ -2116,9 +2530,103 @@ export function KnowledgeView() {
     patchViewState('knowledge', { secondaryDocPath: curPrimary });
   }, [flushSave, patchViewState, setActiveDocPath]);
 
-  /** 递归展开指定目录及其所有祖先文件夹，保证原位输入框或目标文档立即在树中可见 */
+  /** 格式化任意虚拟路径为用户可读展示路径（剥离 `.ext/<rootId>/`，外部路径拼接根展示名） */
+  const formatDisplayRelPath = useCallback(
+    (virtualPath: string): string => {
+      if (!virtualPath) return '';
+      const parsed = parseVirtualDocPath(virtualPath);
+      if (!parsed.rootId) return virtualPath;
+      const rootLabel = rootDisplayNames[parsed.rootId] ?? parsed.rootId;
+      return parsed.relPath ? `${rootLabel}/${parsed.relPath}` : rootLabel;
+    },
+    [rootDisplayNames],
+  );
+
+  /** 判断某虚拟路径是否属于单文件外部根 */
+  const isSingleFileRootEntry = useCallback((virtualPath: string | null | undefined): boolean => {
+    const rid = getDocRootId(virtualPath);
+    if (!rid) return false;
+    const root = docRootsRef.current.find((r) => r.id === rid);
+    return root?.kind === 'file';
+  }, []);
+
+  /** 对齐 Typora 多根新建归属：优先跟随激活文档或树焦点所在的可用文件夹根与目录，单文件/不可用/无目标回落工作区根目录 */
+  const resolveDefaultCreateTargetDir = useCallback((): string => {
+    const candidates = [activePathRef.current, focusedTreePath];
+    for (const candidate of candidates) {
+      if (!candidate) continue;
+      const parsed = parseVirtualDocPath(candidate);
+      if (!parsed.rootId) {
+        const isDir = entriesRef.current.some((e) => e.isDir && e.relPath === candidate);
+        return isDir ? candidate : getParentRelPath(candidate);
+      }
+      const root = docRootsRef.current.find((r) => r.id === parsed.rootId);
+      if (!root || !root.available || root.kind !== 'folder') {
+        continue;
+      }
+      if (parsed.isRootNode) {
+        return makeExternalRootVirtualPath(root.id);
+      }
+      const isDir = entriesRef.current.some((e) => e.isDir && e.relPath === candidate);
+      return isDir ? candidate : getParentRelPath(candidate);
+    }
+    return '';
+  }, [focusedTreePath]);
+
+  /** 若外部文档含同名 `.assets/` 文件夹，按用户偏好静默连带移动或弹窗询问是否同步移动 */
+  const askMoveAssetsIfNeeded = useCallback(
+    (docName: string): Promise<'move' | 'only-doc' | 'cancel'> => {
+      if (autoMoveAssetsRef.current) {
+        return Promise.resolve('move');
+      }
+      return new Promise((resolve) => {
+        moveAssetsResolveRef.current = resolve;
+        setMoveAssetsRemember(false);
+        setMoveAssetsPrompt({ docName });
+      });
+    },
+    [],
+  );
+
+  /** 处理 `.assets/` 同步移动弹窗按钮决策（支持记住偏好不再提示） */
+  const resolveMoveAssetsPrompt = useCallback(
+    (choice: 'move' | 'only-doc' | 'cancel') => {
+      if (choice === 'move' && moveAssetsRemember) {
+        void updateConfig({ autoMoveDocAssetsOnRename: true });
+      }
+      const resolver = moveAssetsResolveRef.current;
+      moveAssetsResolveRef.current = null;
+      setMoveAssetsPrompt(null);
+      setMoveAssetsRemember(false);
+      resolver?.(choice);
+    },
+    [moveAssetsRemember, updateConfig],
+  );
+
+  /** 递归展开指定目录及其所有祖先文件夹，保证原位输入框或目标文档立即在树中可见（兼容外部根虚拟路径） */
   const expandAncestorDirs = useCallback((dirPath: string) => {
     if (!dirPath) return;
+    const parsed = parseVirtualDocPath(dirPath);
+    if (parsed.rootId) {
+      const rid = parsed.rootId;
+      setCollapsedRoots((prev) => {
+        if (!prev[rid]) return prev;
+        const next = { ...prev };
+        delete next[rid];
+        return next;
+      });
+      if (!parsed.relPath) return;
+      const parts = parsed.relPath.split('/').filter(Boolean);
+      if (parts.length === 0) return;
+      setExpandedDirs((prev) => {
+        const next = { ...prev };
+        for (let i = 1; i <= parts.length; i += 1) {
+          next[toVirtualDocPath(rid, parts.slice(0, i).join('/'))] = true;
+        }
+        return next;
+      });
+      return;
+    }
     const parts = dirPath.split('/').filter(Boolean);
     if (parts.length === 0) return;
     setExpandedDirs((prev) => {
@@ -2130,8 +2638,271 @@ export function KnowledgeView() {
     });
   }, []);
 
-  /** 扫描顶层 `_templates/` 目录下的全部自定义 Markdown 模板文件 */
-  const customTemplateEntries = useMemo(() => listCustomTemplateEntries(entries), [entries]);
+  /** 在左侧目录树中展开并滚动定位到指定虚拟目录（用于打开文件夹与系统级打开文件夹） */
+  const focusAndRevealDirPath = useCallback(
+    (targetDirPath: string) => {
+      if (useWorkbenchStore.getState().viewState.knowledge.sidebarCollapsed) {
+        setFocusMode(false);
+      }
+      if (useWorkbenchStore.getState().viewState.knowledge.treeQuery.trim()) {
+        setSearchQuery('');
+      }
+      if (targetDirPath) {
+        expandAncestorDirs(targetDirPath);
+        setFocusedTreePath(targetDirPath);
+        setLocatedFlashPath(targetDirPath);
+        if (locatedFlashTimerRef.current) clearTimeout(locatedFlashTimerRef.current);
+        locatedFlashTimerRef.current = setTimeout(() => {
+          locatedFlashTimerRef.current = null;
+          setLocatedFlashPath(null);
+        }, 1150);
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            const row = treeScrollRef.current?.querySelector<HTMLElement>(
+              `[data-doc-row-path="${CSS.escape(targetDirPath)}"]`,
+            );
+            row?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          });
+        });
+      } else {
+        setCollapsedRoots((prev) => {
+          if (!prev['__workspace__']) return prev;
+          const next = { ...prev };
+          delete next['__workspace__'];
+          return next;
+        });
+      }
+    },
+    [expandAncestorDirs, setFocusMode, setSearchQuery],
+  );
+
+  // 响应来自系统级打开或外部请求的目录定位指令
+  useEffect(() => {
+    if (focusedDocDirSeq === 0 || focusedDocDirPath === null) return;
+    const target = focusedDocDirPath;
+    clearFocusedDocDir();
+    focusAndRevealDirPath(target);
+  }, [clearFocusedDocDir, focusAndRevealDirPath, focusedDocDirPath, focusedDocDirSeq]);
+
+  /** 弹出系统原生选择框打开本地文件夹/单篇文档，或重新定位失效外部根 */
+  const handleOpenDocRoot = useCallback(
+    async (kind: 'folder' | 'file', relocateRootId?: string) => {
+      if (!isTauriRuntime()) {
+        pushToast(t.kbEmptyDesc, 'info');
+        return;
+      }
+      try {
+        const res = await storageApi.pickDocRoot(kind, relocateRootId);
+        if (!res) return;
+        if (res.root && res.absorbedFileRoots.length > 0) {
+          migrateAbsorbedDocRoots(res.absorbedFileRoots, res.root.id);
+        }
+        const roots = await refreshDocRoots();
+        await refreshTree(roots);
+
+        if (res.outcome === 'workspaceDoc' && res.relPath) {
+          await flushSave();
+          setActiveDocPath(res.relPath);
+          focusAndRevealDirPath(getParentRelPath(res.relPath));
+          return;
+        }
+        if (res.outcome === 'workspaceDir') {
+          focusAndRevealDirPath(res.relPath ?? '');
+          return;
+        }
+        if (res.root) {
+          const rootVirtual = makeExternalRootVirtualPath(res.root.id);
+          if (res.root.kind === 'file') {
+            const fileName = res.relPath || res.root.fileRelPath;
+            if (fileName) {
+              const vPath = toVirtualDocPath(res.root.id, fileName);
+              await flushSave();
+              setActiveDocPath(vPath);
+              setFocusedTreePath(vPath);
+            }
+          } else if (res.relPath && /\.(md|markdown|pdf)$/i.test(res.relPath)) {
+            const vPath = toVirtualDocPath(res.root.id, res.relPath);
+            await flushSave();
+            setActiveDocPath(vPath);
+            expandAncestorDirs(getParentRelPath(vPath));
+            setFocusedTreePath(vPath);
+          } else {
+            const dirVirtual = res.relPath
+              ? toVirtualDocPath(res.root.id, res.relPath)
+              : rootVirtual;
+            focusAndRevealDirPath(dirVirtual);
+          }
+        }
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : String(err), 'err');
+      }
+    },
+    [
+      expandAncestorDirs,
+      flushSave,
+      focusAndRevealDirPath,
+      migrateAbsorbedDocRoots,
+      pushToast,
+      refreshDocRoots,
+      refreshTree,
+      setActiveDocPath,
+      t.kbEmptyDesc,
+    ],
+  );
+
+  /** 从侧栏安全移除外部挂载根（不删除磁盘原文件，先落盘再清理该根标签/收藏/对照/展开态） */
+  const handleUnmountDocRoot = useCallback(
+    async (root: DocRootInfo) => {
+      try {
+        await flushSave();
+        const prefix = makeExternalRootVirtualPath(root.id);
+        const belongsToRoot = (p: string | null | undefined): boolean =>
+          Boolean(p && (p === prefix || p.startsWith(`${prefix}/`)));
+
+        const curActive = activePathRef.current;
+        const activeRemoved = belongsToRoot(curActive);
+        if (activeRemoved) {
+          if (saveTimerRef.current) {
+            clearTimeout(saveTimerRef.current);
+            saveTimerRef.current = null;
+          }
+          docDirtyRef.current = false;
+          editorControlRef.current?.discardPending();
+        }
+
+        const kv = useWorkbenchStore.getState().viewState.knowledge;
+        const nextOpenTabs = kv.openTabs.filter((p) => !belongsToRoot(p));
+        const nextPinnedTabs = kv.pinnedTabs.filter((p) => !belongsToRoot(p));
+        const nextSecondary = belongsToRoot(kv.secondaryDocPath) ? null : kv.secondaryDocPath;
+        patchViewState('knowledge', {
+          openTabs: nextOpenTabs,
+          pinnedTabs: nextPinnedTabs,
+          secondaryDocPath: nextSecondary,
+        });
+
+        recentlyClosedTabsRef.current = recentlyClosedTabsRef.current.filter(
+          (p) => !belongsToRoot(p),
+        );
+
+        const nextPinnedDocs = pinnedDocsRef.current.filter((p) => !belongsToRoot(p));
+        if (nextPinnedDocs.length !== pinnedDocsRef.current.length) {
+          void updateConfig({ pinnedDocs: nextPinnedDocs });
+        }
+
+        setExpandedDirs((prev) => {
+          const next: Record<string, boolean> = {};
+          let changed = false;
+          for (const [k, v] of Object.entries(prev)) {
+            if (belongsToRoot(k)) {
+              changed = true;
+            } else if (v) {
+              next[k] = true;
+            }
+          }
+          return changed ? next : prev;
+        });
+
+        updateSessionEmptyDirs((prev) => {
+          const next: Record<string, DocEntry> = {};
+          let changed = false;
+          for (const [k, v] of Object.entries(prev)) {
+            if (belongsToRoot(k)) {
+              changed = true;
+            } else {
+              next[k] = v;
+            }
+          }
+          return changed ? next : prev;
+        });
+
+        setCollapsedRoots((prev) => {
+          if (!prev[root.id]) return prev;
+          const next = { ...prev };
+          delete next[root.id];
+          return next;
+        });
+
+        setSelectedTreePaths((prev) => prev.filter((p) => !belongsToRoot(p)));
+        setNavHistoryState((prev) => {
+          const kept = prev.stack.filter((p) => !belongsToRoot(p));
+          if (kept.length === prev.stack.length) return prev;
+          return {
+            stack: kept,
+            idx: kept.length === 0 ? -1 : Math.min(prev.idx, kept.length - 1),
+          };
+        });
+
+        await storageApi.unmountDocRoot(root.id);
+        const roots = await refreshDocRoots();
+        const list = await refreshTree(roots);
+        if (activeRemoved) {
+          setActiveDocPath(nextOpenTabs[0] ?? pickFallbackFirstDoc(list));
+        }
+        const label = rootDisplayNames[root.id] ?? root.name;
+        pushToast(t.kbRootRemovedToast(label), 'info');
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : String(err), 'err');
+      }
+    },
+    [
+      flushSave,
+      patchViewState,
+      pickFallbackFirstDoc,
+      pushToast,
+      refreshDocRoots,
+      refreshTree,
+      rootDisplayNames,
+      setActiveDocPath,
+      t,
+      updateConfig,
+      updateSessionEmptyDirs,
+    ],
+  );
+
+  /** 将已挂载的单文件根一键升级为挂载其所在的父文件夹根（同目录旧单文件根自动并入） */
+  const handleMountParentFolder = useCallback(
+    async (root: DocRootInfo) => {
+      try {
+        await flushSave();
+        const res = await storageApi.mountDocRootParent(root.id);
+        if (res.root && res.absorbedFileRoots.length > 0) {
+          migrateAbsorbedDocRoots(res.absorbedFileRoots, res.root.id);
+        }
+        const roots = await refreshDocRoots();
+        await refreshTree(roots);
+        if (res.root) {
+          const targetVirtual = res.relPath
+            ? toVirtualDocPath(res.root.id, res.relPath)
+            : makeExternalRootVirtualPath(res.root.id);
+          if (res.relPath) {
+            setActiveDocPath(targetVirtual);
+            expandAncestorDirs(getParentRelPath(targetVirtual));
+            setFocusedTreePath(targetVirtual);
+          } else {
+            focusAndRevealDirPath(targetVirtual);
+          }
+        }
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : String(err), 'err');
+      }
+    },
+    [
+      expandAncestorDirs,
+      flushSave,
+      focusAndRevealDirPath,
+      migrateAbsorbedDocRoots,
+      pushToast,
+      refreshDocRoots,
+      refreshTree,
+      setActiveDocPath,
+    ],
+  );
+
+  /** 扫描工作区顶层 `_templates/` 目录下的全部自定义 Markdown 模板文件（外部根不参与） */
+  const customTemplateEntries = useMemo(
+    () => listCustomTemplateEntries(entries.filter((e) => !isExternalVirtualPath(e.relPath))),
+    [entries],
+  );
 
   /** 在目录树对应层级原位启动新建文档输入框（告别居中遮罩弹窗） */
   const startInlineNewDoc = useCallback(
@@ -2270,16 +3041,34 @@ export function KnowledgeView() {
             return;
           }
           await storageApi.createDocFolder(relPath);
+          if (isExternalVirtualPath(relPath)) {
+            updateSessionEmptyDirs((prev) => ({
+              ...prev,
+              [relPath]: {
+                relPath,
+                name: clean,
+                isDir: true,
+                updatedAt: Date.now(),
+                size: 0,
+              },
+            }));
+          }
           setExpandedDirs((prev) => ({
             ...prev,
             [relPath]: true,
             ...(inlineEdit.parentDir ? { [inlineEdit.parentDir]: true } : {}),
           }));
+          if (inlineEdit.parentDir) {
+            expandAncestorDirs(inlineEdit.parentDir);
+          }
           await refreshTree();
           setFocusedTreePath(relPath);
           setInlineEdit(null);
         } else if (inlineEdit.mode === 'new-doc') {
-          const fileName = ensureMdFileName(raw);
+          const isExternalTarget = isExternalVirtualPath(inlineEdit.parentDir);
+          const fileName = isExternalTarget
+            ? ensureExternalDocFileName(raw)
+            : ensureMdFileName(raw);
           const relPath = joinDocRelPath(inlineEdit.parentDir, fileName);
           if (entriesRef.current.some((e) => e.relPath.toLowerCase() === relPath.toLowerCase())) {
             inlineSubmittingRef.current = false;
@@ -2302,8 +3091,22 @@ export function KnowledgeView() {
                 })
               : `# ${docTitle}\n\n`;
           await storageApi.writeDocFile(relPath, initialContent);
+          if (isExternalTarget) {
+            updateSessionEmptyDirs((prev) => {
+              let changed = false;
+              const next: Record<string, DocEntry> = {};
+              for (const [k, v] of Object.entries(prev)) {
+                if (relPath.startsWith(`${k}/`)) {
+                  changed = true;
+                } else {
+                  next[k] = v;
+                }
+              }
+              return changed ? next : prev;
+            });
+          }
           if (inlineEdit.parentDir) {
-            setExpandedDirs((prev) => ({ ...prev, [inlineEdit.parentDir]: true }));
+            expandAncestorDirs(inlineEdit.parentDir);
           }
           await refreshTree();
           pendingFocusNewDocRef.current = relPath;
@@ -2313,9 +3116,16 @@ export function KnowledgeView() {
           setInlineEdit(null);
         } else if (inlineEdit.mode === 'rename' && inlineEdit.targetEntry) {
           const entry = inlineEdit.targetEntry;
-          const nextName = entry.isDir
-            ? sanitizeEntryName(raw)
-            : ensureDocFileName(raw, isPdfDocPath(entry.relPath));
+          const isExternalEntry = isExternalVirtualPath(entry.relPath);
+          const isSingleFile = isSingleFileRootEntry(entry.relPath);
+          let nextName: string;
+          if (entry.isDir) {
+            nextName = sanitizeEntryName(raw);
+          } else if (isExternalEntry) {
+            nextName = ensureExternalDocFileName(raw, entry.name);
+          } else {
+            nextName = ensureDocFileName(raw, isPdfDocPath(entry.relPath));
+          }
           if (!nextName) {
             cancelInlineEdit();
             return;
@@ -2340,6 +3150,15 @@ export function KnowledgeView() {
             }
             return;
           }
+          let moveAssets = false;
+          if (isExternalEntry && !entry.isDir && entry.hasAssets) {
+            const choice = await askMoveAssetsIfNeeded(entry.name);
+            if (choice === 'cancel') {
+              setInlineEdit(null);
+              return;
+            }
+            moveAssets = choice === 'move';
+          }
           const curActive = activePathRef.current;
           const isActiveInside =
             curActive === entry.relPath ||
@@ -2347,14 +3166,43 @@ export function KnowledgeView() {
           if (isActiveInside) {
             await flushSave();
           }
-          const renamed = await storageApi.renameDocEntry(entry.relPath, newRelPath);
-          if (Object.keys(docOrderRef.current).length > 0) {
+          const renamed = await storageApi.renameDocEntry(entry.relPath, newRelPath, {
+            moveAssets,
+          });
+          if (!isExternalEntry && Object.keys(docOrderRef.current).length > 0) {
             setDocOrder(
               remapDocOrderOnRename(docOrderRef.current, entry.relPath, renamed, entry.isDir),
             );
           }
+          if (isExternalEntry && entry.isDir) {
+            updateSessionEmptyDirs((prev) => {
+              const next: Record<string, DocEntry> = {};
+              let changed = false;
+              for (const [k, v] of Object.entries(prev)) {
+                if (k === entry.relPath) {
+                  next[renamed] = { ...v, relPath: renamed, name: nextName };
+                  changed = true;
+                } else if (k.startsWith(`${entry.relPath}/`)) {
+                  const mapped = `${renamed}/${k.slice(entry.relPath.length + 1)}`;
+                  next[mapped] = { ...v, relPath: mapped };
+                  changed = true;
+                } else {
+                  next[k] = v;
+                }
+              }
+              return changed ? next : prev;
+            });
+          }
+          if (moveAssets) {
+            clearWorkspaceImageFailedKeys();
+          }
           syncPinnedDocsOnRename(entry.relPath, renamed, entry.isDir);
-          await refreshTree();
+          if (isSingleFile) {
+            const roots = await refreshDocRoots();
+            await refreshTree(roots);
+          } else {
+            await refreshTree();
+          }
           setFocusedTreePath(renamed);
           if (curActive === entry.relPath) {
             setActiveDocPath(renamed);
@@ -2380,16 +3228,22 @@ export function KnowledgeView() {
       }
     },
     [
+      askMoveAssetsIfNeeded,
       cancelInlineEdit,
+      expandAncestorDirs,
       flushSave,
       inlineEdit,
+      isSingleFileRootEntry,
+      lang,
       patchViewState,
       pushToast,
+      refreshDocRoots,
       refreshTree,
       setActiveDocPath,
       setDocOrder,
       syncPinnedDocsOnRename,
       t,
+      updateSessionEmptyDirs,
     ],
   );
 
@@ -2409,10 +3263,14 @@ export function KnowledgeView() {
     return () => cancelAnimationFrame(raf);
   }, [inlineEditKey]);
 
-  /** 在同级目录下创建指定文档的完整副本（自动防重名递增编号）并立即打开 */
+  /** 在同级目录下创建指定文档的完整副本（自动防重名递增编号；外部根仅复制单篇文档本身，单文件根禁用） */
   const handleDuplicateDoc = useCallback(
     async (entry: DocEntry) => {
       if (entry.isDir || isPdfDocPath(entry.relPath)) return;
+      if (isSingleFileRootEntry(entry.relPath)) {
+        pushToast(t.kbRootSingleFileOnly, 'info');
+        return;
+      }
       try {
         let sourceContent: string;
         if (activePathRef.current === entry.relPath) {
@@ -2440,20 +3298,42 @@ export function KnowledgeView() {
         pushToast(err instanceof Error ? err.message : String(err), 'err');
       }
     },
-    [expandAncestorDirs, flushSave, lang, pushToast, refreshTree, setActiveDocPath, t],
+    [
+      expandAncestorDirs,
+      flushSave,
+      isSingleFileRootEntry,
+      lang,
+      pushToast,
+      refreshTree,
+      setActiveDocPath,
+      t,
+    ],
   );
 
-  /** 复制指定文档相对于当前激活文档的标准 Markdown 引用链接至剪贴板 */
+  /** 复制指定文档相对于当前激活文档的标准 Markdown 引用链接至剪贴板（禁止跨根生成相对链接） */
   const handleCopyDocRefLink = useCallback(
     (entry: DocEntry) => {
       if (entry.isDir) return;
-      const mdLink = buildDocMarkdownLink(activePathRef.current ?? '', entry.relPath);
-      if (!mdLink) return;
+      const curActive = activePathRef.current;
+      if (curActive && !isSameDocRoot(curActive, entry.relPath)) {
+        pushToast(t.kbRootCrossLinkDenied, 'info');
+        return;
+      }
+      const targetRootId = getDocRootId(entry.relPath);
+      let baseDocPath = curActive ?? '';
+      if (!curActive && targetRootId) {
+        baseDocPath = makeExternalRootVirtualPath(targetRootId);
+      }
+      const mdLink = buildDocMarkdownLink(baseDocPath, entry.relPath);
+      if (!mdLink) {
+        pushToast(t.kbRootCrossLinkDenied, 'info');
+        return;
+      }
       void navigator.clipboard?.writeText(mdLink).then(() => {
         pushToast(t.kbCopiedRefLink, 'ok');
       });
     },
-    [pushToast, t.kbCopiedRefLink],
+    [pushToast, t.kbCopiedRefLink, t.kbRootCrossLinkDenied],
   );
 
   /** 在左侧目录树中展开全部祖先目录、滚动居中并短暂高亮当前激活文档 */
@@ -2533,7 +3413,7 @@ export function KnowledgeView() {
     };
   }, []);
 
-  // 左侧搜索框防抖 180ms 联动后端 Rust 增量全文索引，同框展示正文命中摘要
+  // 左侧搜索框防抖 180ms 联动后端 Rust 增量全文索引（并发覆盖工作区与全部可用外部挂载根），同框展示正文命中摘要
   useEffect(() => {
     const q = searchQuery.trim();
     const seq = contentSearchSeqRef.current + 1;
@@ -2545,11 +3425,25 @@ export function KnowledgeView() {
     }
     setContentSearching(true);
     const timer = setTimeout(() => {
-      void storageApi
-        .searchDocs(q)
-        .then((hits) => {
+      const availableRoots = isTauriRuntime() ? docRootsRef.current.filter((r) => r.available) : [];
+      const tasks: Array<Promise<DocSearchHit[]>> = [
+        storageApi.searchDocs(q).catch(() => []),
+        ...availableRoots.map((root) => storageApi.searchDocs(q, root.id).catch(() => [])),
+      ];
+      void Promise.all(tasks)
+        .then((groups) => {
           if (contentSearchSeqRef.current !== seq) return;
-          setContentSearchHits(hits);
+          const seen = new Set<string>();
+          const merged: DocSearchHit[] = [];
+          for (const list of groups) {
+            for (const item of list) {
+              if (seen.has(item.relPath)) continue;
+              seen.add(item.relPath);
+              merged.push(item);
+            }
+          }
+          merged.sort((a, b) => (b.score ?? 0) - (a.score ?? 0) || b.updatedAt - a.updatedAt);
+          setContentSearchHits(merged);
           setContentSearching(false);
         })
         .catch(() => {
@@ -2559,7 +3453,7 @@ export function KnowledgeView() {
         });
     }, 180);
     return () => clearTimeout(timer);
-  }, [dataDir, entries.length, searchQuery, storageMode]);
+  }, [dataDir, docRootsSig, entries.length, searchQuery, storageMode]);
 
   // 跨文档点击全文检索结果后，待目标文档正文加载完毕立即激活文内查找高亮定位（若查找条已打开则直接同步更新查询词）
   useEffect(() => {
@@ -2601,20 +3495,43 @@ export function KnowledgeView() {
       return;
     }
     const parent = getParentRelPath(activeDocPath);
-    const nextFileName = ensureDocFileName(trimmed, activeIsPdf);
+    const isExternalActive = isExternalVirtualPath(activeDocPath);
+    const isSingleFileActive = isSingleFileRootEntry(activeDocPath);
+    const activeEntry = entriesRef.current.find((e) => e.relPath === activeDocPath);
+    const nextFileName = isExternalActive
+      ? ensureExternalDocFileName(trimmed, getBaseName(activeDocPath))
+      : ensureDocFileName(trimmed, activeIsPdf);
     const nextRelPath = joinDocRelPath(parent, nextFileName);
     if (nextRelPath === activeDocPath) {
       restoreEditorFocus();
       return;
     }
     try {
+      let moveAssets = false;
+      if (isExternalActive && activeEntry?.hasAssets) {
+        const choice = await askMoveAssetsIfNeeded(activeEntry.name);
+        if (choice === 'cancel') {
+          setTitleDraft(curName);
+          restoreEditorFocus();
+          return;
+        }
+        moveAssets = choice === 'move';
+      }
       await flushSave();
-      const renamed = await storageApi.renameDocEntry(activeDocPath, nextRelPath);
-      if (Object.keys(docOrderRef.current).length > 0) {
+      const renamed = await storageApi.renameDocEntry(activeDocPath, nextRelPath, { moveAssets });
+      if (!isExternalActive && Object.keys(docOrderRef.current).length > 0) {
         setDocOrder(remapDocOrderOnRename(docOrderRef.current, activeDocPath, renamed, false));
       }
+      if (moveAssets) {
+        clearWorkspaceImageFailedKeys();
+      }
       syncPinnedDocsOnRename(activeDocPath, renamed, false);
-      await refreshTree();
+      if (isSingleFileActive) {
+        const roots = await refreshDocRoots();
+        await refreshTree(roots);
+      } else {
+        await refreshTree();
+      }
       setActiveDocPath(renamed);
       restoreEditorFocus();
     } catch (err) {
@@ -2637,6 +3554,13 @@ export function KnowledgeView() {
       targetRelPath: string,
       position: 'before' | 'after',
     ) => {
+      if (
+        isExternalVirtualPath(parentDir) ||
+        isExternalVirtualPath(movedRelPath) ||
+        isExternalVirtualPath(targetRelPath)
+      ) {
+        return;
+      }
       const nextOrder = reorderDocSiblings(
         entriesRef.current,
         docOrderRef.current,
@@ -2656,12 +3580,22 @@ export function KnowledgeView() {
       srcRelPath: string,
       targetDirRelPath: string,
       insertHint?: { targetRelPath: string; position: 'before' | 'after' },
+      options?: { moveAssetsOverride?: boolean },
     ): Promise<boolean> => {
       const entry = entriesRef.current.find((e) => e.relPath === srcRelPath);
       if (!entry) return false;
+      if (isSingleFileRootEntry(srcRelPath) || isSingleFileRootEntry(targetDirRelPath)) {
+        pushToast(t.kbRootSingleFileOnly, 'info');
+        return false;
+      }
+      if (!isSameDocRoot(srcRelPath, targetDirRelPath)) {
+        pushToast(t.kbRootCrossMoveDenied, 'info');
+        return false;
+      }
+      const isExternalEntry = isExternalVirtualPath(srcRelPath);
       const curParent = getParentRelPath(srcRelPath);
       if (curParent === targetDirRelPath) {
-        if (insertHint) {
+        if (insertHint && !isExternalEntry) {
           handleReorderEntry(targetDirRelPath, srcRelPath, insertHint.targetRelPath, insertHint.position);
         }
         return false;
@@ -2674,32 +3608,68 @@ export function KnowledgeView() {
       }
       const newRelPath = joinDocRelPath(targetDirRelPath, entry.name);
       try {
+        let moveAssets = false;
+        if (isExternalEntry && !entry.isDir && entry.hasAssets) {
+          if (typeof options?.moveAssetsOverride === 'boolean') {
+            moveAssets = options.moveAssetsOverride;
+          } else {
+            const choice = await askMoveAssetsIfNeeded(entry.name);
+            if (choice === 'cancel') return false;
+            moveAssets = choice === 'move';
+          }
+        }
         const isActiveInside =
           activePathRef.current === srcRelPath ||
           (entry.isDir && !!activePathRef.current?.startsWith(`${srcRelPath}/`));
         if (isActiveInside) await flushSave();
-        const moved = await storageApi.renameDocEntry(srcRelPath, newRelPath);
+        const moved = await storageApi.renameDocEntry(srcRelPath, newRelPath, { moveAssets });
+        if (moveAssets) {
+          clearWorkspaceImageFailedKeys();
+        }
+        if (isExternalEntry) {
+          updateSessionEmptyDirs((prev) => {
+            const next: Record<string, DocEntry> = {};
+            let changed = false;
+            for (const [k, v] of Object.entries(prev)) {
+              if (moved.startsWith(`${k}/`)) {
+                changed = true;
+              } else if (entry.isDir && k === srcRelPath) {
+                next[moved] = { ...v, relPath: moved };
+                changed = true;
+              } else if (entry.isDir && k.startsWith(`${srcRelPath}/`)) {
+                const mapped = `${moved}/${k.slice(srcRelPath.length + 1)}`;
+                next[mapped] = { ...v, relPath: mapped };
+                changed = true;
+              } else {
+                next[k] = v;
+              }
+            }
+            return changed ? next : prev;
+          });
+        }
         syncPinnedDocsOnRename(srcRelPath, moved, entry.isDir);
         if (targetDirRelPath) {
           expandAncestorDirs(targetDirRelPath);
         }
         const refreshed = await refreshTree();
 
-        const hasOrder = Object.keys(docOrderRef.current).length > 0;
-        if (insertHint) {
-          const remapped = remapDocOrderOnRename(docOrderRef.current, srcRelPath, moved, entry.isDir);
-          const reordered = reorderDocSiblings(
-            refreshed,
-            remapped,
-            targetDirRelPath,
-            moved,
-            insertHint.targetRelPath,
-            insertHint.position,
-          );
-          setDocOrder(reordered);
-          ensureManualSortMode();
-        } else if (hasOrder) {
-          setDocOrder(remapDocOrderOnRename(docOrderRef.current, srcRelPath, moved, entry.isDir));
+        if (!isExternalEntry) {
+          const hasOrder = Object.keys(docOrderRef.current).length > 0;
+          if (insertHint) {
+            const remapped = remapDocOrderOnRename(docOrderRef.current, srcRelPath, moved, entry.isDir);
+            const reordered = reorderDocSiblings(
+              refreshed,
+              remapped,
+              targetDirRelPath,
+              moved,
+              insertHint.targetRelPath,
+              insertHint.position,
+            );
+            setDocOrder(reordered);
+            ensureManualSortMode();
+          } else if (hasOrder) {
+            setDocOrder(remapDocOrderOnRename(docOrderRef.current, srcRelPath, moved, entry.isDir));
+          }
         }
 
         if (activePathRef.current === srcRelPath) {
@@ -2714,15 +3684,20 @@ export function KnowledgeView() {
       }
     },
     [
+      askMoveAssetsIfNeeded,
       ensureManualSortMode,
       expandAncestorDirs,
       flushSave,
       handleReorderEntry,
+      isSingleFileRootEntry,
       pushToast,
       refreshTree,
       setActiveDocPath,
       setDocOrder,
       syncPinnedDocsOnRename,
+      t.kbRootCrossMoveDenied,
+      t.kbRootSingleFileOnly,
+      updateSessionEmptyDirs,
     ],
   );
 
@@ -2741,27 +3716,75 @@ export function KnowledgeView() {
     setSelectedTreePaths([]);
   }, [searchQuery]);
 
-  // 当已选目录变化或目录被删时，自动重置落入非法子树/已失效的批量移动目标目录为根目录
+  // 当已选条目或目录变化时，自动将批量移动目标目录同步到同根默认根目录并重置非法子树目标
   useEffect(() => {
-    if (!batchMoveTargetDir) return;
+    if (selectedTreePaths.length === 0) return;
+    const firstRootId = getDocRootId(selectedTreePaths[0]);
+    const defaultRootDir = firstRootId ? makeExternalRootVirtualPath(firstRootId) : '';
+    const sameRoot = selectedTreePaths.every((p) => getDocRootId(p) === firstRootId);
+    if (!sameRoot) {
+      if (batchMoveTargetDir !== '') setBatchMoveTargetDir('');
+      return;
+    }
+    if (!batchMoveTargetDir || getDocRootId(batchMoveTargetDir) !== firstRootId) {
+      if (batchMoveTargetDir !== defaultRootDir) {
+        setBatchMoveTargetDir(defaultRootDir);
+      }
+      return;
+    }
+    if (batchMoveTargetDir === defaultRootDir) return;
     const targetExists = entries.some((e) => e.isDir && e.relPath === batchMoveTargetDir);
     const targetInsideSelected = selectedTreePaths.some(
       (p) => batchMoveTargetDir === p || batchMoveTargetDir.startsWith(`${p}/`),
     );
     if (!targetExists || targetInsideSelected) {
-      setBatchMoveTargetDir('');
+      setBatchMoveTargetDir(defaultRootDir);
     }
   }, [batchMoveTargetDir, entries, selectedTreePaths]);
 
-  /** 批量移动多选的文档或文件夹至指定目标目录（自动跳过冗余子路径与非法自身子树，仅对成功项计数） */
+  /** 批量移动多选的文档或文件夹至指定目标目录（禁止跨根，外部含 `.assets` 批次仅弹窗确认一次） */
   const handleBatchMoveSelected = useCallback(async () => {
     if (batchBusy || selectedTreePaths.length === 0) return;
+    const firstRootId = getDocRootId(selectedTreePaths[0]);
+    if (!selectedTreePaths.every((p) => getDocRootId(p) === firstRootId)) {
+      pushToast(t.kbRootCrossMoveDenied, 'info');
+      return;
+    }
+    if (selectedTreePaths.some((p) => isSingleFileRootEntry(p))) {
+      pushToast(t.kbRootSingleFileOnly, 'info');
+      return;
+    }
+    if (!isSameDocRoot(selectedTreePaths[0], batchMoveTargetDir)) {
+      pushToast(t.kbRootCrossMoveDenied, 'info');
+      return;
+    }
     const entryMap = new Map(entriesRef.current.map((e) => [e.relPath, e]));
     // 若同时选中父文件夹及其子项，仅移动顶层祖先防止二次找不到路径
     const sorted = [...selectedTreePaths].sort((a, b) => a.length - b.length);
     const topPaths = sorted.filter(
       (p) => !sorted.some((other) => other !== p && p.startsWith(`${other}/`)),
     );
+
+    let batchMoveAssetsOverride: boolean | undefined;
+    if (firstRootId) {
+      const assetsDocs = topPaths
+        .map((p) => entryMap.get(p))
+        .filter((e): e is DocEntry => Boolean(e && !e.isDir && e.hasAssets));
+      if (assetsDocs.length > 0) {
+        let promptLabel = assetsDocs[0].name;
+        if (assetsDocs.length > 1) {
+          if (zh) {
+            promptLabel = `${assetsDocs[0].name} 等 ${assetsDocs.length} 篇文档`;
+          } else {
+            promptLabel = `${assetsDocs[0].name} and ${assetsDocs.length - 1} other doc(s)`;
+          }
+        }
+        const choice = await askMoveAssetsIfNeeded(promptLabel);
+        if (choice === 'cancel') return;
+        batchMoveAssetsOverride = choice === 'move';
+      }
+    }
+
     setBatchBusy(true);
     let movedCount = 0;
     try {
@@ -2775,7 +3798,9 @@ export function KnowledgeView() {
         ) {
           continue;
         }
-        const ok = await handleMoveEntry(relPath, batchMoveTargetDir);
+        const ok = await handleMoveEntry(relPath, batchMoveTargetDir, undefined, {
+          moveAssetsOverride: batchMoveAssetsOverride,
+        });
         if (ok) movedCount += 1;
       }
       setSelectedTreePaths([]);
@@ -2788,9 +3813,20 @@ export function KnowledgeView() {
     } finally {
       setBatchBusy(false);
     }
-  }, [batchBusy, batchMoveTargetDir, handleMoveEntry, pushToast, selectedTreePaths, zh]);
+  }, [
+    askMoveAssetsIfNeeded,
+    batchBusy,
+    batchMoveTargetDir,
+    handleMoveEntry,
+    isSingleFileRootEntry,
+    pushToast,
+    selectedTreePaths,
+    t.kbRootCrossMoveDenied,
+    t.kbRootSingleFileOnly,
+    zh,
+  ]);
 
-  /** 批量删除已确认的多选目录树条目，并清理关联标签与激活状态 */
+  /** 批量删除已确认的多选目录树条目（统一移至系统回收站），并清理关联标签与激活状态 */
   const confirmBatchDelete = useCallback(async () => {
     if (!batchDeletePaths || batchDeletePaths.length === 0) return;
     const targets = [...batchDeletePaths];
@@ -2803,56 +3839,88 @@ export function KnowledgeView() {
         (p) => !sorted.some((other) => other !== p && p.startsWith(`${other}/`)),
       );
       let deletedActive = false;
-      for (const relPath of topPaths) {
-        const entry = entryMap.get(relPath);
-        if (!entry) continue;
-        const hitsActive =
-          activePathRef.current === relPath ||
-          (entry.isDir && Boolean(activePathRef.current?.startsWith(`${relPath}/`)));
-        if (hitsActive) {
-          deletedActive = true;
-          if (saveTimerRef.current) {
-            clearTimeout(saveTimerRef.current);
-            saveTimerRef.current = null;
+      let deletedSingleFileRoot = false;
+      let deletedCount = 0;
+      try {
+        for (const relPath of topPaths) {
+          const entry = entryMap.get(relPath);
+          if (!entry) continue;
+          const isExt = isExternalVirtualPath(relPath);
+          if (isSingleFileRootEntry(relPath)) {
+            deletedSingleFileRoot = true;
           }
-          docDirtyRef.current = false;
-          editorControlRef.current?.discardPending();
+          const hitsActive =
+            activePathRef.current === relPath ||
+            (entry.isDir && Boolean(activePathRef.current?.startsWith(`${relPath}/`)));
+          if (hitsActive) {
+            deletedActive = true;
+            if (saveTimerRef.current) {
+              clearTimeout(saveTimerRef.current);
+              saveTimerRef.current = null;
+            }
+            docDirtyRef.current = false;
+            editorControlRef.current?.discardPending();
+          }
+          await storageApi.deleteDocEntry(relPath);
+          deletedCount += 1;
+          if (!isExt && Object.keys(docOrderRef.current).length > 0) {
+            setDocOrder(pruneDocOrderOnDelete(docOrderRef.current, relPath, entry.isDir));
+          }
+          if (isExt && entry.isDir) {
+            updateSessionEmptyDirs((prev) => {
+              const next: Record<string, DocEntry> = {};
+              let changed = false;
+              for (const [k, v] of Object.entries(prev)) {
+                if (k === relPath || k.startsWith(`${relPath}/`)) {
+                  changed = true;
+                } else {
+                  next[k] = v;
+                }
+              }
+              return changed ? next : prev;
+            });
+          }
+          syncPinnedDocsOnDelete(relPath, entry.isDir);
         }
-        await storageApi.deleteDocEntry(relPath);
-        if (Object.keys(docOrderRef.current).length > 0) {
-          setDocOrder(pruneDocOrderOnDelete(docOrderRef.current, relPath, entry.isDir));
+        setSelectedTreePaths([]);
+        const list = deletedSingleFileRoot
+          ? await refreshTree(await refreshDocRoots())
+          : await refreshTree();
+        if (deletedActive) {
+          const remainingTab = useWorkbenchStore.getState().viewState.knowledge.openTabs[0] ?? null;
+          setActiveDocPath(remainingTab ?? pickFallbackFirstDoc(list));
         }
-        syncPinnedDocsOnDelete(relPath, entry.isDir);
+        if (deletedCount > 0) {
+          pushToast(t.kbBatchMovedToTrash(deletedCount), 'ok');
+        }
+      } catch (err) {
+        if (deletedCount > 0) {
+          setSelectedTreePaths([]);
+          const list = deletedSingleFileRoot
+            ? await refreshTree(await refreshDocRoots())
+            : await refreshTree();
+          if (deletedActive) {
+            const remainingTab = useWorkbenchStore.getState().viewState.knowledge.openTabs[0] ?? null;
+            setActiveDocPath(remainingTab ?? pickFallbackFirstDoc(list));
+          }
+        }
+        pushToast(err instanceof Error ? err.message : String(err), 'err');
       }
-      setSelectedTreePaths([]);
-      const list = await refreshTree();
-      if (deletedActive) {
-        const remainingTab = useWorkbenchStore.getState().viewState.knowledge.openTabs[0] ?? null;
-        if (remainingTab) {
-          setActiveDocPath(remainingTab);
-        } else {
-          const orderedRoots = buildDocTree(list, sortByRef.current, docOrderRef.current);
-          const firstRootDoc = orderedRoots.find((n) => !n.entry.isDir)?.entry.relPath ?? null;
-          setActiveDocPath(firstRootDoc);
-        }
-      }
-      pushToast(
-        zh ? `已删除 ${topPaths.length} 项` : `Deleted ${topPaths.length} item(s)`,
-        'ok',
-      );
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : String(err), 'err');
     } finally {
       setBatchBusy(false);
     }
   }, [
     batchDeletePaths,
+    isSingleFileRootEntry,
+    pickFallbackFirstDoc,
     pushToast,
+    refreshDocRoots,
     refreshTree,
     setActiveDocPath,
     setDocOrder,
     syncPinnedDocsOnDelete,
-    zh,
+    t,
+    updateSessionEmptyDirs,
   ]);
 
   const confirmDelete = async () => {
@@ -2860,6 +3928,8 @@ export function KnowledgeView() {
     const target = deleteTarget;
     setDeleteTarget(null);
     try {
+      const isExt = isExternalVirtualPath(target.relPath);
+      const isSingleFile = isSingleFileRootEntry(target.relPath);
       const deletesActive =
         activeDocPath === target.relPath ||
         (target.isDir && !!activeDocPath?.startsWith(`${target.relPath}/`));
@@ -2872,23 +3942,33 @@ export function KnowledgeView() {
         editorControlRef.current?.discardPending();
       }
       await storageApi.deleteDocEntry(target.relPath);
-      if (Object.keys(docOrderRef.current).length > 0) {
+      if (!isExt && Object.keys(docOrderRef.current).length > 0) {
         setDocOrder(pruneDocOrderOnDelete(docOrderRef.current, target.relPath, target.isDir));
       }
+      if (isExt && target.isDir) {
+        updateSessionEmptyDirs((prev) => {
+          const next: Record<string, DocEntry> = {};
+          let changed = false;
+          for (const [k, v] of Object.entries(prev)) {
+            if (k === target.relPath || k.startsWith(`${target.relPath}/`)) {
+              changed = true;
+            } else {
+              next[k] = v;
+            }
+          }
+          return changed ? next : prev;
+        });
+      }
       syncPinnedDocsOnDelete(target.relPath, target.isDir);
-      const list = await refreshTree();
+      const list = isSingleFile
+        ? await refreshTree(await refreshDocRoots())
+        : await refreshTree();
       if (
         activeDocPath === target.relPath ||
         (target.isDir && activeDocPath?.startsWith(`${target.relPath}/`))
       ) {
         const remainingTab = useWorkbenchStore.getState().viewState.knowledge.openTabs[0] ?? null;
-        if (remainingTab) {
-          setActiveDocPath(remainingTab);
-        } else {
-          const orderedRoots = buildDocTree(list, sortByRef.current, docOrderRef.current);
-          const firstRootDoc = orderedRoots.find((n) => !n.entry.isDir)?.entry.relPath ?? null;
-          setActiveDocPath(firstRootDoc);
-        }
+        setActiveDocPath(remainingTab ?? pickFallbackFirstDoc(list));
       }
     } catch (err) {
       pushToast(err instanceof Error ? err.message : String(err), 'err');
@@ -2900,6 +3980,10 @@ export function KnowledgeView() {
       pushToast(t.kbEmptyDesc, 'info');
       return;
     }
+    if (isSingleFileRootEntry(targetDir)) {
+      pushToast(t.kbRootSingleFileOnly, 'info');
+      return;
+    }
     try {
       const res = await storageApi.importMdFolder(targetDir);
       if (!res) return;
@@ -2909,16 +3993,8 @@ export function KnowledgeView() {
       }
 
       // Expand target parent & imported root folder so newly imported files are immediately visible
-      const expandPath = res.rootFolderRelPath;
-      if (expandPath) {
-        const parts = expandPath.split('/');
-        setExpandedDirs((prev) => {
-          const next = { ...prev };
-          for (let i = 1; i <= parts.length; i += 1) {
-            next[parts.slice(0, i).join('/')] = true;
-          }
-          return next;
-        });
+      if (res.rootFolderRelPath) {
+        expandAncestorDirs(res.rootFolderRelPath);
       }
 
       await flushSave();
@@ -2945,7 +4021,10 @@ export function KnowledgeView() {
           }
         }
         if (allRefs.length > 0) {
-          setAssetNotice({ assets: allRefs });
+          setAssetNotice({
+            assets: allRefs,
+            revealPath: isExternalVirtualPath(first.relPath) ? first.relPath : undefined,
+          });
         }
       } catch {
         // ignore asset scan error
@@ -2958,6 +4037,10 @@ export function KnowledgeView() {
   const handleImportMd = async (targetDir: string) => {
     if (!isTauriRuntime()) {
       pushToast(t.kbEmptyDesc, 'info');
+      return;
+    }
+    if (isSingleFileRootEntry(targetDir)) {
+      pushToast(t.kbRootSingleFileOnly, 'info');
       return;
     }
     try {
@@ -2975,7 +4058,10 @@ export function KnowledgeView() {
             const loaded = await storageApi.readDocFile(first.relPath);
             const refs = extractExternalMarkdownAssets(loaded.content);
             if (refs.length > 0) {
-              setAssetNotice({ assets: refs });
+              setAssetNotice({
+                assets: refs,
+                revealPath: isExternalVirtualPath(first.relPath) ? first.relPath : undefined,
+              });
             }
           } catch {
             // ignore
@@ -2990,7 +4076,11 @@ export function KnowledgeView() {
   const inspectPastedMarkdownForAssets = useCallback((pastedText: string) => {
     const refs = extractExternalMarkdownAssets(pastedText);
     if (refs.length > 0) {
-      setAssetNotice({ assets: refs });
+      const cur = activePathRef.current;
+      setAssetNotice({
+        assets: refs,
+        revealPath: cur && isExternalVirtualPath(cur) ? cur : undefined,
+      });
     }
   }, []);
 
@@ -3009,7 +4099,11 @@ export function KnowledgeView() {
         }
       }
       if (allRefs.length > 0) {
-        setAssetNotice({ assets: allRefs });
+        const firstPath = docs[0]?.relPath;
+        setAssetNotice({
+          assets: allRefs,
+          revealPath: firstPath && isExternalVirtualPath(firstPath) ? firstPath : undefined,
+        });
       }
     } catch {
       // ignore asset scan error
@@ -3019,6 +4113,18 @@ export function KnowledgeView() {
   const handleDropExternalPaths = useCallback(
     async (paths: string[], targetDir: string) => {
       if (!isTauriRuntime() || paths.length === 0) return;
+      if (isSingleFileRootEntry(targetDir)) {
+        pushToast(t.kbRootSingleFileOnly, 'info');
+        return;
+      }
+      const rid = getDocRootId(targetDir);
+      if (rid) {
+        const root = docRootsRef.current.find((r) => r.id === rid);
+        if (!root || !root.available) {
+          pushToast(t.kbRootUnavailable, 'err');
+          return;
+        }
+      }
       try {
         const res = await storageApi.importDocPaths(paths, targetDir);
         if (res.importedDocs.length === 0) {
@@ -3049,6 +4155,7 @@ export function KnowledgeView() {
     [
       expandAncestorDirs,
       flushSave,
+      isSingleFileRootEntry,
       pushToast,
       refreshTree,
       scanImportedDocsForAssets,
@@ -3143,9 +4250,12 @@ export function KnowledgeView() {
   // Pointer-event internal drag-and-drop (works identically on macOS & Windows WebView2)
   const startTreePointerDrag = (e: React.PointerEvent<HTMLDivElement>, entry: DocEntry) => {
     if (e.button !== 0) return;
+    if (isSingleFileRootEntry(entry.relPath)) return;
     const targetEl = e.target as HTMLElement | null;
     if (targetEl?.closest('button')) return;
 
+    const srcRootId = getDocRootId(entry.relPath);
+    const srcIsExternal = srcRootId !== null;
     const startX = e.clientX;
     const startY = e.clientY;
     let activated = false;
@@ -3180,8 +4290,12 @@ export function KnowledgeView() {
       if (!el) return null;
 
       const rootDropEl = el.closest('[data-doc-root-drop]') as HTMLElement | null;
-      if (rootDropEl && getParentRelPath(entry.relPath) !== '') {
-        return { kind: 'inside', dirRelPath: '' };
+      if (rootDropEl) {
+        const dropDir = rootDropEl.dataset.docRootDrop === '1' ? '' : (rootDropEl.dataset.docRootDrop || '');
+        if (getParentRelPath(entry.relPath) !== dropDir) {
+          return { kind: 'inside', dirRelPath: dropDir };
+        }
+        return null;
       }
 
       const rowEl = el.closest('[data-doc-row-path]') as HTMLElement | null;
@@ -3191,16 +4305,30 @@ export function KnowledgeView() {
         if (!targetRelPath || targetRelPath === entry.relPath) return null;
         if (entry.isDir && targetRelPath.startsWith(`${entry.relPath}/`)) return null;
 
+        // 外部根不支持手动排序，仅允许移入目标目录（含外部根本身）或移入目标文件所在目录
+        if (srcIsExternal) {
+          if (targetIsDir) {
+            return { kind: 'inside', dirRelPath: targetRelPath };
+          }
+          const targetParent = getParentRelPath(targetRelPath);
+          if (targetParent !== getParentRelPath(entry.relPath)) {
+            if (!entry.isDir || !targetParent.startsWith(`${entry.relPath}/`)) {
+              return { kind: 'inside', dirRelPath: targetParent };
+            }
+          }
+          return null;
+        }
+
         const rect = rowEl.getBoundingClientRect();
         const ratio = (clientY - rect.top) / Math.max(1, rect.height);
         const targetParent = getParentRelPath(targetRelPath);
 
         if (targetIsDir) {
           if (entry.isDir) {
-            if (ratio < 0.25) {
+            if (ratio < 0.25 && !isExternalVirtualPath(targetRelPath)) {
               return { kind: 'before', targetRelPath, parentDir: targetParent };
             }
-            if (ratio > 0.75) {
+            if (ratio > 0.75 && !isExternalVirtualPath(targetRelPath)) {
               return { kind: 'after', targetRelPath, parentDir: targetParent };
             }
             return { kind: 'inside', dirRelPath: targetRelPath };
@@ -3211,6 +4339,9 @@ export function KnowledgeView() {
 
         // Target is a file row
         if (!entry.isDir) {
+          if (!isSameDocRoot(entry.relPath, targetRelPath)) {
+            return { kind: 'inside', dirRelPath: targetParent };
+          }
           return {
             kind: ratio < 0.5 ? 'before' : 'after',
             targetRelPath,
@@ -3226,7 +4357,7 @@ export function KnowledgeView() {
         return null;
       }
 
-      if (container.contains(el) && getParentRelPath(entry.relPath) !== '') {
+      if (!srcIsExternal && container.contains(el) && getParentRelPath(entry.relPath) !== '') {
         return { kind: 'inside', dirRelPath: '' };
       }
       return null;
@@ -3371,42 +4502,128 @@ export function KnowledgeView() {
   const filteredEntries = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     if (!q) return entries;
-    const matched = entries.filter(
-      (e) => e.name.toLowerCase().includes(q) || e.relPath.toLowerCase().includes(q),
-    );
+    const matched = entries.filter((e) => {
+      const displayPath = formatDisplayRelPath(e.relPath).toLowerCase();
+      return e.name.toLowerCase().includes(q) || displayPath.includes(q);
+    });
     const keepSet = new Set<string>();
     for (const e of matched) {
       keepSet.add(e.relPath);
-      let p = getParentRelPath(e.relPath);
-      while (p) {
-        keepSet.add(p);
-        p = getParentRelPath(p);
+      const parsed = parseVirtualDocPath(e.relPath);
+      if (parsed.rootId) {
+        let innerParent = getParentRelPath(parsed.relPath);
+        while (innerParent) {
+          keepSet.add(toVirtualDocPath(parsed.rootId, innerParent));
+          innerParent = getParentRelPath(innerParent);
+        }
+      } else {
+        let p = getParentRelPath(e.relPath);
+        while (p) {
+          keepSet.add(p);
+          p = getParentRelPath(p);
+        }
       }
     }
     return entries.filter((e) => keepSet.has(e.relPath));
-  }, [entries, searchQuery]);
+  }, [entries, formatDisplayRelPath, searchQuery]);
 
-  const treeNodes = useMemo(
-    () => buildDocTree(filteredEntries, sortBy, docOrder),
-    [filteredEntries, sortBy, docOrder],
+  const workspaceEntries = useMemo(
+    () => entries.filter((e) => !isExternalVirtualPath(e.relPath)),
+    [entries],
   );
+  const workspaceFilteredEntries = useMemo(
+    () => filteredEntries.filter((e) => !isExternalVirtualPath(e.relPath)),
+    [filteredEntries],
+  );
+  const workspaceDocCount = useMemo(
+    () => workspaceEntries.filter((e) => !e.isDir).length,
+    [workspaceEntries],
+  );
+  const treeNodes = useMemo(
+    () => buildDocTree(workspaceFilteredEntries, sortBy, docOrder),
+    [workspaceFilteredEntries, sortBy, docOrder],
+  );
+
+  /** 为每个已挂载外部根独立构建目录树（外部根不做手动排序，并保持虚拟路径前缀完整） */
+  const externalRootTrees = useMemo(() => {
+    const rewrapNodes = (rootId: string, nodes: DocTreeNode[]): DocTreeNode[] =>
+      nodes.map((n) => ({
+        entry: { ...n.entry, relPath: toVirtualDocPath(rootId, n.entry.relPath) },
+        children: rewrapNodes(rootId, n.children),
+      }));
+
+    const extSort: DocSortBy = sortBy === 'manual' ? 'name' : sortBy;
+    return docRoots.map((root) => {
+      const rootVirtualPath = makeExternalRootVirtualPath(root.id);
+      const prefix = `${rootVirtualPath}/`;
+      let totalFileCount = 0;
+      let singleFileEntry: DocEntry | null = null;
+      for (const e of entries) {
+        if (!e.relPath.startsWith(prefix)) continue;
+        if (!e.isDir) {
+          totalFileCount += 1;
+          if (!singleFileEntry) singleFileEntry = e;
+        }
+      }
+      const strippedFiltered: DocEntry[] = [];
+      for (const e of filteredEntries) {
+        if (!e.relPath.startsWith(prefix)) continue;
+        strippedFiltered.push({ ...e, relPath: e.relPath.slice(prefix.length) });
+      }
+      const nodes =
+        root.available && root.kind === 'folder'
+          ? rewrapNodes(root.id, buildDocTree(strippedFiltered, extSort, {}))
+          : [];
+      const singleFileMatched =
+        root.kind === 'file'
+          ? filteredEntries.find((e) => !e.isDir && e.relPath.startsWith(prefix)) ?? null
+          : null;
+      return {
+        root,
+        rootVirtualPath,
+        displayName: rootDisplayNames[root.id] ?? root.name,
+        nodes,
+        totalFileCount,
+        singleFileEntry,
+        singleFileMatched,
+      };
+    });
+  }, [docRoots, entries, filteredEntries, rootDisplayNames, sortBy]);
 
   const folderDocCounts = useMemo(() => countFolderDocsMap(entries), [entries]);
   const filenameMatchCount = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     if (!q) return 0;
-    return entries.filter(
-      (e) => e.name.toLowerCase().includes(q) || e.relPath.toLowerCase().includes(q),
-    ).length;
-  }, [entries, searchQuery]);
+    return entries.filter((e) => {
+      const displayPath = formatDisplayRelPath(e.relPath).toLowerCase();
+      return e.name.toLowerCase().includes(q) || displayPath.includes(q);
+    }).length;
+  }, [entries, formatDisplayRelPath, searchQuery]);
   const hasExpandedFolders = useMemo(
     () => Object.values(expandedDirs).some(Boolean),
     [expandedDirs],
   );
-  const visibleFlatNodes = useMemo(
-    () => flattenVisibleTreeNodes(treeNodes, expandedDirs, searchQuery.trim().length > 0),
-    [expandedDirs, searchQuery, treeNodes],
-  );
+  const visibleFlatNodes = useMemo(() => {
+    const forceExpand = searchQuery.trim().length > 0;
+    const out: DocTreeNode[] = [];
+    if (forceExpand || docRoots.length === 0 || !collapsedRoots['__workspace__']) {
+      out.push(...flattenVisibleTreeNodes(treeNodes, expandedDirs, forceExpand));
+    }
+    for (const ext of externalRootTrees) {
+      if (!ext.root.available) continue;
+      if (ext.root.kind === 'file') {
+        const fileEntry = forceExpand ? ext.singleFileMatched : ext.singleFileEntry;
+        if (fileEntry) {
+          out.push({ entry: fileEntry, children: [] });
+        }
+        continue;
+      }
+      if (forceExpand || !collapsedRoots[ext.root.id]) {
+        out.push(...flattenVisibleTreeNodes(ext.nodes, expandedDirs, forceExpand));
+      }
+    }
+    return out;
+  }, [collapsedRoots, docRoots.length, expandedDirs, externalRootTrees, searchQuery, treeNodes]);
 
   /** 合并主动查找条与全文检索静默高亮的统一查询对象 */
   const effectiveFindQuery = useMemo(() => {
@@ -3480,59 +4697,11 @@ export function KnowledgeView() {
     [tocItems],
   );
 
-  /** 离开阅读态或打开顶栏弹窗时自动恢复顶栏显示 */
-  useEffect(() => {
-    if (
-      isActivePdf ||
-      displayMode !== 'view' ||
-      focusMode ||
-      moreMenuOpen ||
-      editorPrefsOpen ||
-      statsPopoverOpen ||
-      findState.open
-    ) {
-      setReadingHeaderHidden(false);
-    }
-  }, [
-    displayMode,
-    editorPrefsOpen,
-    findState.open,
-    focusMode,
-    isActivePdf,
-    moreMenuOpen,
-    statsPopoverOpen,
-  ]);
-
-  /** 切换文档时归零滚动基准并恢复顶栏显示 */
-  useEffect(() => {
-    lastViewerScrollTopRef.current = 0;
-    setReadingHeaderHidden(false);
-  }, [activeDocPath]);
-
-  /** 阅读态滚动时实时上报阅读进度、随滚动方向显隐顶栏并高亮当前可视区所在章节（触底自动锁定文末章节防回弹） */
+  /** 阅读态滚动时实时上报阅读进度并高亮当前可视区所在章节（触底自动锁定文末章节防回弹） */
   const handleViewerScroll = useCallback(() => {
     const root = viewerScrollRef.current;
     if (!root) return;
     const curTop = root.scrollTop;
-    const prevTop = lastViewerScrollTopRef.current;
-    lastViewerScrollTopRef.current = curTop;
-
-    const canAutoHideHeader =
-      !isActivePdf &&
-      displayMode === 'view' &&
-      !focusMode &&
-      !moreMenuOpen &&
-      !editorPrefsOpen &&
-      !statsPopoverOpen &&
-      !findState.open;
-    if (canAutoHideHeader) {
-      if (curTop <= 28 || curTop - prevTop < -6) {
-        setReadingHeaderHidden(false);
-      } else if (curTop > 56 && curTop - prevTop > 6) {
-        setReadingHeaderHidden(true);
-      }
-    }
-
     const maxScroll = Math.max(0, root.scrollHeight - root.clientHeight);
     const ratio = maxScroll > 0 ? Math.min(1, Math.max(0, curTop / maxScroll)) : 0;
     updateScrollProgress(ratio);
@@ -3553,18 +4722,7 @@ export function KnowledgeView() {
       }
     }
     setActiveTocIndex(activeIdx);
-  }, [
-    displayMode,
-    editorPrefsOpen,
-    findState.open,
-    focusMode,
-    isActivePdf,
-    moreMenuOpen,
-    statsPopoverOpen,
-    syncSecondaryScroll,
-    tocItems,
-    updateScrollProgress,
-  ]);
+  }, [syncSecondaryScroll, tocItems, updateScrollProgress]);
 
   /** 根据预览右栏当前可视区顶部对应标题同步右侧大纲高亮（触底自动锁定末章） */
   const syncTocIndexFromPreview = useCallback(() => {
@@ -3760,10 +4918,11 @@ export function KnowledgeView() {
         (e) => !e.isDir && e.relPath.toLowerCase() === resolved.targetDocRelPath!.toLowerCase(),
       );
       if (!targetEntry) {
+        const displayTarget = formatDisplayRelPath(resolved.targetDocRelPath);
         pushToast(
           zh
-            ? `未找到关联文档：${resolved.targetDocRelPath}`
-            : `Linked document not found: ${resolved.targetDocRelPath}`,
+            ? `未找到关联文档：${displayTarget}`
+            : `Linked document not found: ${displayTarget}`,
           'err',
         );
         return;
@@ -3787,7 +4946,16 @@ export function KnowledgeView() {
       }
       setActiveDocPath(targetEntry.relPath);
     },
-    [expandAncestorDirs, flushSave, pushToast, scrollToHeading, setActiveDocPath, tocItems, zh],
+    [
+      expandAncestorDirs,
+      flushSave,
+      formatDisplayRelPath,
+      pushToast,
+      scrollToHeading,
+      setActiveDocPath,
+      tocItems,
+      zh,
+    ],
   );
 
   // 跨文档跳转带 `#章节锚点` 时，基于最新原文实时计算目录并在渲染完毕后精准滚动（无匹配时同样清空挂起锚点防误跳后续文档）
@@ -4018,6 +5186,7 @@ export function KnowledgeView() {
     deleteTarget ||
       batchDeletePaths ||
       assetNotice ||
+      moveAssetsPrompt ||
       historyModalOpen ||
       shortcutsModalOpen ||
       docCommandPaletteOpen ||
@@ -4101,6 +5270,14 @@ export function KnowledgeView() {
       if (e.shiftKey && physicalCode === 'KeyL') {
         e.preventDefault();
         setFocusMode((v) => !v);
+        return;
+      }
+
+      // Cmd/Ctrl+Shift+O：打开本地文件夹；Cmd/Ctrl+O：打开本地文档（对齐 Typora）
+      if (isTauriRuntime() && physicalCode === 'KeyO') {
+        e.preventDefault();
+        closeAllPopovers();
+        void handleOpenDocRoot(e.shiftKey ? 'folder' : 'file');
         return;
       }
 
@@ -4224,6 +5401,7 @@ export function KnowledgeView() {
     handleCloseSecondaryPane,
     handleCloseTab,
     handleCycleTab,
+    handleOpenDocRoot,
     handleReopenClosedTab,
     navigateHistory,
     openFindBar,
@@ -4232,15 +5410,15 @@ export function KnowledgeView() {
     switchDocDisplayMode,
   ]);
 
-  // 响应 Cmd/Ctrl+N 语义新建事件，直接在目录树对应层级原位新建空白文档
+  // 响应 Cmd/Ctrl+N 语义新建事件，对齐 Typora 多根新建归属在目录树对应层级原位新建空白文档
   useEffect(() => {
     const onNewItem = () => {
-      const parent = activePathRef.current ? getParentRelPath(activePathRef.current) : '';
+      const parent = resolveDefaultCreateTargetDir();
       startInlineNewDoc(parent, 'blank');
     };
     window.addEventListener('anchor:new-item', onNewItem);
     return () => window.removeEventListener('anchor:new-item', onNewItem);
-  }, [startInlineNewDoc]);
+  }, [resolveDefaultCreateTargetDir, startInlineNewDoc]);
 
   /** 左侧目录树纯键盘无障碍导航（↑/↓ 移动、→ 展开/进入、← 收起/回父级、Enter 打开、F2 原位重命名） */
   const handleTreeKeyDown = useCallback(
@@ -4426,6 +5604,49 @@ export function KnowledgeView() {
     );
   };
 
+  const hasMultiSelection = selectedTreePaths.length > 0;
+
+  /**
+   * 切换目录树单条多选状态（Cmd/Ctrl+点击）：
+   * 首次从单选进入多选时，若当前激活文档在可见目录树中正处于高亮态，则一并纳入多选集合，
+   * 与访达 / 资源管理器「已选中当前项再 Cmd+点击追加第二项 = 选中 2 项」直觉保持一致。
+   */
+  const toggleTreeMultiSelect = (targetRelPath: string) => {
+    lastTreeAnchorPathRef.current = targetRelPath;
+    setSelectedTreePaths((prev) => {
+      if (prev.length === 0) {
+        const curActive = activePathRef.current;
+        const activeVisible =
+          Boolean(curActive) &&
+          curActive !== targetRelPath &&
+          visibleFlatNodes.some((n) => n.entry.relPath === curActive);
+        if (curActive && activeVisible) {
+          return [curActive, targetRelPath];
+        }
+        return [targetRelPath];
+      }
+      if (prev.includes(targetRelPath)) {
+        return prev.filter((p) => p !== targetRelPath);
+      }
+      return [...prev, targetRelPath];
+    });
+  };
+
+  /** 按可见目录树顺序执行 Shift+点击 范围连选 */
+  const rangeTreeMultiSelect = (targetRelPath: string) => {
+    const flatPaths = visibleFlatNodes.map((n) => n.entry.relPath);
+    const anchor = lastTreeAnchorPathRef.current ?? focusedTreePath ?? activeDocPath;
+    const startIdx = anchor ? flatPaths.indexOf(anchor) : -1;
+    const endIdx = flatPaths.indexOf(targetRelPath);
+    if (startIdx >= 0 && endIdx >= 0) {
+      const lo = Math.min(startIdx, endIdx);
+      const hi = Math.max(startIdx, endIdx);
+      setSelectedTreePaths(flatPaths.slice(lo, hi + 1));
+    } else {
+      setSelectedTreePaths([targetRelPath]);
+    }
+  };
+
   const renderTreeNodes = (nodes: DocTreeNode[], depth: number) =>
     nodes.map((node) => {
       const { entry, children } = node;
@@ -4442,9 +5663,12 @@ export function KnowledgeView() {
         isCreatingInsideThis;
       const isSelected = !entry.isDir && activeDocPath === entry.relPath;
       const isMultiSelected = selectedTreePaths.includes(entry.relPath);
+      // 多选激活期间仅高亮真正位于多选集合中的条目，避免未纳入多选的激活文档产生「看似已选中」的视觉歧义
+      const showRowSelectedHighlight = hasMultiSelection ? isMultiSelected : isSelected;
       const isSecondaryDoc =
         !entry.isDir && Boolean(secondaryDocPath && secondaryDocPath === entry.relPath);
-      const isFocusedRow = focusedTreePath === entry.relPath && !isSelected && !isMultiSelected;
+      const isFocusedRow =
+        focusedTreePath === entry.relPath && !showRowSelectedHighlight && !isMultiSelected;
       const isLocatedFlash = locatedFlashPath === entry.relPath;
       const isPinned = !entry.isDir && pinnedDocs.includes(entry.relPath);
       const isDraggingSelf = pointerDrag?.srcRelPath === entry.relPath;
@@ -4465,7 +5689,7 @@ export function KnowledgeView() {
       let rowBg: string | undefined;
       if (isDropTarget) {
         rowBg = 'var(--accent-soft)';
-      } else if (isSelected || isMultiSelected) {
+      } else if (showRowSelectedHighlight) {
         rowStateClass = '';
         rowBg = 'var(--sel)';
       }
@@ -4510,7 +5734,7 @@ export function KnowledgeView() {
         rowMainContent = (
           <div
             role="treeitem"
-            aria-selected={isSelected}
+            aria-selected={showRowSelectedHighlight}
             aria-expanded={entry.isDir ? isExpanded : undefined}
             data-doc-row-path={entry.relPath}
             data-doc-row-dir={entry.isDir ? '1' : '0'}
@@ -4521,27 +5745,12 @@ export function KnowledgeView() {
               // Cmd/Ctrl+点击切换单条多选；Shift+点击按可见树顺序范围连选
               if (e.metaKey || e.ctrlKey) {
                 e.preventDefault();
-                lastTreeAnchorPathRef.current = entry.relPath;
-                setSelectedTreePaths((prev) =>
-                  prev.includes(entry.relPath)
-                    ? prev.filter((p) => p !== entry.relPath)
-                    : [...prev, entry.relPath],
-                );
+                toggleTreeMultiSelect(entry.relPath);
                 return;
               }
               if (e.shiftKey) {
                 e.preventDefault();
-                const flatPaths = visibleFlatNodes.map((n) => n.entry.relPath);
-                const anchor = lastTreeAnchorPathRef.current ?? focusedTreePath ?? activeDocPath;
-                const startIdx = anchor ? flatPaths.indexOf(anchor) : -1;
-                const endIdx = flatPaths.indexOf(entry.relPath);
-                if (startIdx >= 0 && endIdx >= 0) {
-                  const lo = Math.min(startIdx, endIdx);
-                  const hi = Math.max(startIdx, endIdx);
-                  setSelectedTreePaths(flatPaths.slice(lo, hi + 1));
-                } else {
-                  setSelectedTreePaths([entry.relPath]);
-                }
+                rangeTreeMultiSelect(entry.relPath);
                 return;
               }
               if (selectedTreePaths.length > 0) {
@@ -4559,7 +5768,12 @@ export function KnowledgeView() {
             onContextMenu={(e) => {
               e.preventDefault();
               e.stopPropagation();
+              closeAllPopovers();
               setFocusedTreePath(entry.relPath);
+              // 右键命中未选中条目时清空旧多选，避免单条操作与多选态混淆；命中已选中条目则保留多选供批量删除
+              if (selectedTreePaths.length > 0 && !selectedTreePaths.includes(entry.relPath)) {
+                setSelectedTreePaths([]);
+              }
               setContextMenu({ entry, x: e.clientX, y: e.clientY });
             }}
             className={`relative group flex items-center gap-1.5 pr-1.5 py-[7px] rounded-[8px] cursor-pointer ap-ease select-none ${rowStateClass} ${
@@ -4573,7 +5787,7 @@ export function KnowledgeView() {
               outline: isDropTarget ? '1.5px dashed var(--accent)' : 'none',
             }}
           >
-            {(isSelected || isMultiSelected) && !isDropTarget && (
+            {showRowSelectedHighlight && !isDropTarget && (
               <span
                 aria-hidden="true"
                 className="pointer-events-none absolute left-0 top-1.5 bottom-1.5 w-[2px] rounded-full"
@@ -4758,7 +5972,33 @@ export function KnowledgeView() {
       pinLabel = t.kbUnpin;
     }
 
+    const defaultCreateDir = resolveDefaultCreateTargetDir();
     const items: DocCommandItem[] = [
+      // 打开本地文件夹 / 文档
+      ...(isTauriRuntime()
+        ? [
+            {
+              id: 'open-local-folder',
+              category: 'view' as const,
+              label: t.kbOpenFolder,
+              description: zh ? '原地浏览并编辑本地项目或笔记文件夹' : 'Open & edit a local folder in place',
+              shortcut: 'Mod+Shift+O',
+              keywords: ['open', 'folder', 'dir', 'mount', 'local', 'dk', 'wjj', '打开', '文件夹', '目录'],
+              icon: <FolderOpen className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />,
+              run: () => void handleOpenDocRoot('folder'),
+            },
+            {
+              id: 'open-local-file',
+              category: 'view' as const,
+              label: t.kbOpenFile,
+              description: zh ? '直接打开本地单篇 Markdown / PDF 文档' : 'Open a local Markdown / PDF file',
+              shortcut: 'Mod+O',
+              keywords: ['open', 'file', 'doc', 'markdown', 'local', 'dk', 'wd', '打开', '文档'],
+              icon: <FileText className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />,
+              run: () => void handleOpenDocRoot('file'),
+            },
+          ]
+        : []),
       // 编辑与排版
       {
         id: 'format-doc',
@@ -5141,7 +6381,7 @@ export function KnowledgeView() {
         label: zh ? `新建：${label}` : `New: ${label}`,
         keywords,
         icon: <FilePlus className="w-3.5 h-3.5" />,
-        run: () => startInlineNewDoc(activeParentDir, kind),
+        run: () => startInlineNewDoc(defaultCreateDir, kind),
       })),
 
       // `_templates/` 自定义模板新建
@@ -5154,7 +6394,7 @@ export function KnowledgeView() {
           description: tplEntry.relPath,
           keywords: ['template', 'custom', 'mb', 'moban', '模板', cleanName.toLowerCase()],
           icon: <FileText className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />,
-          run: () => void startInlineNewDocFromCustomTemplate(activeParentDir, tplEntry),
+          run: () => void startInlineNewDocFromCustomTemplate(defaultCreateDir, tplEntry),
         };
       }),
     ];
@@ -5179,6 +6419,7 @@ export function KnowledgeView() {
     handleExportLongPng,
     handleExportPdf,
     handleFormatDocument,
+    handleOpenDocRoot,
     hasVisualEditor,
     isPreviewSource,
     isSecondaryPaneOpen,
@@ -5186,6 +6427,7 @@ export function KnowledgeView() {
     patchViewState,
     pinnedDocs,
     pushToast,
+    resolveDefaultCreateTargetDir,
     setFocusMode,
     setShowToc,
     showLineNumbers,
@@ -5294,7 +6536,7 @@ export function KnowledgeView() {
               </div>
 
             {/* Explicit Labeled Quick Action Bar */}
-            <div className="grid grid-cols-3 gap-1.5 relative">
+            <div className={`grid gap-1.5 relative ${isTauriRuntime() ? 'grid-cols-4' : 'grid-cols-3'}`}>
               <button
                 ref={newBtnRef}
                 data-kb-popover-trigger="1"
@@ -5306,7 +6548,7 @@ export function KnowledgeView() {
                   closeAllPopovers();
                   setNewMenuOpen(next);
                 }}
-                className="h-7 px-2 rounded-[8px] inline-flex items-center justify-center gap-1 text-[11.5px] font-medium ap-ease"
+                className="h-7 px-1.5 rounded-[8px] inline-flex items-center justify-center gap-1 text-[11.5px] font-medium ap-ease"
                 style={{
                   background: 'var(--accent-soft)',
                   color: 'var(--accent)',
@@ -5321,9 +6563,9 @@ export function KnowledgeView() {
                 title={t.kbNewFolder}
                 onClick={() => {
                   closeAllPopovers();
-                  startInlineNewFolder('');
+                  startInlineNewFolder(resolveDefaultCreateTargetDir());
                 }}
-                className="h-7 px-2 rounded-[8px] inline-flex items-center justify-center gap-1 text-[11.5px] font-medium hover:bg-[var(--bg-subtle-hover)] ap-ease"
+                className="h-7 px-1.5 rounded-[8px] inline-flex items-center justify-center gap-1 text-[11.5px] font-medium hover:bg-[var(--bg-subtle-hover)] ap-ease"
                 style={{
                   background: 'var(--bg-subtle)',
                   color: 'var(--text-2)',
@@ -5332,6 +6574,29 @@ export function KnowledgeView() {
                 <FolderPlus className="w-3.5 h-3.5 shrink-0" />
                 <span className="truncate">{t.kbNewFolderShort}</span>
               </button>
+
+              {isTauriRuntime() && (
+                <button
+                  ref={openBtnRef}
+                  data-kb-popover-trigger="1"
+                  type="button"
+                  title={t.kbOpenFolder}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    const next = !openMenuOpen;
+                    closeAllPopovers();
+                    setOpenMenuOpen(next);
+                  }}
+                  className="h-7 px-1.5 rounded-[8px] inline-flex items-center justify-center gap-1 text-[11.5px] font-medium hover:bg-[var(--bg-subtle-hover)] ap-ease"
+                  style={{
+                    background: openMenuOpen ? 'var(--accent-soft)' : 'var(--bg-subtle)',
+                    color: openMenuOpen ? 'var(--accent)' : 'var(--text-2)',
+                  }}
+                >
+                  <FolderOpen className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">{t.kbOpenShort}</span>
+                </button>
+              )}
 
               <button
                 ref={importBtnRef}
@@ -5344,7 +6609,7 @@ export function KnowledgeView() {
                   closeAllPopovers();
                   setImportMenuOpen(next);
                 }}
-                className="h-7 px-2 rounded-[8px] inline-flex items-center justify-center gap-1 text-[11.5px] font-medium hover:bg-[var(--bg-subtle-hover)] ap-ease"
+                className="h-7 px-1.5 rounded-[8px] inline-flex items-center justify-center gap-1 text-[11.5px] font-medium hover:bg-[var(--bg-subtle-hover)] ap-ease"
                 style={{
                   background: 'var(--bg-subtle)',
                   color: 'var(--text-2)',
@@ -5353,6 +6618,47 @@ export function KnowledgeView() {
                 <Upload className="w-3.5 h-3.5 shrink-0" />
                 <span className="truncate">{t.kbImportShort}</span>
               </button>
+
+              <HeaderAnchoredPortal
+                open={openMenuOpen}
+                anchorRef={openBtnRef}
+                width={204}
+                align="left"
+                className="w-[204px] py-1 rounded-[10px] ap-glass-float"
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOpenMenuOpen(false);
+                    void handleOpenDocRoot('folder');
+                  }}
+                  className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-subtle)] flex items-center justify-between gap-2"
+                >
+                  <span className="inline-flex items-center gap-2 min-w-0">
+                    <FolderOpen className="w-3.5 h-3.5 opacity-70 shrink-0" />
+                    <span className="truncate">{t.kbOpenFolder}</span>
+                  </span>
+                  <kbd className="text-[10.5px] font-mono shrink-0" style={{ color: 'var(--text-4)' }}>
+                    {formatShortcutLabel('Mod+Shift+O')}
+                  </kbd>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOpenMenuOpen(false);
+                    void handleOpenDocRoot('file');
+                  }}
+                  className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-subtle)] flex items-center justify-between gap-2"
+                >
+                  <span className="inline-flex items-center gap-2 min-w-0">
+                    <FileText className="w-3.5 h-3.5 opacity-70 shrink-0" />
+                    <span className="truncate">{t.kbOpenFile}</span>
+                  </span>
+                  <kbd className="text-[10.5px] font-mono shrink-0" style={{ color: 'var(--text-4)' }}>
+                    {formatShortcutLabel('Mod+O')}
+                  </kbd>
+                </button>
+              </HeaderAnchoredPortal>
 
               <HeaderAnchoredPortal
                 open={importMenuOpen}
@@ -5365,7 +6671,7 @@ export function KnowledgeView() {
                   type="button"
                   onClick={() => {
                     setImportMenuOpen(false);
-                    void handleImportMd(activeParentDir);
+                    void handleImportMd(resolveDefaultCreateTargetDir());
                   }}
                   className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-subtle)] flex items-center gap-2"
                 >
@@ -5376,7 +6682,7 @@ export function KnowledgeView() {
                   type="button"
                   onClick={() => {
                     setImportMenuOpen(false);
-                    void handleImportFolder(activeParentDir);
+                    void handleImportFolder(resolveDefaultCreateTargetDir());
                   }}
                   className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-subtle)] flex items-center gap-2"
                 >
@@ -5407,7 +6713,7 @@ export function KnowledgeView() {
                     type="button"
                     onClick={() => {
                       setNewMenuOpen(false);
-                      startInlineNewDoc(activeParentDir, kind);
+                      startInlineNewDoc(resolveDefaultCreateTargetDir(), kind);
                     }}
                     className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-subtle)] flex items-center gap-2"
                     style={{ color: 'var(--text-1)' }}
@@ -5434,7 +6740,10 @@ export function KnowledgeView() {
                         type="button"
                         onClick={() => {
                           setNewMenuOpen(false);
-                          void startInlineNewDocFromCustomTemplate(activeParentDir, tplEntry);
+                          void startInlineNewDocFromCustomTemplate(
+                            resolveDefaultCreateTargetDir(),
+                            tplEntry,
+                          );
                         }}
                         className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-subtle)] flex items-center gap-2"
                         style={{ color: 'var(--text-1)' }}
@@ -5499,7 +6808,9 @@ export function KnowledgeView() {
                   color: 'var(--accent)',
                 }}
               >
-                {t.kbDropExternalInto(externalDropDir ? externalDropDir : t.kbRootDir)}
+                {t.kbDropExternalInto(
+                  externalDropDir ? formatDisplayRelPath(externalDropDir) : t.kbRootDir,
+                )}
               </div>
             )}
 
@@ -5519,7 +6830,7 @@ export function KnowledgeView() {
                       <button
                         key={`pin:${entry.relPath}`}
                         type="button"
-                        title={pinTitle}
+                        title={formatDisplayRelPath(entry.relPath)}
                         onClick={(e) => {
                           if (e.altKey && activeDocPath) {
                             patchViewState('knowledge', { secondaryDocPath: entry.relPath });
@@ -5545,8 +6856,10 @@ export function KnowledgeView() {
               </div>
             )}
 
-            {/* Drop-to-root target when dragging a nested item */}
-            {pointerDrag && getParentRelPath(pointerDrag.srcRelPath) !== '' && (
+            {/* Drop-to-root target when dragging a nested item inside workspace */}
+            {pointerDrag &&
+              !isExternalVirtualPath(pointerDrag.srcRelPath) &&
+              getParentRelPath(pointerDrag.srcRelPath) !== '' && (
               <div
                 data-doc-root-drop="1"
                 className="px-2.5 py-1.5 rounded-[7px] text-[11.5px] text-center select-none"
@@ -5579,9 +6892,16 @@ export function KnowledgeView() {
               }
 
               if (isSearching) {
+                const matchedExternalGroups = externalRootTrees.filter(
+                  (ext) =>
+                    ext.root.available &&
+                    (ext.nodes.length > 0 || Boolean(ext.singleFileMatched)),
+                );
+                const hasAnyFilenameMatches =
+                  treeNodes.length > 0 || matchedExternalGroups.length > 0;
                 return (
                   <div className="space-y-3.5 pb-6">
-                    {/* 上半区：文件名匹配目录树 */}
+                    {/* 上半区：文件名匹配目录树（含工作区与全部已挂载外部根） */}
                     <div className="space-y-1">
                       <div
                         className="px-2 text-[12px] font-semibold"
@@ -5589,8 +6909,40 @@ export function KnowledgeView() {
                       >
                         {t.kbTreeFilenameMatches(filenameMatchCount)}
                       </div>
-                      {treeNodes.length > 0 ? (
-                        <div className="space-y-0.5">{renderTreeNodes(treeNodes, 0)}</div>
+                      {hasAnyFilenameMatches ? (
+                        <div className="space-y-2">
+                          {treeNodes.length > 0 && (
+                            <div className="space-y-0.5">
+                              {docRoots.length > 0 && (
+                                <div
+                                  className="px-2 py-0.5 text-[11px] font-medium truncate"
+                                  style={{ color: 'var(--text-4)' }}
+                                >
+                                  {t.kbWorkspaceRootLabel}
+                                </div>
+                              )}
+                              {renderTreeNodes(treeNodes, 0)}
+                            </div>
+                          )}
+                          {matchedExternalGroups.map((ext) => (
+                            <div key={`search-ext:${ext.root.id}`} className="space-y-0.5">
+                              <div
+                                className="px-2 py-0.5 text-[11px] font-medium truncate"
+                                style={{ color: 'var(--text-4)' }}
+                                title={ext.root.path}
+                              >
+                                {ext.displayName}
+                              </div>
+                              {ext.root.kind === 'folder' && renderTreeNodes(ext.nodes, 0)}
+                              {ext.root.kind === 'file' &&
+                                ext.singleFileMatched &&
+                                renderTreeNodes(
+                                  [{ entry: ext.singleFileMatched, children: [] }],
+                                  0,
+                                )}
+                            </div>
+                          ))}
+                        </div>
                       ) : (
                         <div className="px-2 py-1.5 text-[11.5px]" style={{ color: 'var(--text-4)' }}>
                           {t.kbTreeNoFilenameMatch}
@@ -5623,7 +6975,19 @@ export function KnowledgeView() {
                         <div className="space-y-1">
                           {contentSearchHits.map((hit) => {
                             const hitTitle = stripDocExtension(hit.name);
-                            const hitParent = getParentRelPath(hit.relPath);
+                            const parsedHit = parseVirtualDocPath(hit.relPath);
+                            let hitLocationLabel = '';
+                            if (parsedHit.rootId) {
+                              const rLabel =
+                                rootDisplayNames[parsedHit.rootId] ?? parsedHit.rootId;
+                              const innerParent = getParentRelPath(parsedHit.relPath);
+                              hitLocationLabel = innerParent
+                                ? `${rLabel}/${innerParent}/`
+                                : rLabel;
+                            } else {
+                              const wsParent = getParentRelPath(hit.relPath);
+                              if (wsParent) hitLocationLabel = `${wsParent}/`;
+                            }
                             const isActiveHit = activeDocPath === hit.relPath;
                             return (
                               <button
@@ -5664,12 +7028,12 @@ export function KnowledgeView() {
                                     {hitTitle}
                                   </span>
                                 </div>
-                                {hitParent && (
+                                {hitLocationLabel && (
                                   <div
                                     className="pl-5 text-[10.5px] truncate"
                                     style={{ color: 'var(--text-4)' }}
                                   >
-                                    {hitParent}/
+                                    {hitLocationLabel}
                                   </div>
                                 )}
                                 {hit.snippet && (
@@ -5690,28 +7054,446 @@ export function KnowledgeView() {
                 );
               }
 
-              if (treeNodes.length === 0 && !isCreatingAtRoot) {
+              if (treeNodes.length === 0 && docRoots.length === 0 && !isCreatingAtRoot) {
                 return (
                   <div className="py-8 px-3 text-center space-y-2.5">
                     <p className="text-[12px]" style={{ color: 'var(--text-3)' }}>
                       {t.kbEmptyTitle}
                     </p>
-                    <button
-                      type="button"
-                      onClick={() => startInlineNewDoc('', 'blank')}
-                      className="ap-btn ap-btn-primary ap-btn-sm"
-                    >
-                      <FilePlus className="w-3.5 h-3.5" />
-                      {t.kbNewDoc}
-                    </button>
+                    <div className="flex flex-col items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => startInlineNewDoc('', 'blank')}
+                        className="ap-btn ap-btn-primary ap-btn-sm"
+                      >
+                        <FilePlus className="w-3.5 h-3.5" />
+                        {t.kbNewDoc}
+                      </button>
+                      {isTauriRuntime() && (
+                        <button
+                          type="button"
+                          onClick={() => void handleOpenDocRoot('folder')}
+                          className="ap-btn ap-btn-sm"
+                        >
+                          <FolderOpen className="w-3.5 h-3.5" />
+                          {t.kbOpenExistingFolder}
+                        </button>
+                      )}
+                    </div>
                   </div>
                 );
               }
 
+              // 未挂载外部根时保持原工作区树零外观变动
+              if (docRoots.length === 0) {
+                return (
+                  <div className="space-y-0.5 pb-6">
+                    {isCreatingAtRoot && renderInlineTreeRow(0)}
+                    {renderTreeNodes(treeNodes, 0)}
+                  </div>
+                );
+              }
+
+              // 已挂载外部根：工作区知识库固定首位，其余外部文件夹与单文件根按挂载顺序并列呈现
+              const wsExpanded = !collapsedRoots['__workspace__'] || isCreatingAtRoot;
+              const isWsRootDrop =
+                (dropIntent?.kind === 'inside' && dropIntent.dirRelPath === '') ||
+                (externalDropHover && externalDropDir === '');
+
               return (
-                <div className="space-y-0.5 pb-6">
-                  {isCreatingAtRoot && renderInlineTreeRow(0)}
-                  {renderTreeNodes(treeNodes, 0)}
+                <div className="space-y-2 pb-6">
+                  {/* 固定首位：工作区知识库根 */}
+                  <div className="space-y-0.5">
+                    <div
+                      data-doc-root-drop="1"
+                      onClick={() =>
+                        setCollapsedRoots((prev) => ({
+                          ...prev,
+                          __workspace__: !prev['__workspace__'],
+                        }))
+                      }
+                      className="group flex items-center gap-1.5 px-1.5 py-[6px] rounded-[8px] cursor-pointer hover:bg-[var(--bg-subtle)] ap-ease select-none"
+                      style={{
+                        background: isWsRootDrop ? 'var(--accent-soft)' : undefined,
+                        outline: isWsRootDrop ? '1.5px dashed var(--accent)' : 'none',
+                        color: 'var(--text-2)',
+                      }}
+                    >
+                      <span className="w-4 h-4 inline-flex items-center justify-center shrink-0 opacity-60">
+                        {wsExpanded ? (
+                          <ChevronDown className="w-3.5 h-3.5" />
+                        ) : (
+                          <ChevronRight className="w-3.5 h-3.5" />
+                        )}
+                      </span>
+                      <Anchor className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent)' }} />
+                      <span className="flex-1 min-w-0 truncate text-[12.5px] font-semibold">
+                        {t.kbWorkspaceRootLabel}
+                      </span>
+                      {workspaceDocCount > 0 && (
+                        <span
+                          className="text-[11px] ap-din shrink-0 group-hover:hidden"
+                          style={{ color: 'var(--text-4)' }}
+                        >
+                          {workspaceDocCount}
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        title={t.kbHoverNewDocTip}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setCollapsedRoots((prev) => {
+                            if (!prev['__workspace__']) return prev;
+                            const next = { ...prev };
+                            delete next['__workspace__'];
+                            return next;
+                          });
+                          startInlineNewDoc('', 'blank');
+                        }}
+                        className="w-5 h-5 rounded-[5px] hidden group-hover:inline-flex items-center justify-center hover:bg-[var(--bg-subtle-hover)] shrink-0"
+                        style={{ color: 'var(--text-3)' }}
+                        aria-label={t.kbHoverNewDocTip}
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    {wsExpanded && (
+                      <div className="space-y-0.5">
+                        {isCreatingAtRoot && renderInlineTreeRow(1)}
+                        {treeNodes.length > 0 ? (
+                          renderTreeNodes(treeNodes, 1)
+                        ) : (
+                          !isCreatingAtRoot && (
+                            <div
+                              className="py-1 text-[11.5px] select-none"
+                              style={{ paddingLeft: '32px', color: 'var(--text-4)' }}
+                            >
+                              {zh ? '暂无工作区文档' : 'No workspace docs'}
+                            </div>
+                          )
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* 外部挂载根列表（文件夹根 / 单文件根 / 失效路径） */}
+                  {externalRootTrees.map((ext) => {
+                    const { root, rootVirtualPath, displayName } = ext;
+
+                    // 失效/不可用根：置灰展示，提供重新定位与从侧栏移除
+                    if (!root.available) {
+                      return (
+                        <div
+                          key={`ext-root:${root.id}`}
+                          data-doc-row-path={rootVirtualPath}
+                          title={`${root.path} (${t.kbRootUnavailable})`}
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            closeAllPopovers();
+                            setRootContextMenu({ root, x: e.clientX, y: e.clientY });
+                          }}
+                          className="group flex items-center gap-1.5 px-1.5 py-[6px] rounded-[8px] hover:bg-[var(--bg-subtle)] ap-ease select-none opacity-65"
+                          style={{ color: 'var(--text-3)' }}
+                        >
+                          <span className="w-4 shrink-0" />
+                          <AlertTriangle
+                            className="w-3.5 h-3.5 shrink-0"
+                            style={{ color: 'var(--status-orange)' }}
+                          />
+                          <span className="flex-1 min-w-0 truncate text-[12.5px] font-medium line-through">
+                            {displayName}
+                          </span>
+                          <span
+                            className="text-[10px] px-1.5 py-0.5 rounded-[4px] shrink-0"
+                            style={{
+                              background: 'var(--status-orange-soft)',
+                              color: 'var(--status-orange)',
+                            }}
+                          >
+                            {t.kbRootUnavailable}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              closeAllPopovers();
+                              const rect = e.currentTarget.getBoundingClientRect();
+                              setRootContextMenu({ root, x: rect.right, y: rect.bottom + 4 });
+                            }}
+                            className="w-5 h-5 rounded-[5px] inline-flex items-center justify-center opacity-0 group-hover:opacity-100 hover:bg-[var(--bg-subtle-hover)] shrink-0"
+                            style={{ color: 'var(--text-3)' }}
+                          >
+                            <MoreHorizontal className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      );
+                    }
+
+                    // 单文件根：平铺展示为单篇文档行，右键保留文档操作与挂载父目录/从侧栏移除
+                    if (root.kind === 'file') {
+                      const fileEntry = ext.singleFileEntry;
+                      if (!fileEntry) return null;
+                      const isRenamingSingle =
+                        inlineEdit?.mode === 'rename' &&
+                        inlineEdit.targetEntry?.relPath === fileEntry.relPath;
+                      if (isRenamingSingle) {
+                        return (
+                          <div key={`ext-root:${root.id}`} className="space-y-0.5">
+                            {renderInlineTreeRow(0)}
+                          </div>
+                        );
+                      }
+                      const isSelectedFile = activeDocPath === fileEntry.relPath;
+                      const isMultiSelectedFile = selectedTreePaths.includes(fileEntry.relPath);
+                      const showSingleFileHighlight = hasMultiSelection
+                        ? isMultiSelectedFile
+                        : isSelectedFile;
+                      const isSecondaryFile = Boolean(
+                        secondaryDocPath && secondaryDocPath === fileEntry.relPath,
+                      );
+                      const isPinnedFile = pinnedDocs.includes(fileEntry.relPath);
+                      const isPdfFile = isPdfDocPath(fileEntry.relPath);
+                      const isFocusedFile =
+                        focusedTreePath === fileEntry.relPath && !showSingleFileHighlight;
+                      const isLocatedFile = locatedFlashPath === fileEntry.relPath;
+                      let fileIconColor = 'var(--text-3)';
+                      if (isPdfFile) {
+                        fileIconColor = 'var(--status-red)';
+                      } else if (isSelectedFile) {
+                        fileIconColor = 'var(--accent)';
+                      }
+                      const fileRowBg = showSingleFileHighlight ? 'var(--sel)' : undefined;
+                      return (
+                        <div
+                          key={`ext-root:${root.id}`}
+                          role="treeitem"
+                          aria-selected={showSingleFileHighlight}
+                          data-doc-row-path={fileEntry.relPath}
+                          data-doc-row-dir="0"
+                          title={root.path}
+                          onClick={(e) => {
+                            setFocusedTreePath(fileEntry.relPath);
+                            if (e.metaKey || e.ctrlKey) {
+                              e.preventDefault();
+                              toggleTreeMultiSelect(fileEntry.relPath);
+                              return;
+                            }
+                            if (e.shiftKey) {
+                              e.preventDefault();
+                              rangeTreeMultiSelect(fileEntry.relPath);
+                              return;
+                            }
+                            if (selectedTreePaths.length > 0) setSelectedTreePaths([]);
+                            lastTreeAnchorPathRef.current = fileEntry.relPath;
+                            if (e.altKey && activeDocPath) {
+                              patchViewState('knowledge', { secondaryDocPath: fileEntry.relPath });
+                            } else {
+                              void selectDoc(fileEntry.relPath);
+                            }
+                          }}
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            closeAllPopovers();
+                            setFocusedTreePath(fileEntry.relPath);
+                            if (
+                              selectedTreePaths.length > 0 &&
+                              !selectedTreePaths.includes(fileEntry.relPath)
+                            ) {
+                              setSelectedTreePaths([]);
+                            }
+                            setContextMenu({ entry: fileEntry, x: e.clientX, y: e.clientY });
+                          }}
+                          className={`relative group flex items-center gap-1.5 px-1.5 py-[6px] rounded-[8px] cursor-pointer ap-ease select-none ${
+                            showSingleFileHighlight ? '' : 'hover:bg-[var(--bg-subtle)]'
+                          } ${isFocusedFile ? 'ap-doc-tree-focused' : ''} ${
+                            isLocatedFile ? 'ap-doc-tree-located' : ''
+                          }`}
+                          style={{
+                            background: fileRowBg,
+                            color: isSelectedFile ? 'var(--accent)' : 'var(--text-1)',
+                          }}
+                        >
+                          {showSingleFileHighlight && (
+                            <span
+                              aria-hidden="true"
+                              className="pointer-events-none absolute left-0 top-1.5 bottom-1.5 w-[2px] rounded-full"
+                              style={{ background: 'var(--accent)' }}
+                            />
+                          )}
+                          <span className="w-4 shrink-0" />
+                          <FileText className="w-4 h-4 shrink-0" style={{ color: fileIconColor }} />
+                          <span className="flex-1 min-w-0 truncate text-[13px] font-medium">
+                            {stripDocExtension(fileEntry.name)}
+                          </span>
+                          {isPdfFile && (
+                            <span
+                              className="text-[10.5px] px-1 rounded-[4px] shrink-0 font-semibold ap-din"
+                              style={{
+                                background: 'var(--status-red-soft)',
+                                color: 'var(--status-red)',
+                              }}
+                            >
+                              PDF
+                            </span>
+                          )}
+                          {isSecondaryFile && (
+                            <span
+                              className="text-[10.5px] px-1 rounded-[4px] shrink-0 font-medium"
+                              style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+                            >
+                              {zh ? '对照' : '2nd'}
+                            </span>
+                          )}
+                          {isPinnedFile && (
+                            <Star
+                              className="w-3 h-3 shrink-0 fill-current opacity-75"
+                              style={{ color: 'var(--status-orange)' }}
+                            />
+                          )}
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              closeAllPopovers();
+                              const rect = e.currentTarget.getBoundingClientRect();
+                              setContextMenu({
+                                entry: fileEntry,
+                                x: rect.right,
+                                y: rect.bottom + 4,
+                              });
+                            }}
+                            className="w-5 h-5 rounded-[5px] inline-flex items-center justify-center opacity-0 group-hover:opacity-100 hover:bg-[var(--bg-subtle-hover)] shrink-0"
+                            style={{ color: 'var(--text-3)' }}
+                          >
+                            <MoreHorizontal className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      );
+                    }
+
+                    // 外部文件夹根
+                    const isCreatingInThisRoot =
+                      Boolean(inlineEdit) &&
+                      (inlineEdit?.mode === 'new-doc' || inlineEdit?.mode === 'new-folder') &&
+                      inlineEdit?.parentDir === rootVirtualPath;
+                    const isRootExpanded = !collapsedRoots[root.id] || isCreatingInThisRoot;
+                    const isRootDropTarget =
+                      (dropIntent?.kind === 'inside' &&
+                        dropIntent.dirRelPath === rootVirtualPath) ||
+                      (externalDropHover && externalDropDir === rootVirtualPath);
+                    const isLocatedRoot = locatedFlashPath === rootVirtualPath;
+
+                    return (
+                      <div key={`ext-root:${root.id}`} className="space-y-0.5">
+                        <div
+                          data-doc-row-path={rootVirtualPath}
+                          data-doc-row-dir="1"
+                          data-doc-root-drop={rootVirtualPath}
+                          title={root.path}
+                          onClick={() => {
+                            setFocusedTreePath(rootVirtualPath);
+                            setCollapsedRoots((prev) => ({
+                              ...prev,
+                              [root.id]: !prev[root.id],
+                            }));
+                          }}
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            closeAllPopovers();
+                            setFocusedTreePath(rootVirtualPath);
+                            setRootContextMenu({ root, x: e.clientX, y: e.clientY });
+                          }}
+                          className={`group flex items-center gap-1.5 px-1.5 py-[6px] rounded-[8px] cursor-pointer hover:bg-[var(--bg-subtle)] ap-ease select-none ${
+                            isLocatedRoot ? 'ap-doc-tree-located' : ''
+                          }`}
+                          style={{
+                            background: isRootDropTarget ? 'var(--accent-soft)' : undefined,
+                            outline: isRootDropTarget ? '1.5px dashed var(--accent)' : 'none',
+                            color: 'var(--text-2)',
+                          }}
+                        >
+                          <span className="w-4 h-4 inline-flex items-center justify-center shrink-0 opacity-60">
+                            {isRootExpanded ? (
+                              <ChevronDown className="w-3.5 h-3.5" />
+                            ) : (
+                              <ChevronRight className="w-3.5 h-3.5" />
+                            )}
+                          </span>
+                          {isRootExpanded ? (
+                            <FolderOpen
+                              className="w-3.5 h-3.5 shrink-0"
+                              style={{ color: 'var(--accent)' }}
+                            />
+                          ) : (
+                            <Folder
+                              className="w-3.5 h-3.5 shrink-0"
+                              style={{ color: 'var(--text-3)' }}
+                            />
+                          )}
+                          <span className="flex-1 min-w-0 truncate text-[12.5px] font-semibold">
+                            {displayName}
+                          </span>
+                          {ext.totalFileCount > 0 && (
+                            <span
+                              className="text-[11px] ap-din shrink-0 group-hover:hidden"
+                              style={{ color: 'var(--text-4)' }}
+                            >
+                              {ext.totalFileCount}
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            title={t.kbHoverNewDocTip}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              expandAncestorDirs(rootVirtualPath);
+                              startInlineNewDoc(rootVirtualPath, 'blank');
+                            }}
+                            className="w-5 h-5 rounded-[5px] hidden group-hover:inline-flex items-center justify-center hover:bg-[var(--bg-subtle-hover)] shrink-0"
+                            style={{ color: 'var(--text-3)' }}
+                            aria-label={t.kbHoverNewDocTip}
+                          >
+                            <Plus className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              closeAllPopovers();
+                              const rect = e.currentTarget.getBoundingClientRect();
+                              setRootContextMenu({ root, x: rect.right, y: rect.bottom + 4 });
+                            }}
+                            className="w-5 h-5 rounded-[5px] inline-flex items-center justify-center opacity-0 group-hover:opacity-100 hover:bg-[var(--bg-subtle-hover)] shrink-0"
+                            style={{ color: 'var(--text-3)' }}
+                          >
+                            <MoreHorizontal className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+
+                        {isRootExpanded && (
+                          <div className="space-y-0.5">
+                            {isCreatingInThisRoot && renderInlineTreeRow(1)}
+                            {ext.nodes.length > 0 ? (
+                              renderTreeNodes(ext.nodes, 1)
+                            ) : (
+                              !isCreatingInThisRoot && (
+                                <div
+                                  className="py-1 text-[11.5px] select-none"
+                                  style={{ paddingLeft: '32px', color: 'var(--text-4)' }}
+                                >
+                                  {zh ? '暂无 Markdown / PDF 文档' : 'No Markdown / PDF files'}
+                                </div>
+                              )
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               );
             })()}
@@ -5742,27 +7524,49 @@ export function KnowledgeView() {
                 </button>
               </div>
               <div className="flex items-center gap-1">
-                <GlassSelect
-                  value={batchMoveTargetDir}
-                  onChange={setBatchMoveTargetDir}
-                  disabled={batchBusy}
-                  size="xs"
-                  menuMinWidth={168}
-                  className="flex-1 min-w-0"
-                  ariaLabel={zh ? '选择目标文件夹' : 'Target folder'}
-                  options={[
-                    { value: '', label: zh ? '根目录' : 'Root folder' },
-                    ...entries
-                      .filter(
-                        (e) =>
-                          e.isDir &&
-                          !selectedTreePaths.some(
-                            (p) => e.relPath === p || e.relPath.startsWith(`${p}/`),
-                          ),
-                      )
-                      .map((dir) => ({ value: dir.relPath, label: dir.relPath })),
-                  ]}
-                />
+                {(() => {
+                  const selRootId = getDocRootId(selectedTreePaths[0]);
+                  const allSameRoot = selectedTreePaths.every(
+                    (p) => getDocRootId(p) === selRootId,
+                  );
+                  const rootValue = selRootId ? makeExternalRootVirtualPath(selRootId) : '';
+                  let rootLabel = zh ? '根目录' : 'Root folder';
+                  if (selRootId) {
+                    const extName = rootDisplayNames[selRootId] ?? selRootId;
+                    const suffix = zh ? '（根目录）' : ' (Root)';
+                    rootLabel = `${extName}${suffix}`;
+                  }
+                  const dirOptions = allSameRoot
+                    ? [
+                        { value: rootValue, label: rootLabel },
+                        ...entries
+                          .filter(
+                            (e) =>
+                              e.isDir &&
+                              getDocRootId(e.relPath) === selRootId &&
+                              !selectedTreePaths.some(
+                                (p) => e.relPath === p || e.relPath.startsWith(`${p}/`),
+                              ),
+                          )
+                          .map((dir) => ({
+                            value: dir.relPath,
+                            label: selRootId ? parseVirtualDocPath(dir.relPath).relPath : dir.relPath,
+                          })),
+                      ]
+                    : [{ value: '', label: t.kbRootCrossMoveDenied }];
+                  return (
+                    <GlassSelect
+                      value={batchMoveTargetDir}
+                      onChange={setBatchMoveTargetDir}
+                      disabled={batchBusy || !allSameRoot}
+                      size="xs"
+                      menuMinWidth={168}
+                      className="flex-1 min-w-0"
+                      ariaLabel={zh ? '选择目标文件夹' : 'Target folder'}
+                      options={dirOptions}
+                    />
+                  );
+                })()}
                 <button
                   type="button"
                   disabled={batchBusy}
@@ -5867,12 +7671,22 @@ export function KnowledgeView() {
                       </button>
                       <button
                         type="button"
-                        onClick={() => startInlineNewFolder('')}
+                        onClick={() => startInlineNewFolder(resolveDefaultCreateTargetDir())}
                         className="ap-btn ap-btn-sm"
                       >
                         <FolderPlus className="w-3.5 h-3.5" />
                         {t.kbNewFolder}
                       </button>
+                      {isTauriRuntime() && (
+                        <button
+                          type="button"
+                          onClick={() => void handleOpenDocRoot('folder')}
+                          className="ap-btn ap-btn-sm"
+                        >
+                          <FolderOpen className="w-3.5 h-3.5" />
+                          {t.kbOpenExistingFolder}
+                        </button>
+                      )}
                     </div>
                     {recentDocEntries.length > 0 && (
                       <div
@@ -5887,6 +7701,7 @@ export function KnowledgeView() {
                         </div>
                         {recentDocEntries.map((doc) => {
                           const parent = getParentRelPath(doc.relPath);
+                          const displayParent = parent ? formatDisplayRelPath(parent) : '';
                           return (
                             <button
                               key={doc.relPath}
@@ -5904,12 +7719,12 @@ export function KnowledgeView() {
                               >
                                 {stripDocExtension(doc.name)}
                               </span>
-                              {parent && (
+                              {displayParent && (
                                 <span
                                   className="text-[11px] truncate max-w-[140px] shrink-0"
                                   style={{ color: 'var(--text-4)' }}
                                 >
-                                  {parent}
+                                  {displayParent}
                                 </span>
                               )}
                             </button>
@@ -5924,20 +7739,7 @@ export function KnowledgeView() {
           </div>
         ) : (
           <>
-            {/* 顶部透明拖拽带 + 海图室玻璃胶囊（阅读态向下滚动平滑收起、向上滚动或移至顶缘唤回） */}
-            <div
-              className="shrink-0 grid"
-              style={{
-                gridTemplateRows: readingHeaderHidden ? '0fr' : '1fr',
-                opacity: readingHeaderHidden ? 0 : 1,
-                transition:
-                  typeof window !== 'undefined' &&
-                  window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
-                    ? 'none'
-                    : 'grid-template-rows 240ms var(--ease), opacity 200ms var(--ease)',
-              }}
-            >
-              <div className="overflow-hidden min-h-0">
+            {/* 顶部透明拖拽带 + 海图室玻璃胶囊（常驻顶部不随滚动自动收起） */}
             <header
               data-tauri-drag-region="deep"
               className="relative z-20 h-[52px] px-4 flex items-center justify-between gap-3 shrink-0"
@@ -5959,22 +7761,33 @@ export function KnowledgeView() {
                 </button>
 
                 <div className="min-w-0 flex-1 flex flex-col justify-center">
-                  {activeParentDir && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (focusMode) {
-                          setFocusMode(false);
-                        }
-                        handleLocateActiveDoc();
-                      }}
-                      title={zh ? '点击在左侧目录树中定位当前文档' : 'Locate in directory tree'}
-                      className="self-start max-w-full text-[10.5px] leading-tight truncate hover:underline ap-ease text-left"
-                      style={{ color: 'var(--text-4)' }}
-                    >
-                      {activeParentDir}
-                    </button>
-                  )}
+                  {(() => {
+                    const parsedActive = parseVirtualDocPath(activeDocPath);
+                    let breadcrumbLabel = activeParentDir;
+                    if (parsedActive.rootId) {
+                      const rootName =
+                        rootDisplayNames[parsedActive.rootId] ?? parsedActive.rootId;
+                      const innerParent = getParentRelPath(parsedActive.relPath);
+                      breadcrumbLabel = innerParent ? `${rootName}/${innerParent}` : rootName;
+                    }
+                    if (!breadcrumbLabel) return null;
+                    return (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (focusMode) {
+                            setFocusMode(false);
+                          }
+                          handleLocateActiveDoc();
+                        }}
+                        title={zh ? '点击在左侧目录树中定位当前文档' : 'Locate in directory tree'}
+                        className="self-start max-w-full text-[10.5px] leading-tight truncate hover:underline ap-ease text-left"
+                        style={{ color: 'var(--text-4)' }}
+                      >
+                        {breadcrumbLabel}
+                      </button>
+                    );
+                  })()}
                   <input
                     type="text"
                     value={titleDraft}
@@ -6532,15 +8345,6 @@ export function KnowledgeView() {
                 </HeaderAnchoredPortal>
               </div>
             </header>
-              </div>
-            </div>
-            {readingHeaderHidden && (
-              <div
-                aria-hidden="true"
-                onMouseEnter={() => setReadingHeaderHidden(false)}
-                className="absolute top-0 inset-x-0 h-4 z-30"
-              />
-            )}
 
             {/* 多文档标签栏（支持历史前进/后退、固定标签与收起隐藏） */}
             {!tabsHidden && (
@@ -6818,7 +8622,9 @@ export function KnowledgeView() {
                                   handleLocalizeExternalImage(url, updateSrc, secondaryDocPath)
                               : undefined
                           }
-                          onOcrImage={handleOcrDocImage}
+                          onOcrImage={(src, mdSrc) =>
+                            handleOcrDocImage(src, mdSrc, secondaryDocPath || undefined)
+                          }
                           syncScrollEnabled={secondarySyncScroll}
                           onToggleSyncScroll={() => setSecondarySyncScroll((v) => !v)}
                           onScrollRatioChange={(ratio) =>
@@ -6919,6 +8725,50 @@ export function KnowledgeView() {
                               </Suspense>
                             );
                           }
+                          if (docReadError && activeDocPath) {
+                            return (
+                              <div className="flex-1 flex flex-col items-center justify-center gap-3 px-6 text-center">
+                                <AlertTriangle
+                                  className="w-7 h-7"
+                                  style={{ color: 'var(--status-orange)' }}
+                                />
+                                <div className="space-y-1 max-w-[440px]">
+                                  <div
+                                    className="text-[14px] font-semibold"
+                                    style={{ color: 'var(--text-1)' }}
+                                  >
+                                    {zh ? '当前文档无法打开（已只读保护）' : 'Unable to open document (read-only)'}
+                                  </div>
+                                  <div
+                                    className="text-[12.5px] leading-relaxed break-words"
+                                    style={{ color: 'var(--text-3)' }}
+                                  >
+                                    {docReadError}
+                                  </div>
+                                </div>
+                                <div className="flex items-center gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => setDocReloadTick((n) => n + 1)}
+                                    className="ap-btn ap-btn-sm"
+                                  >
+                                    <RefreshCw className="w-3.5 h-3.5" />
+                                    {zh ? '重新加载' : 'Reload'}
+                                  </button>
+                                  {isTauriRuntime() && (
+                                    <button
+                                      type="button"
+                                      onClick={() => void storageApi.revealDocEntry(activeDocPath)}
+                                      className="ap-btn ap-btn-sm"
+                                    >
+                                      <FolderOpen className="w-3.5 h-3.5" />
+                                      {t.kbReveal}
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          }
                           if (contentDocKey !== activeDocScopeKey) {
                             return (
                               <div
@@ -6994,9 +8844,13 @@ export function KnowledgeView() {
                                         docDirtyRef.current = true;
                                         setSaveState('dirty');
                                       }}
-                                      onManualSave={(latestMd) =>
-                                        void flushSave(activeDocPath, latestMd)
-                                      }
+                                      onManualSave={(latestMd) => {
+                                        if (latestMd !== undefined) {
+                                          void flushSave(activeDocPath, latestMd);
+                                        } else {
+                                          void flushSave(activeDocPath);
+                                        }
+                                      }}
                                       onImageStored={(mdSrc, dataUrl) =>
                                         setImageDataMap((prev) => ({ ...prev, [mdSrc]: dataUrl }))
                                       }
@@ -7214,7 +9068,7 @@ export function KnowledgeView() {
                 )}
                 {isActivePdf && (
                   <span className="truncate" style={{ color: 'var(--text-3)' }}>
-                    {activeDocPath}
+                    {formatDisplayRelPath(activeDocPath)}
                   </span>
                 )}
               </div>
@@ -7242,21 +9096,63 @@ export function KnowledgeView() {
         )}
       </div>
 
-      {/* Tree Context Menu */}
-      {contextMenu && (
-        <div
-          ref={contextMenuRef}
-          data-kb-popover="1"
-          onClick={(e) => e.stopPropagation()}
-          style={{
-            position: 'fixed',
-            top: contextMenuPos ? contextMenuPos.top : contextMenu.y,
-            left: contextMenuPos ? contextMenuPos.left : contextMenu.x,
-            visibility: contextMenuPos ? 'visible' : 'hidden',
-            zIndex: 48,
-          }}
-          className="w-44 py-1 rounded-[10px] ap-glass-float max-h-[calc(100vh-16px)] overflow-y-auto"
-        >
+      {/* Tree Context Menu（多选命中时自动切为批量菜单，支持右键直接批量移到回收站） */}
+      {contextMenu && (() => {
+        const isBatchContextMenu =
+          selectedTreePaths.length > 1 && selectedTreePaths.includes(contextMenu.entry.relPath);
+        return (
+          <div
+            ref={contextMenuRef}
+            data-kb-popover="1"
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              position: 'fixed',
+              top: contextMenuPos ? contextMenuPos.top : contextMenu.y,
+              left: contextMenuPos ? contextMenuPos.left : contextMenu.x,
+              visibility: contextMenuPos ? 'visible' : 'hidden',
+              zIndex: 48,
+            }}
+            className="w-48 py-1 rounded-[10px] ap-glass-float max-h-[calc(100vh-16px)] overflow-y-auto"
+          >
+            {isBatchContextMenu ? (
+              <>
+                <div
+                  className="px-3 py-1 text-[11px] font-semibold select-none"
+                  style={{ color: 'var(--text-4)' }}
+                >
+                  {zh
+                    ? `已选 ${selectedTreePaths.length} 项`
+                    : `${selectedTreePaths.length} selected`}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const targets = [...selectedTreePaths];
+                    setContextMenu(null);
+                    setBatchDeletePaths(targets);
+                  }}
+                  className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--status-red-soft)] flex items-center gap-2"
+                  style={{ color: 'var(--status-red)' }}
+                >
+                  <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">{t.kbBatchDeleteAction(selectedTreePaths.length)}</span>
+                </button>
+                <div className="my-1" style={{ borderTop: '1px solid var(--hairline-soft)' }} />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setContextMenu(null);
+                    setSelectedTreePaths([]);
+                  }}
+                  className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-subtle)] flex items-center gap-2"
+                  style={{ color: 'var(--text-2)' }}
+                >
+                  <X className="w-3.5 h-3.5 opacity-70 shrink-0" />
+                  {t.kbClearSelection}
+                </button>
+              </>
+            ) : (
+              <>
           {contextMenu.entry.isDir && (
             <>
               <button
@@ -7325,7 +9221,8 @@ export function KnowledgeView() {
                 <Star className="w-3.5 h-3.5 opacity-70" />
                 {pinnedDocs.includes(contextMenu.entry.relPath) ? t.kbUnpin : t.kbPin}
               </button>
-              {!isPdfDocPath(contextMenu.entry.relPath) && (
+              {!isPdfDocPath(contextMenu.entry.relPath) &&
+                !isSingleFileRootEntry(contextMenu.entry.relPath) && (
                 <button
                   type="button"
                   onClick={() => {
@@ -7379,6 +9276,37 @@ export function KnowledgeView() {
               {t.kbReveal}
             </button>
           )}
+          {(() => {
+            const rid = getDocRootId(contextMenu.entry.relPath);
+            const singleRoot = rid ? docRootsMap.get(rid) : undefined;
+            if (!singleRoot || singleRoot.kind !== 'file') return null;
+            return (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setContextMenu(null);
+                    void handleMountParentFolder(singleRoot);
+                  }}
+                  className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-subtle)] flex items-center gap-2"
+                >
+                  <FolderPlus className="w-3.5 h-3.5 opacity-70" />
+                  {t.kbRootMountParentFolder}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setContextMenu(null);
+                    void handleUnmountDocRoot(singleRoot);
+                  }}
+                  className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-subtle)] flex items-center gap-2"
+                >
+                  <X className="w-3.5 h-3.5 opacity-70" />
+                  {t.kbRootRemoveFromSidebar}
+                </button>
+              </>
+            );
+          })()}
           <div className="my-1" style={{ borderTop: '1px solid var(--hairline-soft)' }} />
           <button
             type="button"
@@ -7391,8 +9319,144 @@ export function KnowledgeView() {
             style={{ color: 'var(--status-red)' }}
           >
             <Trash2 className="w-3.5 h-3.5" />
-            {t.delete}
+            {t.kbDeleteTrashAction}
           </button>
+              </>
+            )}
+          </div>
+        );
+      })()}
+
+      {/* 外部挂载根节点右键菜单 */}
+      {rootContextMenu && (
+        <div
+          ref={rootContextMenuRef}
+          data-kb-popover="1"
+          onClick={(e) => e.stopPropagation()}
+          style={{
+            position: 'fixed',
+            top: rootContextMenuPos ? rootContextMenuPos.top : rootContextMenu.y,
+            left: rootContextMenuPos ? rootContextMenuPos.left : rootContextMenu.x,
+            visibility: rootContextMenuPos ? 'visible' : 'hidden',
+            zIndex: 48,
+          }}
+          className="w-48 py-1 rounded-[10px] ap-glass-float max-h-[calc(100vh-16px)] overflow-y-auto"
+        >
+          {!rootContextMenu.root.available ? (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  const targetRoot = rootContextMenu.root;
+                  setRootContextMenu(null);
+                  void handleOpenDocRoot(targetRoot.kind, targetRoot.id);
+                }}
+                className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-subtle)] flex items-center gap-2"
+              >
+                <FolderOpen className="w-3.5 h-3.5 opacity-70" />
+                {t.kbRootRelocate}
+              </button>
+              <div className="my-1" style={{ borderTop: '1px solid var(--hairline-soft)' }} />
+              <button
+                type="button"
+                onClick={() => {
+                  const targetRoot = rootContextMenu.root;
+                  setRootContextMenu(null);
+                  void handleUnmountDocRoot(targetRoot);
+                }}
+                className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--status-red-soft)] flex items-center gap-2"
+                style={{ color: 'var(--status-red)' }}
+              >
+                <X className="w-3.5 h-3.5" />
+                {t.kbRootRemoveFromSidebar}
+              </button>
+            </>
+          ) : (
+            <>
+              {rootContextMenu.root.kind === 'folder' && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const dir = makeExternalRootVirtualPath(rootContextMenu.root.id);
+                      setRootContextMenu(null);
+                      expandAncestorDirs(dir);
+                      startInlineNewDoc(dir, 'blank');
+                    }}
+                    className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-subtle)] flex items-center gap-2"
+                  >
+                    <FilePlus className="w-3.5 h-3.5 opacity-70" />
+                    {t.kbNewChildDoc}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const dir = makeExternalRootVirtualPath(rootContextMenu.root.id);
+                      setRootContextMenu(null);
+                      expandAncestorDirs(dir);
+                      startInlineNewFolder(dir);
+                    }}
+                    className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-subtle)] flex items-center gap-2"
+                  >
+                    <FolderPlus className="w-3.5 h-3.5 opacity-70" />
+                    {t.kbNewChildFolder}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const dir = makeExternalRootVirtualPath(rootContextMenu.root.id);
+                      setRootContextMenu(null);
+                      void handleImportFolder(dir);
+                    }}
+                    className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-subtle)] flex items-center gap-2"
+                  >
+                    <Upload className="w-3.5 h-3.5 opacity-70" />
+                    {t.kbImportFolderHere}
+                  </button>
+                  <div className="my-1" style={{ borderTop: '1px solid var(--hairline-soft)' }} />
+                </>
+              )}
+              {isTauriRuntime() && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const vPath = makeExternalRootVirtualPath(rootContextMenu.root.id);
+                    setRootContextMenu(null);
+                    void storageApi.revealDocEntry(vPath);
+                  }}
+                  className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-subtle)] flex items-center gap-2"
+                >
+                  <FolderOpen className="w-3.5 h-3.5 opacity-70" />
+                  {t.kbReveal}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setRootContextMenu(null);
+                  void refreshDocRoots().then((roots) => refreshTree(roots));
+                }}
+                className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-subtle)] flex items-center gap-2"
+              >
+                <RefreshCw className="w-3.5 h-3.5 opacity-70" />
+                {t.kbRootRefresh}
+              </button>
+              <div className="my-1" style={{ borderTop: '1px solid var(--hairline-soft)' }} />
+              <button
+                type="button"
+                onClick={() => {
+                  const targetRoot = rootContextMenu.root;
+                  setRootContextMenu(null);
+                  void handleUnmountDocRoot(targetRoot);
+                }}
+                className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-subtle)] flex items-center gap-2"
+                style={{ color: 'var(--text-2)' }}
+              >
+                <X className="w-3.5 h-3.5 opacity-70" />
+                {t.kbRootRemoveFromSidebar}
+              </button>
+            </>
+          )}
         </div>
       )}
 
@@ -7436,10 +9500,18 @@ export function KnowledgeView() {
                 {isTauriRuntime() && (
                   <button
                     type="button"
-                    onClick={() => void storageApi.openDataDir()}
+                    onClick={() => {
+                      if (assetNotice.revealPath && isExternalVirtualPath(assetNotice.revealPath)) {
+                        void storageApi.revealDocEntry(assetNotice.revealPath);
+                      } else {
+                        void storageApi.openDataDir();
+                      }
+                    }}
                     className="ap-btn ap-btn-sm"
                   >
-                    {t.kbAssetOpenDir}
+                    {assetNotice.revealPath && isExternalVirtualPath(assetNotice.revealPath)
+                      ? t.kbAssetOpenContainingDir
+                      : t.kbAssetOpenDir}
                   </button>
                 )}
                 <button
@@ -7448,6 +9520,68 @@ export function KnowledgeView() {
                   className="ap-btn ap-btn-primary ap-btn-sm"
                 >
                   {t.kbAssetGotIt}
+                </button>
+              </div>
+            </div>
+          </div>,
+          document.body,
+        )}
+
+      {/* 外部文档移动/重命名时询问是否同步移动同名 .assets 图片文件夹（对齐 Typora） */}
+      {moveAssetsPrompt &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center p-4"
+            style={{ background: 'var(--backdrop-mask)' }}
+            onClick={() => resolveMoveAssetsPrompt('cancel')}
+          >
+            <div
+              role="dialog"
+              aria-modal="true"
+              className="w-full max-w-[440px] rounded-[16px] p-5 space-y-3.5 ap-glass-modal"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="text-[15px] font-semibold" style={{ color: 'var(--text-1)' }}>
+                {t.kbMoveAssetsTitle}
+              </div>
+              <p className="text-[13px] leading-relaxed" style={{ color: 'var(--text-2)' }}>
+                {t.kbMoveAssetsBody(moveAssetsPrompt.docName)}
+              </p>
+
+              <label
+                className="flex items-center gap-2 text-[12.5px] cursor-pointer select-none"
+                style={{ color: 'var(--text-2)' }}
+              >
+                <input
+                  type="checkbox"
+                  checked={moveAssetsRemember}
+                  onChange={(e) => setMoveAssetsRemember(e.target.checked)}
+                  className="rounded accent-[var(--accent)]"
+                />
+                <span>{t.kbMoveAssetsRemember}</span>
+              </label>
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => resolveMoveAssetsPrompt('cancel')}
+                  className="ap-btn ap-btn-sm"
+                >
+                  {t.cancel}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => resolveMoveAssetsPrompt('only-doc')}
+                  className="ap-btn ap-btn-sm"
+                >
+                  {t.kbMoveAssetsOnlyDoc}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => resolveMoveAssetsPrompt('move')}
+                  className="ap-btn ap-btn-primary ap-btn-sm"
+                >
+                  {t.kbMoveAssetsYes}
                 </button>
               </div>
             </div>
@@ -7480,6 +9614,7 @@ export function KnowledgeView() {
         <DocHistoryModal
           open={historyModalOpen}
           docRelPath={activeDocPath}
+          displayPath={formatDisplayRelPath(activeDocPath)}
           currentContent={content}
           lang={lang}
           onRestore={async (snapshotContent) => {
@@ -7542,7 +9677,7 @@ export function KnowledgeView() {
           if (deleteTarget.isDir) return t.kbDeleteDirBody(deleteTarget.name, deleteChildCount);
           return t.kbDeleteFileBody(deleteTarget.name);
         })()}
-        confirmLabel={t.delete}
+        confirmLabel={t.kbDeleteTrashAction}
         cancelLabel={t.cancel}
         danger
         onCancel={() => setDeleteTarget(null)}
@@ -7552,13 +9687,9 @@ export function KnowledgeView() {
       {/* Batch Delete Confirmation Dialog */}
       <ConfirmDialog
         open={Boolean(batchDeletePaths && batchDeletePaths.length > 0)}
-        title={zh ? '批量删除确认' : 'Delete selected items'}
-        body={
-          zh
-            ? `确定永久删除选中的 ${batchDeletePaths?.length ?? 0} 个文件或文件夹吗？该操作无法撤销。`
-            : `Permanently delete ${batchDeletePaths?.length ?? 0} selected item(s)? This cannot be undone.`
-        }
-        confirmLabel={t.delete}
+        title={t.kbBatchDeleteTitle}
+        body={t.kbBatchDeleteBody(batchDeletePaths?.length ?? 0)}
+        confirmLabel={t.kbDeleteTrashAction}
         cancelLabel={t.cancel}
         danger
         onCancel={() => setBatchDeletePaths(null)}

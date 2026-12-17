@@ -222,19 +222,19 @@ export function sanitizeMarkdownHref(raw: string): SanitizedMarkdownHref | null 
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s) || s.startsWith('//')) {
     return null;
   }
-  // 允许站内相对文档路径（如 ./guide.md、../架构/存储.md#概览、./手册.pdf）
+  // 允许站内相对文档路径（如 ./guide.md、../架构/存储.markdown#概览、./手册.pdf）
   const pathWithoutHash = s.split('#')[0] || '';
-  if (/\.(?:md|pdf)$/i.test(pathWithoutHash)) {
+  if (/\.(?:md|markdown|pdf)$/i.test(pathWithoutHash)) {
     return { href: s, kind: 'doc' };
   }
   return null;
 }
 
-/** 校验并规范化图片源路径（支持安全 Base64 Data URL、http(s) 外链与工作区相对路径） */
+/** 校验并规范化图片源路径（支持安全 Base64 Data URL、http(s) 外链、本地相对/绝对/file:// 路径） */
 export function sanitizeImageSrc(raw: string): string | null {
   const s = (raw || '').trim();
   if (!s) return null;
-  if (/^data:image\/(png|jpe?g|gif|webp|svg\+xml|bmp);base64,/i.test(s)) {
+  if (/^data:image\/(png|jpe?g|gif|webp|svg\+xml|bmp|avif);base64,/i.test(s)) {
     return s;
   }
   if (/^https?:\/\//i.test(s)) {
@@ -244,7 +244,11 @@ export function sanitizeImageSrc(raw: string): string | null {
       return null;
     }
   }
-  // 合法工作区相对图片路径（例如 ../attachments/img.png 或 ./pic.png）
+  // 允许外部文档中的本地 file:// URI 与 Windows 盘符绝对路径（渲染时由后端只读位图接口转为 Data URL）
+  if (/^file:\/\//i.test(s) || /^[a-zA-Z]:[\\/]/.test(s)) {
+    return s;
+  }
+  // 合法工作区或外部根相对/绝对图片路径（例如 ../attachments/img.png、设计.assets/a.png、/Users/.../a.png）
   if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s) && !s.startsWith('//')) {
     return s;
   }
@@ -1496,7 +1500,7 @@ export function looksLikeMarkdown(raw: string): boolean {
   }
   if (/!\[[^\]]*\]\([^)\n]+\)/.test(s)) return true;
   if (/\[[^\]]+\]\((?:https?:\/\/|\.\.?\/|#)[^)\s]+\)/.test(s)) return true;
-  if (/\[[^\]]+\]\([^)\s]+\.(?:md|pdf)(?:#[^)\s]*)?\)/i.test(s)) return true;
+  if (/\[[^\]]+\]\([^)\s]+\.(?:md|markdown|pdf)(?:#[^)\s]*)?\)/i.test(s)) return true;
   if (/\*\*[^*\n]+?\*\*/.test(s)) return true;
   return false;
 }

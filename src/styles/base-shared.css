@@ -161,12 +161,15 @@
   }
   .ap-lg-field {
     --lg-bg: var(--field);
+    box-shadow: var(--field-shadow);
   }
   .ap-lg-lens {
     --lg-bg: var(--lens);
+    box-shadow: var(--seg-active-shadow);
   }
   .ap-lg-thick {
     --lg-bg: var(--thick);
+    box-shadow: var(--shadow-float);
   }
 
   /* 浮层交互玻璃表面（抽屉、菜单、气泡工具栏、批量操作栏） */
@@ -187,12 +190,12 @@
     box-shadow: var(--shadow-modal);
   }
 
-  /* 卡片实色表面（静止无阴影，仅依赖细描边；禁用 backdrop-filter 保障长列表 60fps） */
+  /* 卡片实色表面（浅色静止无阴影，暗黑带极弱冷青顶沿微光增强层次；禁用 backdrop-filter 保障长列表 60fps） */
   .ap-card {
     background: var(--bg-card);
     border: 1px solid var(--hairline);
     border-radius: 14px;
-    box-shadow: none;
+    box-shadow: var(--shadow-card);
   }
 
   /* 长列表单项原生视口跳过优化 */

@@ -13,6 +13,7 @@ import {
   useToolbarTooltip,
 } from '@/components/EditorToolbarTooltip';
 import {
+  Annotation,
   Compartment,
   EditorSelection,
   EditorState,
@@ -76,7 +77,8 @@ import {
   Table2,
   Underline as UnderlineIcon,
 } from 'lucide-react';
-import { computeAttachmentRelPath, type DocEntry } from '@/domain/docs';
+import type { DocEntry } from '@/domain/docs';
+import { extractPastedLocalImagePath } from '@/domain/docRoots';
 import { hasRichHtmlFormatting, htmlToMarkdown } from '@/domain/htmlToMarkdown';
 import { looksLikeMarkdown, markdownToHtml, markdownToPlainText } from '@/domain/markdown';
 import { isTauriRuntime, registerNativeDropZone, storageApi } from '@/services/storage';
@@ -119,6 +121,9 @@ import {
 } from './docEditor/DocWikilinkMenu';
 
 const IMAGE_FILE_EXT_RE = /\.(png|jpe?g|gif|webp|bmp|svg|ico|avif|heic|heif)$/i;
+
+/** 标记由外部状态同步到源码编辑器的只读事务，避免 updateListener 误判为用户编辑并自动写盘 */
+const externalSyncAnnotation = Annotation.define<boolean>();
 
 /** 剔除与知识库全局快捷键或 Typora 原生键位冲突的默认键位，保留光标导航、缩进与行编辑 */
 const BLOCKED_CM_DEFAULT_KEYS = new Set([
@@ -579,17 +584,26 @@ const DocCodeMirrorEditor = forwardRef<DocCodeMirrorHandle, DocCodeMirrorEditorP
       if (!dataUrl) return;
 
       let targetPath = dataUrl;
-      const alt = file.name || 'image';
+      let alt = file.name || 'image';
       if (isTauriRuntime()) {
         try {
-          const meta = await storageApi.saveAttachmentBytes(
-            file.name || `image-${Date.now()}.png`,
+          const saved = await storageApi.saveDocImageBytes(
+            docRelPathRef.current,
+            file.name || '',
             file.type || 'image/png',
             bytes,
+            dataUrl,
           );
-          targetPath = computeAttachmentRelPath(docRelPathRef.current, meta.relPath);
-          onImageStoredRef.current?.(targetPath, dataUrl);
-          pushToast(zh ? '图片已保存至工作区附件' : 'Image saved to attachments', 'ok');
+          targetPath = saved.relMdPath;
+          alt = saved.alt;
+          onImageStoredRef.current?.(targetPath, saved.dataUrl);
+          let okMsg = zh ? '图片已保存至工作区附件' : 'Image saved to attachments';
+          if (saved.isExternal) {
+            okMsg = zh
+              ? '图片已保存至文档同名 .assets 文件夹'
+              : 'Image saved to document .assets folder';
+          }
+          pushToast(okMsg, 'ok');
         } catch (err) {
           pushToast(err instanceof Error ? err.message : String(err), 'err');
           return;
@@ -744,10 +758,15 @@ const DocCodeMirrorEditor = forwardRef<DocCodeMirrorHandle, DocCodeMirrorEditorP
           ]),
           EditorView.updateListener.of((update) => {
             if (update.docChanged) {
-              const nextDoc = update.state.doc.toString();
-              lastEmittedRef.current = nextDoc;
-              onChangeRef.current(nextDoc);
-              detectCmWikilinkRef.current(update.view);
+              const isExternalSync = update.transactions.every((tr) =>
+                Boolean(tr.annotation(externalSyncAnnotation)),
+              );
+              if (!isExternalSync) {
+                const nextDoc = update.state.doc.toString();
+                lastEmittedRef.current = nextDoc;
+                onChangeRef.current(nextDoc);
+                detectCmWikilinkRef.current(update.view);
+              }
             }
             if (update.selectionSet || update.docChanged) {
               const sel = update.state.selection.main;
@@ -894,6 +913,59 @@ const DocCodeMirrorEditor = forwardRef<DocCodeMirrorHandle, DocCodeMirrorEditorP
                 return true;
               }
 
+              // 优先级 2.5：桌面端非代码上下文粘贴单行本机图片路径时自动归档并插入图片语法
+              if (
+                isTauriRuntime() &&
+                plain &&
+                !isCmPosInCodeContext(view.state.doc, view.state.selection.main.from)
+              ) {
+                const pastedImgPath = extractPastedLocalImagePath(plain);
+                if (pastedImgPath) {
+                  event.preventDefault();
+                  const sel = view.state.selection.main;
+                  void (async () => {
+                    try {
+                      const saved = await storageApi.importDocImagePath(
+                        docRelPathRef.current,
+                        pastedImgPath,
+                      );
+                      if (saved.dataUrl) {
+                        onImageStoredRef.current?.(saved.relMdPath, saved.dataUrl);
+                      }
+                      const formattedPath = /\s/.test(saved.relMdPath)
+                        ? `<${saved.relMdPath}>`
+                        : saved.relMdPath;
+                      const snippet = `![${saved.alt}](${formattedPath})`;
+                      const latestView = viewRef.current;
+                      if (!latestView) return;
+                      const latestSel = latestView.state.selection.main;
+                      const docLen = latestView.state.doc.length;
+                      const insFrom = Math.min(latestSel.from, docLen);
+                      const insTo = Math.min(latestSel.to, docLen);
+                      const useCurSel = latestSel.from !== sel.from || latestSel.to !== sel.to;
+                      const from = useCurSel ? insFrom : Math.min(sel.from, docLen);
+                      const to = useCurSel ? insTo : Math.min(sel.to, docLen);
+                      latestView.dispatch({
+                        changes: { from, to, insert: snippet },
+                        selection: { anchor: from + snippet.length },
+                        userEvent: 'input.paste',
+                      });
+                      latestView.focus();
+                      let okMsg = zh ? '图片已归档至工作区附件' : 'Image archived into attachments';
+                      if (saved.isExternal) {
+                        okMsg = zh
+                          ? '图片已复制至文档同名 .assets 文件夹'
+                          : 'Image copied to document .assets folder';
+                      }
+                      pushToast(okMsg, 'ok');
+                    } catch (err) {
+                      pushToast(err instanceof Error ? err.message : String(err), 'err');
+                    }
+                  })();
+                  return true;
+                }
+              }
+
               // 优先级 3：电子表格 TSV 粘贴自动转为列对齐 Markdown 表格
               if (plain) {
                 const tsvTable = convertTsvClipboardToMarkdownTable(plain);
@@ -971,7 +1043,7 @@ const DocCodeMirrorEditor = forwardRef<DocCodeMirrorHandle, DocCodeMirrorEditorP
 
       const view = new EditorView({ state, parent: host });
       viewRef.current = view;
-      lastEmittedRef.current = value;
+      lastEmittedRef.current = value.replace(/\r\n?/g, '\n');
       const initSel = view.state.selection.main;
       const initLine = view.state.doc.lineAt(initSel.head);
       onCursorChangeRef.current?.({
@@ -998,12 +1070,16 @@ const DocCodeMirrorEditor = forwardRef<DocCodeMirrorHandle, DocCodeMirrorEditorP
       const view = viewRef.current;
       if (!view) return;
       const cur = view.state.doc.toString();
-      if (value !== lastEmittedRef.current || cur !== value) {
-        lastEmittedRef.current = value;
-        if (cur !== value) {
+      const normalizedValue = value.replace(/\r\n?/g, '\n');
+      if (normalizedValue !== lastEmittedRef.current || cur !== normalizedValue) {
+        lastEmittedRef.current = normalizedValue;
+        if (cur !== normalizedValue) {
           view.dispatch({
-            changes: { from: 0, to: cur.length, insert: value },
-            annotations: Transaction.addToHistory.of(false),
+            changes: { from: 0, to: cur.length, insert: normalizedValue },
+            annotations: [
+              Transaction.addToHistory.of(false),
+              externalSyncAnnotation.of(true),
+            ],
           });
         }
       }
@@ -1056,17 +1132,18 @@ const DocCodeMirrorEditor = forwardRef<DocCodeMirrorHandle, DocCodeMirrorEditorP
 
           void (async () => {
             const snippets: string[] = [];
+            let lastExternal = false;
             for (const localPath of imagePaths) {
               try {
-                const meta = await storageApi.importAttachmentFile(localPath);
-                const relMdPath = computeAttachmentRelPath(docRelPathRef.current, meta.relPath);
-                const dataUrl = await storageApi.readAttachmentDataUrl(meta.relPath);
-                if (dataUrl) {
-                  onImageStoredRef.current?.(relMdPath, dataUrl);
+                const saved = await storageApi.importDocImagePath(docRelPathRef.current, localPath);
+                lastExternal = saved.isExternal;
+                if (saved.dataUrl) {
+                  onImageStoredRef.current?.(saved.relMdPath, saved.dataUrl);
                 }
-                const alt = meta.name || 'image';
-                const formattedPath = /\s/.test(relMdPath) ? `<${relMdPath}>` : relMdPath;
-                snippets.push(`![${alt}](${formattedPath})`);
+                const formattedPath = /\s/.test(saved.relMdPath)
+                  ? `<${saved.relMdPath}>`
+                  : saved.relMdPath;
+                snippets.push(`![${saved.alt}](${formattedPath})`);
               } catch (err) {
                 pushToast(err instanceof Error ? err.message : String(err), 'err');
               }
@@ -1082,7 +1159,13 @@ const DocCodeMirrorEditor = forwardRef<DocCodeMirrorHandle, DocCodeMirrorEditorP
               selection: { anchor: from + insertText.length },
             });
             view.focus();
-            pushToast(zh ? '图片已拖入并归档至工作区附件' : 'Image(s) archived into attachments', 'ok');
+            let toastMsg = zh ? '图片已拖入并归档至工作区附件' : 'Image(s) archived into attachments';
+            if (lastExternal) {
+              toastMsg = zh
+                ? '图片已复制至文档同名 .assets 文件夹'
+                : 'Image(s) copied to document .assets folder';
+            }
+            pushToast(toastMsg, 'ok');
           })();
         },
       });
@@ -1270,12 +1353,12 @@ const DocCodeMirrorEditor = forwardRef<DocCodeMirrorHandle, DocCodeMirrorEditorP
         const snippets: string[] = [];
         for (const p of paths) {
           try {
-            const meta = await storageApi.importAttachmentFile(p);
-            const relMdPath = computeAttachmentRelPath(docRelPathRef.current, meta.relPath);
-            const dataUrl = await storageApi.readAttachmentDataUrl(meta.relPath);
-            if (dataUrl) onImageStoredRef.current?.(relMdPath, dataUrl);
-            const formattedPath = /\s/.test(relMdPath) ? `<${relMdPath}>` : relMdPath;
-            snippets.push(`![${meta.name || 'image'}](${formattedPath})`);
+            const saved = await storageApi.importDocImagePath(docRelPathRef.current, p);
+            if (saved.dataUrl) onImageStoredRef.current?.(saved.relMdPath, saved.dataUrl);
+            const formattedPath = /\s/.test(saved.relMdPath)
+              ? `<${saved.relMdPath}>`
+              : saved.relMdPath;
+            snippets.push(`![${saved.alt}](${formattedPath})`);
           } catch (err) {
             pushToast(err instanceof Error ? err.message : String(err), 'err');
           }

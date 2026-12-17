@@ -62,13 +62,13 @@ import {
   X,
 } from 'lucide-react';
 import {
-  computeAttachmentRelPath,
   getBaseName,
   listCustomTemplateEntries,
   renderDocTemplateVariables,
   stripMdExtension,
   type DocEntry,
 } from '@/domain/docs';
+import { extractPastedLocalImagePath } from '@/domain/docRoots';
 import {
   hasRichHtmlFormatting,
   htmlToMarkdown,
@@ -218,7 +218,7 @@ interface DocMarkdownEditorProps {
   imageDataMap: Record<string, string>;
   onChange: (markdown: string, sourceDocRelPath?: string) => void;
   onDirty?: () => void;
-  onManualSave?: (latestMarkdown: string) => void;
+  onManualSave?: (latestMarkdown?: string) => void;
   onImageStored?: (mdSrc: string, dataUrl: string) => void;
   onPastedPlainText?: (plainText: string) => void;
   /** 点击站内相对 `.md` 文档链接或 `#章节锚点` 时的应用内跳转回调 */
@@ -749,7 +749,7 @@ export function DocMarkdownEditor({
     ed: NonNullable<ReturnType<typeof useEditor>>,
     showToast = true,
   ) => {
-    const md = serializeNow(ed);
+    const md = readCurrentMarkdown(ed);
     const copiedMsg = getDict(useWorkbenchStore.getState().config.lang).kbCopiedMd;
     const fallbackCopy = () => {
       const ta = document.createElement('textarea');
@@ -1222,6 +1222,21 @@ export function DocMarkdownEditor({
     });
   };
 
+  /** 纯只读获取当前文档的 Markdown 文本，绝不触发 onChange 或标脏，供复制等只读场景使用 */
+  const readCurrentMarkdown = (ed: NonNullable<ReturnType<typeof useEditor>>): string => {
+    if (!hasPendingUserEditRef.current && serializeTimerRef.current === null) {
+      return lastEmittedRef.current;
+    }
+    if (ed.isEmpty) {
+      return '';
+    }
+    return tiptapJsonToMarkdown(ed.getJSON() as Parameters<typeof tiptapJsonToMarkdown>[0], {
+      alignTables: true,
+      trailingNewline: true,
+    });
+  };
+
+  /** 立刻将已发生的用户编辑序列化并同步给父级，仅应在存在真实编辑改动时调用 */
   const serializeNow = (ed: NonNullable<ReturnType<typeof useEditor>>): string => {
     if (serializeTimerRef.current) {
       clearTimeout(serializeTimerRef.current);
@@ -1258,8 +1273,13 @@ export function DocMarkdownEditor({
         return {
           'Mod-s': () => {
             const ed = editorRef.current;
-            const latest = ed ? serializeNow(ed) : lastEmittedRef.current;
-            onManualSaveRef.current?.(latest);
+            // 仅在存在尚未序列化的真实用户编辑时才立即重序列化；未修改文档按 Cmd/Ctrl+S 绝不触盘
+            if (ed && (hasPendingUserEditRef.current || serializeTimerRef.current !== null)) {
+              const latest = serializeNow(ed);
+              onManualSaveRef.current?.(latest);
+            } else {
+              onManualSaveRef.current?.();
+            }
             return true;
           },
         };
@@ -1336,22 +1356,29 @@ export function DocMarkdownEditor({
 
     if (isTauriRuntime()) {
       try {
-        const meta = await storageApi.saveAttachmentBytes(
-          file.name || `image-${Date.now()}.png`,
+        const saved = await storageApi.saveDocImageBytes(
+          docRelPathRef.current,
+          file.name || '',
           file.type || 'image/png',
           bytes,
+          dataUrl,
         );
-        const relImgPath = computeAttachmentRelPath(docRelPathRef.current, meta.relPath);
-        onImageStoredRef.current?.(relImgPath, dataUrl);
+        onImageStoredRef.current?.(saved.relMdPath, saved.dataUrl);
         editorRef.current
           ?.chain()
           .focus()
           .insertContent({
             type: 'image',
-            attrs: { src: dataUrl, mdSrc: relImgPath, alt: file.name || 'image' },
+            attrs: { src: saved.dataUrl, mdSrc: saved.relMdPath, alt: saved.alt },
           })
           .run();
-        pushToast(t.attAdded, 'ok');
+        let savedToastMsg: string = t.attAdded;
+        if (saved.isExternal) {
+          savedToastMsg = zh
+            ? '图片已保存至文档同名 .assets 文件夹'
+            : 'Image saved to document .assets folder';
+        }
+        pushToast(savedToastMsg, 'ok');
       } catch (err) {
         pushToast(err instanceof Error ? err.message : String(err), 'err');
       }
@@ -1407,8 +1434,13 @@ export function DocMarkdownEditor({
       scheduleToolbarRefresh();
     },
     onUpdate: ({ editor: ed, transaction }) => {
-      // 隐藏保活期间及内部低优先级属性回填（语言包重着色、图片 Data URL 回填）不对外写盘亦不标脏文档
-      if (!isVisibleRef.current || transaction.getMeta('anchorLangRefresh')) {
+      // 隐藏保活期间、未改文档内容、内部属性回填（语言包重着色、图片 Data URL 回填）以及不入撤销栈的自动修补事务（如 prosemirror-tables 的 fixTables）均不标脏也不写盘
+      if (
+        !isVisibleRef.current ||
+        !transaction.docChanged ||
+        Boolean(transaction.getMeta('anchorLangRefresh')) ||
+        transaction.getMeta('addToHistory') === false
+      ) {
         return;
       }
       hasPendingUserEditRef.current = true;
@@ -1948,6 +1980,49 @@ export function DocMarkdownEditor({
           }
 
           if (plain) {
+            // 桌面端非代码块内粘贴单行本机图片绝对路径或 file:// 路径时，自动复制归档并插入图片
+            if (isTauriRuntime() && ed && !ed.isActive('codeBlock')) {
+              const pastedImgPath = extractPastedLocalImagePath(plain);
+              if (pastedImgPath) {
+                event.preventDefault();
+                if (replacingAll) clearDocFast(ed);
+                void (async () => {
+                  try {
+                    const saved = await storageApi.importDocImagePath(
+                      docRelPathRef.current,
+                      pastedImgPath,
+                    );
+                    if (saved.dataUrl) {
+                      onImageStoredRef.current?.(saved.relMdPath, saved.dataUrl);
+                    }
+                    const latestEd = editorRef.current;
+                    if (!latestEd || latestEd.isDestroyed) return;
+                    latestEd
+                      .chain()
+                      .focus()
+                      .insertContent({
+                        type: 'image',
+                        attrs: {
+                          src: saved.dataUrl || saved.relMdPath,
+                          mdSrc: saved.relMdPath,
+                          alt: saved.alt,
+                        },
+                      })
+                      .run();
+                    let okMsg = zh ? '图片已归档至工作区附件' : 'Image archived into attachments';
+                    if (saved.isExternal) {
+                      okMsg = zh
+                        ? '图片已复制至文档同名 .assets 文件夹'
+                        : 'Image copied to document .assets folder';
+                    }
+                    pushToast(okMsg, 'ok');
+                  } catch (err) {
+                    pushToast(err instanceof Error ? err.message : String(err), 'err');
+                  }
+                })();
+                return true;
+              }
+            }
             if (plain.includes('](')) {
               if (pasteTimerRef.current) clearTimeout(pasteTimerRef.current);
               pasteTimerRef.current = setTimeout(() => {
@@ -2178,7 +2253,7 @@ export function DocMarkdownEditor({
       const dom = ed.view.dom;
       if (document.activeElement !== dom && !dom.contains(document.activeElement)) return;
       e.preventDefault();
-      const md = serializeNow(ed);
+      const md = readCurrentMarkdown(ed);
       e.clipboardData?.setData('text/plain', md);
       e.clipboardData?.setData('text/html', ed.getHTML());
       pushToast(getDict(useWorkbenchStore.getState().config.lang).kbCopiedMd, 'ok');
@@ -2191,7 +2266,7 @@ export function DocMarkdownEditor({
       const dom = ed.view.dom;
       if (document.activeElement !== dom && !dom.contains(document.activeElement)) return;
       e.preventDefault();
-      const md = serializeNow(ed);
+      const md = readCurrentMarkdown(ed);
       e.clipboardData?.setData('text/plain', md);
       e.clipboardData?.setData('text/html', ed.getHTML());
       clearDocFast(ed);
@@ -2408,19 +2483,23 @@ export function DocMarkdownEditor({
         if (imagePaths.length === 0) return;
         void (async () => {
           let inserted = 0;
+          let lastExternal = false;
           for (const localPath of imagePaths) {
             try {
-              const meta = await storageApi.importAttachmentFile(localPath);
-              const dataUrl = await storageApi.readAttachmentDataUrl(meta.relPath);
-              const relImgPath = computeAttachmentRelPath(docRelPathRef.current, meta.relPath);
-              if (dataUrl) {
-                onImageStoredRef.current?.(relImgPath, dataUrl);
+              const saved = await storageApi.importDocImagePath(docRelPathRef.current, localPath);
+              lastExternal = saved.isExternal;
+              if (saved.dataUrl) {
+                onImageStoredRef.current?.(saved.relMdPath, saved.dataUrl);
               }
               ed.chain()
                 .focus()
                 .insertContent({
                   type: 'image',
-                  attrs: { src: dataUrl || relImgPath, mdSrc: relImgPath, alt: meta.name },
+                  attrs: {
+                    src: saved.dataUrl || saved.relMdPath,
+                    mdSrc: saved.relMdPath,
+                    alt: saved.alt,
+                  },
                 })
                 .run();
               inserted += 1;
@@ -2429,7 +2508,13 @@ export function DocMarkdownEditor({
             }
           }
           if (inserted > 0) {
-            pushToast(zh ? '图片已拖入并归档至工作区附件' : 'Image(s) archived into attachments', 'ok');
+            let toastMsg = zh ? '图片已拖入并归档至工作区附件' : 'Image(s) archived into attachments';
+            if (lastExternal) {
+              toastMsg = zh
+                ? '图片已复制至文档同名 .assets 文件夹'
+                : 'Image(s) copied to document .assets folder';
+            }
+            pushToast(toastMsg, 'ok');
           }
         })();
       },
@@ -2987,7 +3072,7 @@ export function DocMarkdownEditor({
     const isRelativeOrAnchor =
       trimmedHref.startsWith('//') ||
       /^(\#|\.\.?\/)/.test(trimmedHref) ||
-      /\.(?:md|pdf)(#.*)?$/i.test(trimmedHref);
+      /\.(?:md|markdown|pdf)(#.*)?$/i.test(trimmedHref);
     if (!hasExplicitScheme && !isRelativeOrAnchor) {
       candidate = `https://${trimmedHref}`;
     }
@@ -3101,16 +3186,18 @@ export function DocMarkdownEditor({
       const paths = await storageApi.pickAttachmentFiles(true);
       for (const p of paths) {
         try {
-          const meta = await storageApi.importAttachmentFile(p);
-          const dataUrl = await storageApi.readAttachmentDataUrl(meta.relPath);
-          const relImgPath = computeAttachmentRelPath(docRelPath, meta.relPath);
-          onImageStored?.(relImgPath, dataUrl);
+          const saved = await storageApi.importDocImagePath(docRelPath, p);
+          onImageStored?.(saved.relMdPath, saved.dataUrl);
           editor
             ?.chain()
             .focus()
             .insertContent({
               type: 'image',
-              attrs: { src: dataUrl, mdSrc: relImgPath, alt: meta.name },
+              attrs: {
+                src: saved.dataUrl || saved.relMdPath,
+                mdSrc: saved.relMdPath,
+                alt: saved.alt,
+              },
             })
             .run();
         } catch (err) {
@@ -4696,7 +4783,7 @@ export function DocMarkdownEditor({
             onCopyPlainText: () => {
               const md =
                 virtualAllSelectedRef.current || editor.state.selection.empty
-                  ? serializeNow(editor)
+                  ? readCurrentMarkdown(editor)
                   : tiptapJsonToMarkdown(
                       {
                         type: 'doc',
@@ -4715,7 +4802,7 @@ export function DocMarkdownEditor({
             onCopyRichText: () => {
               const md =
                 virtualAllSelectedRef.current || editor.state.selection.empty
-                  ? serializeNow(editor)
+                  ? readCurrentMarkdown(editor)
                   : tiptapJsonToMarkdown(
                       {
                         type: 'doc',

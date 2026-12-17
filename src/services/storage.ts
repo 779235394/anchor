@@ -12,7 +12,15 @@ import {
 } from '@/domain/merge';
 import { todayStr } from '@/domain/date';
 import type { DocEntry, DocFileContent, DocSearchHit } from '@/domain/docs';
-import { getBaseName, normalizeDocRelPath } from '@/domain/docs';
+import { computeAttachmentRelPath, getBaseName, normalizeDocRelPath } from '@/domain/docs';
+import {
+  deriveImageAltFromFileName,
+  parseVirtualDocPath,
+  toVirtualDocPath,
+  type DocRootInfo,
+  type PickDocRootResult,
+  type SystemOpenPathResult,
+} from '@/domain/docRoots';
 import { isWebsiteDemoMode } from '@/services/demoMode';
 
 let demoBridgePromise: Promise<typeof import('./demoBridge')> | null = null;
@@ -58,6 +66,40 @@ export interface StoredAttachmentMeta {
   relPath: string;
   mimeType: string;
   size: number;
+}
+
+/** 统一保存/导入文档图片后的返回结果（屏蔽工作区与外部根的存储路径差异） */
+export interface SavedDocImageResult {
+  relMdPath: string;
+  alt: string;
+  dataUrl: string;
+  isExternal: boolean;
+}
+
+/** 解码后端 `read_doc_asset_cmd` 返回的原生二进制帧（`[mimeLen, mimeUtf8..., rawBytes...]`） */
+function decodeDocAssetFrame(buf: ArrayBuffer): { mime: string; bytes: Uint8Array } {
+  const view = new Uint8Array(buf);
+  if (view.byteLength < 2) {
+    throw new Error('图片资源数据损坏');
+  }
+  const mimeLen = view[0];
+  if (1 + mimeLen > view.byteLength) {
+    throw new Error('图片资源头信息损坏');
+  }
+  const mime = new TextDecoder().decode(view.subarray(1, 1 + mimeLen)) || 'image/png';
+  const bytes = view.slice(1 + mimeLen);
+  return { mime, bytes };
+}
+
+/** 将二进制图片字节按分块编码为 Data URL，避免大图 `String.fromCharCode(...bytes)` 栈溢出 */
+function encodeBytesToDataUrl(bytes: Uint8Array, mime: string): string {
+  const chunkSize = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
+    binary += String.fromCharCode(...slice);
+  }
+  return `data:${mime};base64,${btoa(binary)}`;
 }
 
 export interface GitPullResult {
@@ -421,11 +463,97 @@ export const storageApi = {
     return () => {};
   },
 
-  // ================= KNOWLEDGE BASE / MARKDOWN DOCS =================
-  async listDocsTree(): Promise<DocEntry[]> {
+  /** 监听外部挂载根的文件系统热变更事件（携带 `rootId`，仅限桌面端） */
+  async onExternalRootChange(cb: (rootId: string) => void): Promise<UnlistenFn> {
     if (isTauriRuntime()) {
-      return invoke<DocEntry[]>('list_docs_tree_cmd');
+      return listen<string>('docs://external-root-change', (event) => {
+        if (typeof event.payload === 'string' && event.payload) {
+          cb(event.payload);
+        }
+      });
     }
+    return () => {};
+  },
+
+  /** 监听外部挂载文件夹因体积过大触发目录树条目上限截断的通知 */
+  async onExternalRootTruncated(cb: (rootId: string) => void): Promise<UnlistenFn> {
+    if (isTauriRuntime()) {
+      return listen<string>('docs://external-root-truncated', (event) => {
+        if (typeof event.payload === 'string' && event.payload) {
+          cb(event.payload);
+        }
+      });
+    }
+    return () => {};
+  },
+
+  /** 监听运行期系统级打开事件（macOS 打开方式/程序坞拖入、Windows 单实例参数转发） */
+  async onAppOpenPaths(cb: (results: SystemOpenPathResult[]) => void): Promise<UnlistenFn> {
+    if (isTauriRuntime()) {
+      return listen<SystemOpenPathResult[]>('app://open-paths', (event) => {
+        if (Array.isArray(event.payload) && event.payload.length > 0) {
+          cb(event.payload);
+        }
+      });
+    }
+    return () => {};
+  },
+
+  /** 列出全部已挂载外部根及其当前可用状态 */
+  async listDocRoots(): Promise<DocRootInfo[]> {
+    if (isTauriRuntime()) {
+      return invoke<DocRootInfo[]>('list_doc_roots_cmd');
+    }
+    return [];
+  },
+
+  /** 打开原生选择框挂载外部文件夹 / 单个 Markdown 文件，或重新定位不可用根 */
+  async pickDocRoot(
+    kind: 'folder' | 'file',
+    relocateId?: string,
+  ): Promise<PickDocRootResult | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke<PickDocRootResult | null>('pick_doc_root_cmd', {
+      kind,
+      relocateId,
+    });
+  },
+
+  /** 从侧栏卸载外部根（不删除用户磁盘文件，同步清理监听、搜索索引与本机历史桶） */
+  async unmountDocRoot(id: string): Promise<boolean> {
+    if (!isTauriRuntime()) return false;
+    return invoke<boolean>('unmount_doc_root_cmd', { id });
+  },
+
+  /** 将已挂载的单文件根升级挂载为其所在父文件夹 */
+  async mountDocRootParent(id: string): Promise<PickDocRootResult> {
+    if (!isTauriRuntime()) {
+      throw new Error('仅桌面端支持挂载本地文件夹');
+    }
+    return invoke<PickDocRootResult>('mount_doc_root_parent_cmd', { id });
+  },
+
+  /** 前端就绪后领取冷启动阶段系统传入的待打开路径结果 */
+  async takePendingOpenPaths(): Promise<SystemOpenPathResult[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke<SystemOpenPathResult[]>('take_pending_open_paths_cmd');
+  },
+
+  // ================= KNOWLEDGE BASE / MARKDOWN DOCS =================
+  /** 列出工作区或指定外部根的目录树（外部根结果自动附加 `.ext/<rootId>/` 虚拟前缀） */
+  async listDocsTree(rootId?: string | null): Promise<DocEntry[]> {
+    if (isTauriRuntime()) {
+      const entries = await invoke<DocEntry[]>(
+        'list_docs_tree_cmd',
+        rootId ? { rootId } : {},
+      );
+      if (!rootId) return entries;
+      return entries.map((e) => ({
+        ...e,
+        relPath: toVirtualDocPath(rootId, e.relPath),
+      }));
+    }
+    if (rootId) return [];
     if (isWebsiteDemoMode()) {
       const demo = await loadDemoBridge();
       return demo.demoDocsList(DEFAULT_WEB_CONFIG);
@@ -433,108 +561,191 @@ export const storageApi = {
     return browserDocsList();
   },
 
-  async readDocFile(relPath: string): Promise<DocFileContent> {
+  async readDocFile(virtualPath: string): Promise<DocFileContent> {
     if (isTauriRuntime()) {
-      return invoke<DocFileContent>('read_doc_file_cmd', { relPath });
+      const parsed = parseVirtualDocPath(virtualPath);
+      const res = await invoke<DocFileContent>('read_doc_file_cmd', {
+        relPath: parsed.relPath,
+        ...(parsed.rootId ? { rootId: parsed.rootId } : {}),
+      });
+      return {
+        ...res,
+        relPath: toVirtualDocPath(parsed.rootId, res.relPath),
+      };
     }
     if (isWebsiteDemoMode()) {
       const demo = await loadDemoBridge();
-      return demo.demoDocsRead(relPath, DEFAULT_WEB_CONFIG);
+      return demo.demoDocsRead(virtualPath, DEFAULT_WEB_CONFIG);
     }
-    return browserDocsRead(relPath);
+    return browserDocsRead(virtualPath);
   },
 
-  /** 按需读取知识库内 PDF 文件二进制字节流（仅桌面端可用） */
-  async readDocPdfBytes(relPath: string): Promise<Uint8Array> {
+  /** 按需读取知识库内 PDF 文件二进制字节流（仅桌面端可用，支持工作区与外部根） */
+  async readDocPdfBytes(virtualPath: string): Promise<Uint8Array> {
     if (!isTauriRuntime()) {
       throw new Error('PDF 预览仅支持桌面端本地知识库');
     }
-    const buf = await invoke<ArrayBuffer>('read_doc_pdf_bytes_cmd', { relPath });
+    const parsed = parseVirtualDocPath(virtualPath);
+    const buf = await invoke<ArrayBuffer>('read_doc_pdf_bytes_cmd', {
+      relPath: parsed.relPath,
+      ...(parsed.rootId ? { rootId: parsed.rootId } : {}),
+    });
     return new Uint8Array(buf);
   },
 
   /** 写入单篇知识库文档（可选 `forceSnapshot` 强制保留受保护历史快照，跳过 30 秒微小改动合并） */
   async writeDocFile(
-    relPath: string,
+    virtualPath: string,
     content: string,
     options?: { forceSnapshot?: boolean },
   ): Promise<DocFileContent> {
     if (isTauriRuntime()) {
-      return invoke<DocFileContent>('write_doc_file_cmd', {
-        relPath,
+      const parsed = parseVirtualDocPath(virtualPath);
+      const saved = await invoke<DocFileContent>('write_doc_file_cmd', {
+        relPath: parsed.relPath,
         content,
         forceSnapshot: options?.forceSnapshot,
+        ...(parsed.rootId ? { rootId: parsed.rootId } : {}),
       });
+      return {
+        ...saved,
+        relPath: toVirtualDocPath(parsed.rootId, saved.relPath),
+      };
     }
     if (isWebsiteDemoMode()) {
       const demo = await loadDemoBridge();
-      return demo.demoDocsWrite(relPath, content, DEFAULT_WEB_CONFIG);
+      return demo.demoDocsWrite(virtualPath, content, DEFAULT_WEB_CONFIG);
     }
-    return browserDocsWrite(relPath, content);
+    return browserDocsWrite(virtualPath, content);
   },
 
-  async createDocFolder(relPath: string): Promise<DocEntry> {
+  async createDocFolder(virtualPath: string): Promise<DocEntry> {
     if (isTauriRuntime()) {
-      return invoke<DocEntry>('create_doc_folder_cmd', { relPath });
+      const parsed = parseVirtualDocPath(virtualPath);
+      const entry = await invoke<DocEntry>('create_doc_folder_cmd', {
+        relPath: parsed.relPath,
+        ...(parsed.rootId ? { rootId: parsed.rootId } : {}),
+      });
+      return {
+        ...entry,
+        relPath: toVirtualDocPath(parsed.rootId, entry.relPath),
+      };
     }
     if (isWebsiteDemoMode()) {
       const demo = await loadDemoBridge();
-      return demo.demoDocsCreateFolder(relPath, DEFAULT_WEB_CONFIG);
+      return demo.demoDocsCreateFolder(virtualPath, DEFAULT_WEB_CONFIG);
     }
-    return browserDocsCreateFolder(relPath);
+    return browserDocsCreateFolder(virtualPath);
   },
 
-  async renameDocEntry(oldRelPath: string, newRelPath: string): Promise<string> {
+  async renameDocEntry(
+    oldVirtualPath: string,
+    newVirtualPath: string,
+    options?: { moveAssets?: boolean },
+  ): Promise<string> {
     if (isTauriRuntime()) {
-      return invoke<string>('rename_doc_entry_cmd', { oldRelPath, newRelPath });
+      const oldParsed = parseVirtualDocPath(oldVirtualPath);
+      const newParsed = parseVirtualDocPath(newVirtualPath);
+      if (oldParsed.rootId !== newParsed.rootId) {
+        throw new Error('不同文件夹之间暂不支持移动');
+      }
+      const renamed = await invoke<string>('rename_doc_entry_cmd', {
+        oldRelPath: oldParsed.relPath,
+        newRelPath: newParsed.relPath,
+        ...(oldParsed.rootId ? { rootId: oldParsed.rootId } : {}),
+        ...(options?.moveAssets !== undefined ? { moveAssets: options.moveAssets } : {}),
+      });
+      return toVirtualDocPath(oldParsed.rootId, renamed);
     }
-    return browserDocsRename(oldRelPath, newRelPath);
+    return browserDocsRename(oldVirtualPath, newVirtualPath);
   },
 
-  async deleteDocEntry(relPath: string): Promise<void> {
+  async deleteDocEntry(virtualPath: string): Promise<void> {
     if (isTauriRuntime()) {
-      await invoke('delete_doc_entry_cmd', { relPath });
+      const parsed = parseVirtualDocPath(virtualPath);
+      await invoke('delete_doc_entry_cmd', {
+        relPath: parsed.relPath,
+        ...(parsed.rootId ? { rootId: parsed.rootId } : {}),
+      });
       return;
     }
-    browserDocsDelete(relPath);
+    browserDocsDelete(virtualPath);
   },
 
-  async importMdFiles(targetDirRelPath: string): Promise<DocEntry[]> {
+  async importMdFiles(targetDirVirtualPath: string): Promise<DocEntry[]> {
     if (isTauriRuntime()) {
-      return invoke<DocEntry[]>('import_md_files_cmd', { targetDirRelPath });
+      const parsed = parseVirtualDocPath(targetDirVirtualPath);
+      const entries = await invoke<DocEntry[]>('import_md_files_cmd', {
+        targetDirRelPath: parsed.relPath,
+        ...(parsed.rootId ? { rootId: parsed.rootId } : {}),
+      });
+      if (!parsed.rootId) return entries;
+      return entries.map((e) => ({
+        ...e,
+        relPath: toVirtualDocPath(parsed.rootId, e.relPath),
+      }));
     }
     return [];
   },
 
-  async importMdFolder(targetDirRelPath: string): Promise<{
+  async importMdFolder(targetDirVirtualPath: string): Promise<{
     rootFolderRelPath: string;
     importedDocs: DocEntry[];
     skippedCount: number;
   } | null> {
     if (isTauriRuntime()) {
-      return invoke<{
+      const parsed = parseVirtualDocPath(targetDirVirtualPath);
+      const res = await invoke<{
         rootFolderRelPath: string;
         importedDocs: DocEntry[];
         skippedCount: number;
-      } | null>('import_md_folder_cmd', { targetDirRelPath });
+      } | null>('import_md_folder_cmd', {
+        targetDirRelPath: parsed.relPath,
+        ...(parsed.rootId ? { rootId: parsed.rootId } : {}),
+      });
+      if (!res || !parsed.rootId) return res;
+      return {
+        ...res,
+        rootFolderRelPath: res.rootFolderRelPath
+          ? toVirtualDocPath(parsed.rootId, res.rootFolderRelPath)
+          : '',
+        importedDocs: res.importedDocs.map((e) => ({
+          ...e,
+          relPath: toVirtualDocPath(parsed.rootId, e.relPath),
+        })),
+      };
     }
     return null;
   },
 
   async importDocPaths(
     paths: string[],
-    targetDirRelPath: string,
+    targetDirVirtualPath: string,
   ): Promise<{
     importedDocs: DocEntry[];
     importedFolders: string[];
     skippedCount: number;
   }> {
     if (isTauriRuntime()) {
-      return invoke<{
+      const parsed = parseVirtualDocPath(targetDirVirtualPath);
+      const res = await invoke<{
         importedDocs: DocEntry[];
         importedFolders: string[];
         skippedCount: number;
-      }>('import_doc_paths_cmd', { paths, targetDirRelPath });
+      }>('import_doc_paths_cmd', {
+        paths,
+        targetDirRelPath: parsed.relPath,
+        ...(parsed.rootId ? { rootId: parsed.rootId } : {}),
+      });
+      if (!parsed.rootId) return res;
+      return {
+        ...res,
+        importedDocs: res.importedDocs.map((e) => ({
+          ...e,
+          relPath: toVirtualDocPath(parsed.rootId, e.relPath),
+        })),
+        importedFolders: res.importedFolders.map((f) => toVirtualDocPath(parsed.rootId, f)),
+      };
     }
     return { importedDocs: [], importedFolders: [], skippedCount: paths.length };
   },
@@ -565,16 +776,20 @@ export const storageApi = {
     }
   },
 
-  async exportDocFile(relPath: string): Promise<string | null> {
+  async exportDocFile(virtualPath: string): Promise<string | null> {
     if (isTauriRuntime()) {
-      return invoke<string | null>('export_doc_file_cmd', { relPath });
+      const parsed = parseVirtualDocPath(virtualPath);
+      return invoke<string | null>('export_doc_file_cmd', {
+        relPath: parsed.relPath,
+        ...(parsed.rootId ? { rootId: parsed.rootId } : {}),
+      });
     }
-    const file = browserDocsRead(relPath);
+    const file = browserDocsRead(virtualPath);
     const blob = new Blob([file.content], { type: 'text/markdown;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = getBaseName(relPath) || 'document.md';
+    a.download = getBaseName(virtualPath) || 'document.md';
     document.body.appendChild(a);
     a.click();
     setTimeout(() => {
@@ -637,31 +852,182 @@ export const storageApi = {
 
   /** 列出单篇知识库文档的本机轻量历史快照列表 */
   async listDocHistory(
-    relPath: string,
+    virtualPath: string,
   ): Promise<Array<{ id: string; savedAt: number; byteLen: number; preview: string }>> {
     if (isTauriRuntime()) {
+      const parsed = parseVirtualDocPath(virtualPath);
       return invoke<Array<{ id: string; savedAt: number; byteLen: number; preview: string }>>(
         'list_doc_history_cmd',
-        { relPath },
+        {
+          relPath: parsed.relPath,
+          ...(parsed.rootId ? { rootId: parsed.rootId } : {}),
+        },
       );
     }
     return [];
   },
 
   /** 读取单篇知识库文档指定历史快照正文 */
-  async readDocHistory(relPath: string, snapshotId: string): Promise<string> {
+  async readDocHistory(virtualPath: string, snapshotId: string): Promise<string> {
     if (isTauriRuntime()) {
-      return invoke<string>('read_doc_history_cmd', { relPath, snapshotId });
+      const parsed = parseVirtualDocPath(virtualPath);
+      return invoke<string>('read_doc_history_cmd', {
+        relPath: parsed.relPath,
+        snapshotId,
+        ...(parsed.rootId ? { rootId: parsed.rootId } : {}),
+      });
     }
     return '';
   },
 
-  /** 将文档中的外部 HTTP(S) 图片下载并转存至本地工作区 attachments/ 目录 */
-  async localizeExternalImage(url: string): Promise<StoredAttachmentMeta> {
+  /** 将文档中的外部 HTTP(S) 图片下载并转存至本地（工作区入 `attachments/`，外部根入 `<文档名>.assets/`） */
+  async localizeExternalImage(
+    url: string,
+    targetDocVirtualPath?: string,
+  ): Promise<StoredAttachmentMeta> {
     if (!isTauriRuntime()) {
-      throw new Error('仅桌面客户端支持将外链图片转存至本地工作区');
+      throw new Error('仅桌面客户端支持将外链图片转存至本地');
+    }
+    const parsed = parseVirtualDocPath(targetDocVirtualPath);
+    if (parsed.rootId) {
+      return invoke<StoredAttachmentMeta>('localize_external_image_cmd', {
+        url,
+        rootId: parsed.rootId,
+        docRelPath: parsed.relPath,
+      });
     }
     return invoke<StoredAttachmentMeta>('localize_external_image_cmd', { url });
+  },
+
+  /** 读取外部根文档引用的本地图片二进制字节流与 MIME 类型 */
+  async readDocAssetBytes(
+    docVirtualPath: string,
+    src: string,
+  ): Promise<{ bytes: Uint8Array; mime: string }> {
+    if (!isTauriRuntime()) {
+      throw new Error('仅桌面端支持读取本地图片资源');
+    }
+    const parsed = parseVirtualDocPath(docVirtualPath);
+    if (!parsed.rootId) {
+      throw new Error('工作区图片请通过 readAttachmentDataUrl 读取');
+    }
+    const buf = await invoke<ArrayBuffer>('read_doc_asset_cmd', {
+      rootId: parsed.rootId,
+      docRelPath: parsed.relPath,
+      src,
+    });
+    return decodeDocAssetFrame(buf);
+  },
+
+  /** 读取外部根文档引用的本地图片并转换为 Data URL 供预览与离线导出使用 */
+  async readDocAssetDataUrl(docVirtualPath: string, src: string): Promise<string> {
+    const { bytes, mime } = await this.readDocAssetBytes(docVirtualPath, src);
+    return encodeBytesToDataUrl(bytes, mime);
+  },
+
+  /** 通过原生二进制通道将图片字节写入外部根文档的 `<文档名>.assets/` 目录 */
+  async saveDocAssetBytes(
+    docVirtualPath: string,
+    fileName: string,
+    bytes: Uint8Array,
+  ): Promise<string> {
+    if (!isTauriRuntime()) {
+      throw new Error('仅桌面端支持保存外部文档图片');
+    }
+    const parsed = parseVirtualDocPath(docVirtualPath);
+    if (!parsed.rootId) {
+      throw new Error('工作区图片请通过 saveAttachmentBytes 保存');
+    }
+    return invoke<string>('save_doc_asset_bytes_cmd', bytes, {
+      headers: {
+        'x-root-id': encodeURIComponent(parsed.rootId),
+        'x-doc-rel-path': encodeURIComponent(parsed.relPath),
+        'x-file-name': encodeURIComponent(fileName),
+      },
+    });
+  },
+
+  /** 将本地路径图片复制到外部根文档的 `<文档名>.assets/` 目录并返回相对路径 */
+  async importDocAssetPath(docVirtualPath: string, srcPath: string): Promise<string> {
+    if (!isTauriRuntime()) {
+      throw new Error('仅桌面端支持导入外部文档图片');
+    }
+    const parsed = parseVirtualDocPath(docVirtualPath);
+    if (!parsed.rootId) {
+      throw new Error('工作区图片请通过 importAttachmentFile 导入');
+    }
+    return invoke<string>('import_doc_asset_path_cmd', {
+      rootId: parsed.rootId,
+      docRelPath: parsed.relPath,
+      srcPath,
+    });
+  },
+
+  /** 统一保存文档粘贴/拖入的图片字节流（工作区入 `attachments/`，外部根按 Typora 规则入 `<文档名>.assets/`） */
+  async saveDocImageBytes(
+    docVirtualPath: string,
+    fileName: string,
+    mimeType: string,
+    bytes: Uint8Array,
+    previewDataUrl?: string,
+  ): Promise<SavedDocImageResult> {
+    const parsed = parseVirtualDocPath(docVirtualPath);
+    if (parsed.rootId) {
+      const relMdPath = await this.saveDocAssetBytes(docVirtualPath, fileName, bytes);
+      const savedName = relMdPath.split('/').pop() ?? fileName;
+      const dataUrl = previewDataUrl || encodeBytesToDataUrl(bytes, mimeType || 'image/png');
+      return {
+        relMdPath,
+        alt: deriveImageAltFromFileName(savedName) || 'image',
+        dataUrl,
+        isExternal: true,
+      };
+    }
+    const meta = await this.saveAttachmentBytes(
+      fileName || `image-${Date.now()}.png`,
+      mimeType || 'image/png',
+      bytes,
+    );
+    const relMdPath = computeAttachmentRelPath(parsed.relPath, meta.relPath);
+    return {
+      relMdPath,
+      alt: fileName || 'image',
+      dataUrl: previewDataUrl || encodeBytesToDataUrl(bytes, mimeType || 'image/png'),
+      isExternal: false,
+    };
+  },
+
+  /** 统一导入本地图片路径至当前文档所属资源目录（工作区入 `attachments/`，外部根入 `<文档名>.assets/`） */
+  async importDocImagePath(
+    docVirtualPath: string,
+    localPath: string,
+  ): Promise<SavedDocImageResult> {
+    const parsed = parseVirtualDocPath(docVirtualPath);
+    if (parsed.rootId) {
+      const relMdPath = await this.importDocAssetPath(docVirtualPath, localPath);
+      const savedName = relMdPath.split('/').pop() ?? '';
+      let dataUrl = '';
+      try {
+        dataUrl = await this.readDocAssetDataUrl(docVirtualPath, relMdPath);
+      } catch {
+        dataUrl = '';
+      }
+      return {
+        relMdPath,
+        alt: deriveImageAltFromFileName(savedName) || 'image',
+        dataUrl,
+        isExternal: true,
+      };
+    }
+    const meta = await this.importAttachmentFile(localPath);
+    const dataUrl = await this.readAttachmentDataUrl(meta.relPath);
+    const relMdPath = computeAttachmentRelPath(parsed.relPath, meta.relPath);
+    return {
+      relMdPath,
+      alt: meta.name || 'image',
+      dataUrl,
+      isExternal: false,
+    };
   },
 
   /** 调用系统原生离线 OCR 引擎提取任意图片二进制中的文字 */
@@ -680,17 +1046,31 @@ export const storageApi = {
     return invoke<string>('ocr_external_image_url_cmd', { url });
   },
 
-  async revealDocEntry(relPath: string): Promise<void> {
+  async revealDocEntry(virtualPath: string): Promise<void> {
     if (isTauriRuntime()) {
-      await invoke('reveal_doc_entry_cmd', { relPath });
+      const parsed = parseVirtualDocPath(virtualPath);
+      await invoke('reveal_doc_entry_cmd', {
+        relPath: parsed.relPath,
+        ...(parsed.rootId ? { rootId: parsed.rootId } : {}),
+      });
     }
   },
 
-  async searchDocs(query: string): Promise<DocSearchHit[]> {
+  /** 检索工作区或指定外部根的增量内存全文索引 */
+  async searchDocs(query: string, rootId?: string | null): Promise<DocSearchHit[]> {
     if (!query.trim()) return [];
     if (isTauriRuntime()) {
-      return invoke<DocSearchHit[]>('search_docs_cmd', { query });
+      const hits = await invoke<DocSearchHit[]>('search_docs_cmd', {
+        query,
+        ...(rootId ? { rootId } : {}),
+      });
+      if (!rootId) return hits;
+      return hits.map((h) => ({
+        ...h,
+        relPath: toVirtualDocPath(rootId, h.relPath),
+      }));
     }
+    if (rootId) return [];
     if (isWebsiteDemoMode()) {
       const demo = await loadDemoBridge();
       return demo.demoDocsSearch(query, DEFAULT_WEB_CONFIG);

@@ -636,22 +636,22 @@ export function MobileKnowledgeTab({
     let title: string;
     let body: string;
     if (isDir) {
-      title = zh ? `删除文件夹「${baseName}」？` : `Delete folder "${baseName}"?`;
+      title = zh ? `将文件夹「${baseName}」移至回收站？` : `Move folder "${baseName}" to Trash?`;
       body = zh
-        ? '该文件夹及其内部全部文档将被永久删除，此操作不可撤销。'
-        : 'This folder and all documents inside it will be permanently deleted.';
+        ? '该文件夹及其内部文档将被移到电脑的废纸篓 / 回收站，可随时从电脑还原。'
+        : 'This folder and its documents will be moved to your computer Trash / Recycle Bin.';
     } else {
       title = zh
-        ? `删除文档「${stripMdExtension(baseName)}」？`
-        : `Delete document "${stripMdExtension(baseName)}"?`;
+        ? `将文档「${stripMdExtension(baseName)}」移至回收站？`
+        : `Move "${stripMdExtension(baseName)}" to Trash?`;
       body = zh
-        ? '该文档将被永久删除，此操作不可撤销。'
-        : 'This document will be permanently deleted.';
+        ? '该文档将被移到电脑的废纸篓 / 回收站，可随时从电脑还原。'
+        : 'This document will be moved to your computer Trash / Recycle Bin.';
     }
     const ok = await requestConfirm({
       title,
       body,
-      confirmLabel: zh ? '删除' : 'Delete',
+      confirmLabel: zh ? '移至回收站' : 'Move to Trash',
       danger: true,
     });
     if (!ok) return;

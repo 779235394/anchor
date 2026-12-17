@@ -10,7 +10,8 @@ import {
   Search,
   StickyNote,
 } from 'lucide-react';
-import { stripMdExtension, type DocSearchHit } from '@/domain/docs';
+import { stripDocExtension, type DocSearchHit } from '@/domain/docs';
+import { buildRootDisplayNameMap, parseVirtualDocPath } from '@/domain/docRoots';
 import { searchWorkspace, type SearchHit } from '@/domain/search';
 import { getDict } from '@/i18n';
 import { isTauriRuntime, storageApi } from '@/services/storage';
@@ -25,12 +26,15 @@ type PaletteHit = SearchHit | {
   title: string;
   subtitle: string;
   matchedAttachment?: string;
+  /** 外部挂载根文档展示的所属根名称徽标 */
+  rootBadge?: string;
 };
 
 export function CommandPalette() {
   const {
     lang,
     data,
+    docRoots,
     commandPaletteOpen,
     setCommandPaletteOpen,
     setView,
@@ -41,6 +45,7 @@ export function CommandPalette() {
     useShallow((s) => ({
       lang: s.config.lang,
       data: s.data,
+      docRoots: s.docRoots,
       commandPaletteOpen: s.commandPaletteOpen,
       setCommandPaletteOpen: s.setCommandPaletteOpen,
       setView: s.setView,
@@ -50,6 +55,7 @@ export function CommandPalette() {
     })),
   );
   const t = getDict(lang);
+  const rootDisplayNames = useMemo(() => buildRootDisplayNameMap(docRoots), [docRoots]);
 
   const [query, setQuery] = useState('');
   const [cursor, setCursor] = useState(0);
@@ -72,10 +78,25 @@ export function CommandPalette() {
     }
     let cancelled = false;
     const timer = setTimeout(() => {
-      void storageApi
-        .searchDocs(trimmed)
-        .then((res) => {
-          if (!cancelled) setDocHitsState({ query: trimmed, items: res });
+      const availableRoots = docRoots.filter((r) => r.available);
+      const tasks: Array<Promise<DocSearchHit[]>> = [
+        storageApi.searchDocs(trimmed).catch(() => []),
+        ...availableRoots.map((root) => storageApi.searchDocs(trimmed, root.id).catch(() => [])),
+      ];
+      void Promise.all(tasks)
+        .then((groups) => {
+          if (cancelled) return;
+          const seen = new Set<string>();
+          const merged: DocSearchHit[] = [];
+          for (const list of groups) {
+            for (const item of list) {
+              if (seen.has(item.relPath)) continue;
+              seen.add(item.relPath);
+              merged.push(item);
+            }
+          }
+          merged.sort((a, b) => (b.score ?? 0) - (a.score ?? 0) || b.updatedAt - a.updatedAt);
+          setDocHitsState({ query: trimmed, items: merged });
         })
         .catch(() => {
           if (!cancelled) setDocHitsState({ query: trimmed, items: [] });
@@ -85,23 +106,29 @@ export function CommandPalette() {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [commandPaletteOpen, query]);
+  }, [commandPaletteOpen, docRoots, query]);
 
   const hits = useMemo<PaletteHit[]>(() => {
     const trimmed = query.trim();
     if (!trimmed) return [];
     const wsHits: PaletteHit[] = searchWorkspace(data, trimmed, 20, lang);
     const activeDocHits = docHitsState.query === trimmed ? docHitsState.items : [];
-    const kbHits: PaletteHit[] = activeDocHits.slice(0, 8).map((d) => ({
-      id: `doc:${d.relPath}`,
-      kind: 'doc',
-      view: 'knowledge',
-      entityId: d.relPath,
-      title: stripMdExtension(d.name),
-      subtitle: [d.relPath, d.snippet].filter(Boolean).join(' · '),
-    }));
-    return [...wsHits, ...kbHits].slice(0, 28);
-  }, [data, query, lang, docHitsState]);
+    const kbHits: PaletteHit[] = activeDocHits.slice(0, 12).map((d) => {
+      const parsed = parseVirtualDocPath(d.relPath);
+      const rootBadge = parsed.rootId ? (rootDisplayNames[parsed.rootId] ?? parsed.rootId) : undefined;
+      const displayRel = parsed.rootId ? parsed.relPath : d.relPath;
+      return {
+        id: `doc:${d.relPath}`,
+        kind: 'doc',
+        view: 'knowledge',
+        entityId: d.relPath,
+        title: stripDocExtension(d.name),
+        subtitle: [displayRel, d.snippet].filter(Boolean).join(' · '),
+        rootBadge,
+      };
+    });
+    return [...wsHits, ...kbHits].slice(0, 32);
+  }, [data, query, lang, docHitsState, rootDisplayNames]);
 
   useEffect(() => {
     if (commandPaletteOpen) {
@@ -305,13 +332,14 @@ export function CommandPalette() {
                       )}
                     </div>
                     <span
-                      className="text-[11px] font-medium px-2 py-0.5 rounded-full shrink-0 ap-din"
+                      className="text-[11px] font-medium px-2 py-0.5 rounded-full shrink-0 max-w-[140px] truncate ap-din"
                       style={{
                         background: active ? 'var(--bg-card)' : 'var(--bg-subtle)',
                         color: 'var(--text-3)',
                       }}
+                      title={hit.kind === 'doc' && hit.rootBadge ? hit.rootBadge : kindLabel(hit.kind)}
                     >
-                      {kindLabel(hit.kind)}
+                      {hit.kind === 'doc' && hit.rootBadge ? hit.rootBadge : kindLabel(hit.kind)}
                     </span>
                   </button>
                 );
