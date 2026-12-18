@@ -22,37 +22,37 @@ import { SpecularCard } from './SpecularCard';
 const LAYERS = [
   {
     id: 'G3',
-    zhName: 'G3 厚玻璃浮层与磨砂纸面',
-    enName: 'G3 Thick Glass & Frosted Paper',
-    zhDesc: '⌘K 命令面板、快捷记录、弹窗、划词气泡与知识库阅读磨砂纸面，强对比度且清晰分层',
-    enDesc: '⌘K command palette, Quick Capture, modals, selection bubbles, and frosted knowledge paper',
+    zhName: 'G3 悬浮面板与阅读纸面层',
+    enName: 'G3 Floating Panels & Reading Paper',
+    zhDesc: '⌘K 命令面板、快捷记录、弹窗、划词气泡与知识库阅读纸面，强对比度且清晰分层',
+    enDesc: '⌘K command palette, Quick Capture, modals, selection bubbles, and knowledge reading paper',
     color: '#D69838',
     zBase: 110,
   },
   {
     id: 'G2',
-    zhName: 'G2 滑动镜头控件玻璃',
-    enName: 'G2 Sliding Lens Controls',
-    zhDesc: '分段控件、页头胶囊、工具条与搜索槽，选中项由弹簧滑动镜头承托',
-    enDesc: 'Segmented controls, page header pills, toolbars, and search fields with a spring lens',
+    zhName: 'G2 交互控件层',
+    enName: 'G2 Interactive Controls',
+    zhDesc: '分段控件、页头胶囊、工具条与搜索槽，选中状态由平滑焦点块承托',
+    enDesc: 'Segmented controls, page header pills, toolbars, and search fields with smooth transitions',
     color: '#56A8B2',
     zBase: 74,
   },
   {
     id: 'G1',
-    zhName: 'G1 原生透光窗口玻璃',
-    enName: 'G1 Native Window Glass',
-    zhDesc: '左侧悬浮侧栏与详情区：macOS Sidebar / Win11 Mica 原生透出桌面，Win10 自动降级实色',
+    zhName: 'G1 原生半透明侧栏层',
+    enName: 'G1 Native Translucent Sidebar',
+    zhDesc: '左侧悬浮侧栏与详情区：按系统原生适配 macOS Sidebar / Win11 Mica 材质，Win10 自动回落实色',
     enDesc: 'Floating sidebar and inspector: native macOS Sidebar / Win11 Mica vibrancy, solid fallback on Win10',
     color: '#3D98D6',
     zBase: 36,
   },
   {
     id: 'G0',
-    zhName: 'G0 等深线海图画布',
-    enName: 'G0 Bathymetric Chart Canvas',
-    zhDesc: '海图白 #E9F0F1 与深海石墨 #12181C，叠加 4.5% 静态等深线纹理，长列表与卡片零模糊 60fps',
-    enDesc: 'Chart White #E9F0F1 & Deep Sea Slate #12181C with subtle contour lines and zero-blur 60fps lists',
+    zhName: 'G0 基础画布层',
+    enName: 'G0 Base Canvas',
+    zhDesc: '支持深色、浅色双模式与多套主题配色，柔和底板质感，长列表与卡片零模糊 60fps',
+    enDesc: 'Supports dark/light modes and multiple themes with calm surfaces and zero-blur 60fps lists',
     color: '#6C7A83',
     zBase: 0,
   },
@@ -60,19 +60,27 @@ const LAYERS = [
 
 const WORKSPACE_FILES = [
   {
+    path: '~/Projects/product-docs/release-plan-v2.md (外部目录)',
+    preview: `# External Local Folder (⌘⇧O)
+- Edited in place without copying into workspace
+- Preserves original CRLF / UTF-8 BOM byte-for-byte
+- Pasted images archive into ./release-plan-v2.assets/
+- Deleted notes move safely into OS Trash / Recycle Bin`,
+  },
+  {
     path: 'tasks.json',
     preview: `{
   "id": "tsk_9f2a",
   "status": "doing",
   "prio": 1,
-  "due": "2026-12-16",
-  "note": "Verify Deep Sea Liquid Glass & Ed25519 installers"
+  "due": "2026-12-18",
+  "note": "Verify multi-theme contrast & multi-folder hot reload"
 }`,
   },
   {
-    path: 'docs/chartroom-spec.md',
-    preview: `# Deep Sea Liquid Glass
-- [x] G0–G3 material tiers & bathymetric contour canvas
+    path: 'docs/workspace-guide.md',
+    preview: `# Anchor Local-First Workspace (v1.6)
+- [x] Dark & Light modes with multiple theme palettes
 - [x] Atomic write: tmp -> sync_all -> rename
 - [x] Portable ../attachments/ relative links`,
   },
@@ -120,8 +128,8 @@ export function ExplodedGlassLayers({ copy, lang }: { copy: SiteCopy; lang: Lang
     setComparePos(Math.round(Math.max(8, Math.min(92, pct))));
   };
 
-  const obsidianSrc = `${import.meta.env.BASE_URL}images/obsidian-glass-art.jpg`;
-  const porcelainSrc = `${import.meta.env.BASE_URL}images/porcelain-glass-art.jpg`;
+  const midnightSrc = `${import.meta.env.BASE_URL}images/app-tasks-dark.webp`;
+  const seaChartSrc = `${import.meta.env.BASE_URL}images/app-tasks-light.webp`;
 
   return (
     <section id="principles" className="relative py-20 sm:py-28">
@@ -138,13 +146,13 @@ export function ExplodedGlassLayers({ copy, lang }: { copy: SiteCopy; lang: Lang
             style={{ color: 'var(--text-1)' }}
           >
             {lang === 'zh'
-              ? 'G0–G3 液态玻璃四级架构，与工程底线'
-              : 'G0–G3 Liquid Glass architecture & engineering choices'}
+              ? '清晰的四层界面架构，与工程底线'
+              : 'Four-tier native surface architecture & engineering choices'}
           </h2>
           <p className="mt-3.5 text-[15.5px] leading-[1.68]" style={{ color: 'var(--text-2)' }}>
             {lang === 'zh'
-              ? '原生窗口材质与克制的 CSS 光学玻璃协同工作。随滚动拆解 G0 等深线画布到 G3 厚玻璃浮层的每一级职责，数据始终以纯文本存放在本地。'
-              : 'Native window vibrancy paired with disciplined CSS optical glass. Watch G0 through G3 separate as you scroll, backed by plain-text local storage.'}
+              ? '原生窗口材质与克制的层次设计协同工作，支持深浅双模式与多种主题切换；所有个人数据始终以纯文本存放在本地。'
+              : 'Native window vibrancy paired with disciplined surface hierarchy across dark/light and multiple themes—backed by plain-text local storage.'}
           </p>
         </motion.div>
 
@@ -286,7 +294,7 @@ export function ExplodedGlassLayers({ copy, lang }: { copy: SiteCopy; lang: Lang
             <div className="site-segmented relative flex flex-wrap items-center gap-1 text-[13px] font-medium">
               {(
                 [
-                  { id: 'glass', icon: Sparkle, zh: '深海石墨 ⇄ 海图白对比', en: 'Deep Sea Slate vs Chart White' },
+                  { id: 'glass', icon: Sparkle, zh: '深色 ⇄ 浅色双主题实机对比', en: 'Dark vs Light Theme Compare' },
                   { id: 'local', icon: FolderOpen, zh: '本地明文目录', en: 'Plain-Text Folder' },
                   { id: 'git', icon: GitBranch, zh: 'Git LWW 无损合并', en: 'Git LWW Merge' },
                 ] as const
@@ -406,20 +414,24 @@ export function ExplodedGlassLayers({ copy, lang }: { copy: SiteCopy; lang: Lang
                     style={{ borderColor: 'var(--hairline)' }}
                   >
                     <img
-                      src={porcelainSrc}
-                      alt="Anchor Chart White light surface"
+                      src={seaChartSrc}
+                      alt="Anchor v1.6 light mode desktop"
                       draggable={false}
-                      className="pointer-events-none absolute inset-0 h-full w-full object-cover"
+                      loading="lazy"
+                      decoding="async"
+                      className="pointer-events-none absolute inset-0 h-full w-full object-cover object-top"
                     />
                     <div
                       className="pointer-events-none absolute inset-0 overflow-hidden"
                       style={{ clipPath: `inset(0 ${100 - comparePos}% 0 0)` }}
                     >
                       <img
-                        src={obsidianSrc}
-                        alt="Anchor Deep Sea Slate dark surface"
+                        src={midnightSrc}
+                        alt="Anchor v1.6 dark mode desktop"
                         draggable={false}
-                        className="h-full w-full object-cover"
+                        loading="lazy"
+                        decoding="async"
+                        className="h-full w-full object-cover object-top"
                       />
                     </div>
                     <div

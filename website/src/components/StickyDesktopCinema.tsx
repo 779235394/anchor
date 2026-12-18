@@ -44,30 +44,30 @@ const ACTS: CinemaAct[] = [
     view: 'tasks',
     overlay: 'none',
     icon: CheckSquare,
-    zhTitle: '单框待办、今日锚点表盘与航线状态条',
-    enTitle: 'Single-box tasks, Today Gauge & status route',
+    zhTitle: '单框待办、今日进度表盘与四态进度条',
+    enTitle: 'Single-box tasks, daily gauge & status bar',
     zhDesc:
-      '侧栏顶部 24 刻度今日锚点表盘直观呈现进度，完成待办时展开三圈声呐波纹；右侧详情面板内嵌航线状态条，将富文本、图片与附件合二为一。',
+      '侧栏顶部 24 刻度今日进度表盘直观呈现推进节奏，完成待办时触发柔和反馈；右侧详情面板内嵌四态进度条，将富文本、图片与附件合二为一。',
     enDesc:
-      'A 24-tick Today Gauge tracks daily progress with sonar completion rings, while the inspector pairs a four-node status route with rich notes and attachments.',
+      'A 24-tick daily gauge tracks progress with crisp completion feedback, while the inspector pairs a four-state status bar with rich notes and attachments.',
     zhHint: '左栏按项目分组，支持跨天自动结转',
     enHint: 'Grouped by project with automatic rollover',
-    mobileImage: 'images/app-tasks-dark.jpg',
+    mobileImage: 'images/app-tasks-dark.webp',
   },
   {
     id: 'act-kanban',
     view: 'kanban',
     overlay: 'none',
     icon: Kanban,
-    zhTitle: '四列任务看板与 G3 悬浮详情抽屉',
-    enTitle: 'Four-column Kanban with G3 inspector drawer',
+    zhTitle: '四列任务看板与悬浮详情抽屉',
+    enTitle: 'Four-column Kanban with floating inspector',
     zhDesc:
-      '围绕「待办、进行中、待确认、已完成」四态清晰推进。支持跨列与同列拖拽排序，点击任务滑出不挤压列宽的 G3 厚玻璃抽屉。',
+      '围绕「待办、进行中、待确认、已完成」四态清晰推进。支持跨列与同列拖拽排序，点击任务滑出不挤压列宽的悬浮详情抽屉。',
     enDesc:
-      'Move tasks across To Do, In Progress, Confirm, and Done with drag sorting and a floating G3 glass inspector drawer.',
+      'Move tasks across To Do, In Progress, Confirm, and Done with drag sorting and a floating inspector drawer.',
     zhHint: '多维筛选与子清单进度实时同步',
     enHint: 'Multi-axis filters & live checklist counts',
-    mobileImage: 'images/app-kanban-dark.jpg',
+    mobileImage: 'images/app-kanban-dark.webp',
   },
   {
     id: 'act-schedule',
@@ -77,27 +77,27 @@ const ACTS: CinemaAct[] = [
     zhTitle: '零依赖农历与跨天排期视图',
     enTitle: 'Zero-dependency lunar calendar & multi-day spans',
     zhDesc:
-      '支持单日、跨天连续排期与小时时间轴。左侧待排期池拖入日历格即可排期，今日黄铜圆标与航线当前时刻线一目了然。',
+      '支持单日、跨天连续排期与小时时间轴。左侧待排期池拖入日历格即可排期，今日高亮标识与当前时刻线一目了然。',
     enDesc:
       'Schedule single days, multi-day project bars, or hourly blocks. Drag tasks straight from the unscheduled pool onto the grid.',
     zhHint: '月视图、周时间轴与日视图即时切换',
     enHint: 'Month grid, week timeline & daily journal',
-    mobileImage: 'images/app-tasks-dark.jpg',
+    mobileImage: 'images/app-tasks-dark.webp',
   },
   {
     id: 'act-knowledge',
     view: 'knowledge',
     overlay: 'none',
     icon: BookOpen,
-    zhTitle: '「海图室」本地 Markdown & PDF 知识库',
-    enTitle: 'Chartroom local Markdown & PDF knowledge base',
+    zhTitle: '本地 Markdown、PDF 与直开本机多文件夹',
+    enTitle: 'Local Markdown, PDF & Direct Multi-Folder Editing',
     zhDesc:
-      '真实目录与标准 .md / .pdf 落盘。阅读、编辑、源码、分屏四平级模式切换：统一磨砂纸面适配海图白与深海石墨双主题，分屏支持可视化或源码对照实时预览并绘制黄铜航线，配水深计大纲、双文档对照与本地历史 Diff。',
+      '支持 ⌘O / ⌘⇧O 原地直开本机任意外部文件夹（如右侧沙箱中的 product-docs）并与工作区并列编辑，保留原编码、外部热刷新且删除统一移入系统回收站；阅读、编辑、源码、分屏四模式配 KaTeX 公式、Mermaid 图表、历史 Diff 与出版级导出。',
     enDesc:
-      'Real folders with .md and inline .pdf preview. Switch across Read, Edit, Source, and Split modes with dual-theme frosted paper, visual or source split preview linked by a live brass connector, depth-gauge outline, and local diff history.',
-    zhHint: '零私有格式锁定，兼容 VS Code / Typora 热重载',
-    enHint: 'Zero lock-in, live hot-reload with VS Code & Typora',
-    mobileImage: 'images/app-knowledge-dark.jpg',
+      'Open arbitrary external folders in place (try product-docs inside the live sandbox) alongside workspace docs with hot-reload and OS Trash safety; four equal Markdown modes with KaTeX, Mermaid, PDF split preview, and vector export.',
+    zhHint: '零私有格式锁定，支持外部目录热重载与回收站防误删',
+    enHint: 'Zero lock-in, external folder hot-reload & OS Trash safety',
+    mobileImage: 'images/app-knowledge-dark.webp',
   },
   {
     id: 'act-capture',
@@ -112,22 +112,22 @@ const ACTS: CinemaAct[] = [
       'Four fullscreen overlays at your fingertips: ⌥ Space quick capture, ⌥⇧N frosted stickies, ⌥V top clothesline clipboard with searchable image naming, and ⌥⇧A smart window screenshot with offline OCR, in-place translation & pins.',
     zhHint: 'macOS 原生 NSPanel 跨全屏稳定置顶，零延迟响应',
     enHint: 'Native macOS NSPanel floats over fullscreen apps instantly',
-    mobileImage: 'images/app-tasks-dark.jpg',
+    mobileImage: 'images/app-tasks-dark.webp',
   },
   {
     id: 'act-review',
     view: 'review',
     overlay: 'none',
     icon: ChartBar,
-    zhTitle: '「航海日志」复盘与手机扫码跨网协作',
-    enTitle: 'Ship Log review & QR mobile companion',
+    zhTitle: '多维个人复盘与手机扫码跨网协作',
+    enTitle: 'Multi-range review & QR mobile companion',
     zhDesc:
-      '按日、周、月、年与自定义范围聚合推进数据，横向仪表读数条、完成率水深计与 5 级水深热力日历一目了然；离开电脑时手机扫码实时同步。',
+      '按日、周、月、年与自定义范围聚合推进数据，横向数据条、完成率统计仪表与 5 级热力日历一目了然；离开电脑时手机扫码实时同步。',
     enDesc:
-      'Slice progress by day, week, month, or year with horizontal gauges, a completion depth meter, a 5-level heatmap calendar, and live QR mobile sync.',
+      'Slice progress by day, week, month, or year with horizontal bars, a completion meter, a 5-level heatmap calendar, and live QR mobile sync.',
     zhHint: '内置加密通道，数据 100% 留在本机',
     enHint: 'Encrypted tunnel, 100% local host data',
-    mobileImage: 'images/app-tasks-light.jpg',
+    mobileImage: 'images/app-tasks-light.webp',
   },
 ];
 
@@ -254,7 +254,7 @@ export function StickyDesktopCinema({
   const currentAct = ACTS[activeIdx] || ACTS[0];
   const posterSrc =
     theme === 'light' && activeIdx === 0
-      ? `${import.meta.env.BASE_URL}images/app-tasks-light.jpg`
+      ? `${import.meta.env.BASE_URL}images/app-tasks-light.webp`
       : `${import.meta.env.BASE_URL}${currentAct.mobileImage}`;
 
   const triggerOverlayPreview = (overlay: 'quick-capture' | 'mobile' | 'spotlight' | 'none') => {

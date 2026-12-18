@@ -29,12 +29,12 @@ export function App() {
 
   const copy = SITE_COPY[lang];
 
-  const primaryCtaLabel =
-    visitorOS === 'windows'
-      ? copy.cta.downloadWin
-      : visitorOS === 'mac'
-        ? copy.cta.downloadMac
-        : copy.cta.downloadDefault;
+  let primaryCtaLabel = copy.cta.downloadDefault;
+  if (visitorOS === 'windows') {
+    primaryCtaLabel = copy.cta.downloadWin;
+  } else if (visitorOS === 'mac') {
+    primaryCtaLabel = copy.cta.downloadMac;
+  }
 
   return (
     <MotionConfig reducedMotion="user">
@@ -80,6 +80,7 @@ export function App() {
             lang={lang}
             theme={theme}
             accent={accent}
+            onToggleTheme={toggleTheme}
             onSelectAccent={setAccent}
             primaryCtaLabel={primaryCtaLabel}
           />

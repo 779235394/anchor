@@ -78,8 +78,8 @@ export function HeroCinema({ copy, lang, theme, primaryCtaLabel }: HeroCinemaPro
 
   const desktopFrameSrc =
     theme === 'dark'
-      ? `${import.meta.env.BASE_URL}images/app-tasks-dark.jpg`
-      : `${import.meta.env.BASE_URL}images/app-tasks-light.jpg`;
+      ? `${import.meta.env.BASE_URL}images/app-tasks-dark.webp`
+      : `${import.meta.env.BASE_URL}images/app-tasks-light.webp`;
 
   return (
     <section
@@ -126,6 +126,12 @@ export function HeroCinema({ copy, lang, theme, primaryCtaLabel }: HeroCinemaPro
               <span>{lang === 'zh' ? '进入真机沉浸体验' : 'Try Live Desktop'}</span>
             </MagneticButton>
           </div>
+
+          <p className="mt-4 text-[12.5px] font-medium" style={{ color: 'var(--text-3)' }}>
+            {lang === 'zh'
+              ? '本地纯文本存储，无需注册账号，断网亦可离线使用'
+              : 'Local plaintext files, zero account required, works fully offline'}
+          </p>
         </motion.div>
 
         {/* Monumental 3D Perspective Real Desktop Stage + 3 Parallax Floating Satellites */}
@@ -188,7 +194,7 @@ export function HeroCinema({ copy, lang, theme, primaryCtaLabel }: HeroCinemaPro
                   <span className="h-2.5 w-2.5 rounded-full bg-[#28c840]" />
                 </div>
                 <span className="min-w-0 truncate font-mono text-[11px]" style={{ color: 'var(--text-3)' }}>
-                  Anchor · Deep Sea Liquid Glass
+                  Anchor · v1.6.1
                 </span>
                 <a
                   href="#showcase"
@@ -199,15 +205,17 @@ export function HeroCinema({ copy, lang, theme, primaryCtaLabel }: HeroCinemaPro
                 </a>
               </div>
 
-              {/* Authentic 1280x800 Real Anchor Desktop Frame */}
+              {/* Authentic 16:10 Real Anchor v1.6.0 Desktop Frame */}
               <div className="relative aspect-[16/10] w-full overflow-hidden">
                 <img
                   src={desktopFrameSrc}
                   alt={
                     lang === 'zh'
-                      ? 'Anchor 真实桌面端深海与液态玻璃主界面'
-                      : 'Anchor real desktop Deep Sea Liquid Glass workspace'
+                      ? 'Anchor v1.6 真实桌面端工作台主界面'
+                      : 'Anchor v1.6 real desktop workspace'
                   }
+                  fetchPriority="high"
+                  decoding="async"
                   className="h-full w-full object-cover object-top transition-opacity duration-300"
                 />
               </div>

@@ -1489,12 +1489,13 @@ pub fn copy_screenshot_color(app: &AppHandle, hex_color: &str) -> Result<(), Str
     Ok(())
 }
 
-/// Copies OCR / translated text directly via native OS clipboard without dismissing the overlay.
+/// 复制截图提取文字或译文至系统剪贴板与剪贴板历史，并立即隐藏关闭截图覆盖窗口。
 pub fn copy_screenshot_text(app: &AppHandle, text: &str) -> Result<(), String> {
     let cb = app
         .try_state::<Arc<ClipboardRuntime>>()
         .ok_or_else(|| "ClipboardRuntime not initialized".to_string())?;
     cb.record_anchor_screenshot_text(app, text)?;
+    hide_screenshot_overlay(app, true);
     Ok(())
 }
 

@@ -11,11 +11,11 @@ const ACCENT_PALETTE: Record<
   AccentKey,
   { primary: [number, number, number]; secondary: [number, number, number] }
 > = {
-  brass: { primary: [201, 160, 99], secondary: [106, 175, 207] },
-  blue: { primary: [61, 142, 240], secondary: [106, 175, 207] },
-  chart: { primary: [106, 175, 207], secondary: [61, 142, 240] },
-  green: { primary: [76, 195, 138], secondary: [106, 175, 207] },
-  graphite: { primary: [180, 182, 186], secondary: [108, 122, 131] },
+  brass: { primary: [210, 170, 107], secondary: [112, 185, 220] },
+  blue: { primary: [74, 155, 255], secondary: [112, 185, 220] },
+  chart: { primary: [112, 185, 220], secondary: [74, 155, 255] },
+  green: { primary: [78, 202, 144], secondary: [112, 185, 220] },
+  graphite: { primary: [192, 200, 208], secondary: [128, 148, 164] },
 };
 
 interface DepthParticle {
@@ -350,8 +350,8 @@ export function OpticalCausticsCanvas({ theme, accent }: OpticalCausticsCanvasPr
 
   const prismArtSrc =
     theme === 'dark'
-      ? `${import.meta.env.BASE_URL}images/obsidian-glass-art.jpg`
-      : `${import.meta.env.BASE_URL}images/porcelain-glass-art.jpg`;
+      ? `${import.meta.env.BASE_URL}images/hero-dark.webp`
+      : `${import.meta.env.BASE_URL}images/hero-light.webp`;
 
   return (
     <div aria-hidden="true" className="pointer-events-none fixed inset-0 z-0 overflow-hidden">

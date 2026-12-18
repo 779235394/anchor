@@ -1,6 +1,7 @@
 import { shiftDate, todayStr } from '@/domain/date';
 import type { DocEntry, DocFileContent, DocSearchHit } from '@/domain/docs';
 import { getBaseName, normalizeDocRelPath } from '@/domain/docs';
+import { parseVirtualDocPath, toVirtualDocPath, type DocRootInfo } from '@/domain/docRoots';
 import { getDemoQueryParams } from '@/services/demoMode';
 import type {
   AppConfig,
@@ -26,7 +27,7 @@ function buildDemoWorkspace(lang: Lang): WorkspaceData {
     { id: 'proj_core', name: zh ? '内核架构' : 'Core Engine', color: 'blue' as const, createdAt: now - 14 * day, updatedAt: now - day },
     { id: 'proj_docs', name: zh ? '知识沉淀' : 'Knowledge Docs', color: 'teal' as const, createdAt: now - 12 * day, updatedAt: now - day },
     { id: 'proj_release', name: zh ? '双端发版' : 'Release Pipeline', color: 'orange' as const, createdAt: now - 10 * day, updatedAt: now - day },
-    { id: 'proj_design', name: zh ? '视觉美学' : 'Glass Craft', color: 'indigo' as const, createdAt: now - 8 * day, updatedAt: now - day },
+    { id: 'proj_design', name: zh ? '界面体验' : 'UI & Themes', color: 'indigo' as const, createdAt: now - 8 * day, updatedAt: now - day },
   ];
 
   const tasks = [
@@ -123,10 +124,10 @@ function buildDemoWorkspace(lang: Lang): WorkspaceData {
     },
     {
       id: 'demo_t5',
-      title: zh ? '上线深海 · 液态玻璃四级玻璃视觉体系' : 'Ship Deep Sea · Liquid Glass 4-tier glass tokens',
+      title: zh ? '完善深浅双模式与多种主题配色联动' : 'Refine dark & light modes and multi-theme sync',
       note: zh
-        ? '上线深海 · 液态玻璃四级玻璃视觉体系\n\n- [x] G0–G3 液态玻璃材质分级与黄铜领衔 5 档强调色\n- [x] 海图白/深海石墨等深线画布与常驻右侧 G3 详情面板'
-        : 'Ship Deep Sea · Liquid Glass 4-tier glass tokens\n\n- [x] G0–G3 Liquid Glass hierarchy with 5 accents led by Brass\n- [x] Chart White / Deep Sea Graphite contour canvas & persistent G3 inspector',
+        ? '完善深浅双模式与多种主题配色联动\n\n- [x] 深色与浅色双模式高对比细节精修\n- [x] 多套主题配色全端联动与右侧常驻详情面板'
+        : 'Refine dark & light modes and multi-theme sync\n\n- [x] High-contrast dark & light mode polish\n- [x] Multi-theme palette sync & persistent inspector',
       prio: 2 as const,
       status: 'done' as const,
       startDate: shiftDate(today, -3),
@@ -219,8 +220,8 @@ function buildDemoWorkspace(lang: Lang): WorkspaceData {
       id: 'demo_s1',
       title: '',
       content: zh
-        ? '15:30 评审要点\n- [x] 核对海图白/深海石墨液态玻璃边光\n- [ ] 确认 Windows 安装器图标清晰度'
-        : '15:30 Review Points\n- [x] Verify Chart White / Deep Sea Liquid Glass rim\n- [ ] Check Windows installer icon',
+        ? '15:30 评审要点\n- [x] 核对深浅双模式与多主题对比度\n- [ ] 确认多文件夹原地编辑与系统回收站提示'
+        : '15:30 Review Points\n- [x] Verify dark/light modes & multi-theme contrast\n- [ ] Check multi-folder in-place editing & OS Trash safety',
       color: 'yellow' as const,
       pinned: true,
       autoOpen: true,
@@ -243,8 +244,8 @@ function buildDemoWorkspace(lang: Lang): WorkspaceData {
       id: 'demo_s3',
       title: '',
       content: zh
-        ? '本周重点推进目标\n1. 官网 2.0 沉浸式真机演示上线\n2. 补齐 v1.0.1 双端发版回归验证'
-        : 'Weekly Focus\n1. Launch Website 2.0 live desktop cinema\n2. Finish v1.0.1 dual-platform QA',
+        ? '本周重点推进目标\n1. 官网融合旧版互动体验与 v1.6.0 桌面端实景\n2. 验证多文件夹外部目录热刷新与 PDF 对照'
+        : 'Weekly Focus\n1. Align official website with v1.6.0 desktop visuals\n2. Verify external folder hot-reload & PDF split view',
       color: 'green' as const,
       pinned: false,
       autoOpen: false,
@@ -286,30 +287,43 @@ function buildDemoDocs(lang: Lang): DemoDocsStore {
   if (!zh) {
     return {
       folders: {
-        Design: now - 3600_000,
+        Guide: now - 3600_000,
         Engineering: now - 7200_000,
         Review: now - 10_800_000,
       },
       files: {
-        'Design/Deep-Sea-Liquid-Glass.md': {
+        'Guide/Workspace-Overview.md': {
           updatedAt: now - 1800_000,
-          content: `# Deep Sea · Liquid Glass Design Spec
+          content: `# Anchor Workspace Overview (v1.6)
 
-Anchor uses a four-tier Liquid Glass hierarchy paired with Chart White & Deep Sea Graphite bathymetric contours across macOS and Windows.
+> [!TIP]
+> Anchor v1.6 supports **dark and light modes with multiple theme palettes** across macOS and Windows, plus direct editing of any external local folder.
 
-## Four Glass Tiers (G0–G3)
+## Core Capabilities & Markdown Engine
 
-- **G0 Contour Canvas**: Midnight Slate (\`#151E26\`) / Chart White (\`#E9F0F1\`) with subtle bathymetric contour rings.
-- **G1 Floating Sidebar**: Translucent Liquid Glass navigation rail with native window vibrancy and today's anchor gauge dial.
-- **G2 Controls & Lens**: Compact segmented pills, lens switches, and interactive badges with crisp specular rim highlights.
-- **G3 Thick Glass**: Persistent right inspector, floating drawers, menus, and global capture islands (\`⌥ Space\`).
+- **Multi-Theme UI**: Switch effortlessly between dark/light modes and multiple theme palettes with native window vibrancy.
+- **Four Peer Modes**: Instant switching across \`Read | Edit | Source | Split\` with live cursor synchronization.
+- **Fullscreen Overlays**: Global hotkeys for quick capture (\`⌥ Space\`), clipboard history (\`⌥V\`), and OCR screenshot (\`⌥⇧A\`).
 
-## Verification Checklist
+| Capability | Experience | Underlying File |
+| :--- | :--- | :--- |
+| Multi-Folder Editing | Open any local folder via \`⌘⇧O\` | Standard \`.md\` + \`.assets/\` |
+| Math & Diagrams | Lazy KaTeX & Mermaid rendering | Plaintext syntax |
+| Delete Safety | Unified OS Trash / Recycle Bin | Instant recovery |
 
-- [x] Dual theme parity (Chart White Light & Deep Sea Graphite Dark)
-- [x] Five system accents led by Brass (Brass / Blue / Chart / Green / Graphite)
-- [x] Portable relative attachment paths inside \`docs/\`
-- [ ] Export this document as crisp A4 vector PDF
+\`\`\`ts
+export async function saveDocument(file: string, content: string) {
+  const formatted = formatMarkdown(content);
+  await atomicWritePreserveLineEndings(file, formatted); // CRLF & BOM safe
+}
+\`\`\`
+
+## Interactive Checklist (Try clicking)
+
+- [x] Dark & light modes with multiple theme palettes
+- [x] Open arbitrary local folders alongside workspace docs
+- [x] Instant real-time theme sync across desktop & overlays
+- [ ] Export crisp A4 vector PDF or 2x long image
 `,
         },
         'Engineering/Local-First-Git-Sync.md': {
@@ -337,7 +351,7 @@ Every task, project, note, and sticky lives in plain UTF-8 JSON alongside real \
           content: `# Weekly Review · 2026-W48
 
 ## Highlights
-- Completed 100% of Deep Sea · Liquid Glass UI tokens across 9 views.
+- Completed multi-theme UI refresh across all 9 desktop views.
 - Shipped QR mobile companion with encrypted tunnel and live SSE updates.
 `,
         },
@@ -347,30 +361,43 @@ Every task, project, note, and sticky lives in plain UTF-8 JSON alongside real \
 
   return {
     folders: {
-      '产品设计': now - 3600_000,
+      '产品指南': now - 3600_000,
       '工程架构': now - 7200_000,
       '复盘归档': now - 10_800_000,
     },
     files: {
-      '产品设计/深海与液态玻璃规范.md': {
+      '产品指南/工作台核心能力一览.md': {
         updatedAt: now - 1800_000,
-        content: `# 深海 · 液态玻璃视觉规范（v1.5）
+        content: `# Anchor 核心功能与多主题体验（v1.6）
 
-Anchor 在 macOS 与 Windows 上采用统一的「深海 · 液态玻璃」四级材质分层（G0–G3）与等深线海图画布，保证长时间专注下的高信噪比与通透层次。
+> [!TIP]
+> Anchor v1.6 在 macOS 与 Windows 上均支持**深浅双模式与多种主题配色**，并支持原地直开本机任意外部文件夹。
 
-## 四级液态玻璃层级
+## 核心特性与本地知识库引擎
 
-- **G0 深海等深线画布**：海图白（\`#E9F0F1\`）与午夜海图（\`#151E26\`）底板叠加低饱和等深线纹理。
-- **G1 悬浮侧栏玻璃**：配合原生窗口材质（macOS Vibrancy / Windows Acrylic）的悬浮导航侧栏与今日锚点刻度表盘。
-- **G2 控件透镜玻璃**：分段切换胶囊、交互镜头与轻量操作条，清晰顶边高光与零视觉负担。
-- **G3 厚玻璃面板层**：右侧常驻任务详情面板、悬浮菜单、\`⌥ Space\` 快捷速记与多开置顶便签。
+- **多主题自适应界面**：内置深色与浅色模式及多套主题配色，配合系统原生半透明材质与清晰层级。
+- **四平级写作模式**：支持 \`阅读 | 编辑 | 源码 | 分屏\` 一键切换，分屏可实时联动滚动与预览。
+- **跨全屏效率浮窗**：提供 \`⌥ Space\` 快捷速记、\`⌥V\` 顶部剪贴板与 \`⌥⇧A\` 窗口截图离线翻译。
+
+| 核心能力 | 实际体验 | 底层文件 |
+| :--- | :--- | :--- |
+| 多文件夹直开 | \`⌘⇧O\` 原地打开任意外部目录 | 标准 \`.md\` + 同名 \`.assets/\` |
+| 公式与图表 | 内置 KaTeX 公式与 Mermaid 矢量图 | 纯文本无损语法 |
+| 安全防误删 | 统一移入系统废纸篓 / 回收站 | 随时可撤销找回 |
+
+\`\`\`ts
+export async function saveDocument(file: string, content: string) {
+  const formatted = formatMarkdown(content);
+  await atomicWritePreserveLineEndings(file, formatted); // 保留 CRLF 与 UTF-8 BOM
+}
+\`\`\`
 
 ## 阅读态交互验收（试试直接勾选）
 
-- [x] 海图白浅色与深海石墨深色双态一致
-- [x] 黄铜领衔 5 档强调色全站实时联动（黄铜 / 湛蓝 / 海图青 / 翠绿 / 石墨）
-- [x] 图片采用便携相对路径归档，脱离 Anchor 用 VS Code 依然可读
-- [ ] 一键导出标准 A4 矢量 PDF（支持文字选中与精准分页）
+- [x] 深色与浅色双模式及多套主题配色自由切换
+- [x] 工作区与外部项目文件夹（如左侧 \`product-docs\`）并列原地编辑
+- [x] 整站与桌面端沙箱实时联动预览
+- [ ] 一键导出标准 A4 矢量 PDF、独立网页或双主题高清长图
 `,
       },
       '工程架构/本地明文与Git自愈同步.md': {
@@ -399,8 +426,69 @@ Anchor 在 macOS 与 Windows 上采用统一的「深海 · 液态玻璃」四�
         content: `# 2026-W48 个人复盘报告
 
 ## 本周核心交付
-- 落地深海 · 液态玻璃全端 UI 换代（9 大视图 + 移动端 5 Tab）。
+- 落地深浅双模式与多主题全端界面升级（9 大视图 + 移动端 5 Tab）。
 - 打通手机 4G/5G 扫码直连与知识库阅读态勾选清单回写。
+`,
+      },
+    },
+  };
+}
+
+const DEMO_EXT_ROOT_ID = 'ext_product_docs';
+
+/** 构建官网演示模式下的外部挂载文件夹文档集（展示 v1.6.0 多文件夹直开能力） */
+function buildDemoExternalDocs(lang: Lang): DemoDocsStore {
+  const now = Date.now();
+  if (lang === 'en') {
+    return {
+      folders: {},
+      files: {
+        'release-plan-v2.md': {
+          updatedAt: now - 1200_000,
+          content: `# External Project Folder · release-plan-v2.md
+
+> [!NOTE]
+> This document lives in an **external local directory** (\`~/Projects/product-docs\`), edited in place without copying into your workspace or polluting Git sync.
+
+## v1.6.0 Highlights
+- Open any local folder (\`⌘⇧O\`) or single Markdown file (\`⌘O\`) via OS Open With or Dock drop.
+- Automatic hot-reload when switching Git branches in your terminal.
+- Pasted images archive into sibling \`release-plan-v2.assets/\` and migrate automatically on rename.
+`,
+        },
+        'api-handbook.md': {
+          updatedAt: now - 4800_000,
+          content: `# API Handbook (External Repo)
+
+- Preserves original \`CRLF\` / \`LF\` line endings and \`UTF-8 BOM\` byte-for-byte.
+- Deleting any external note moves it safely to the OS Trash / Recycle Bin.
+`,
+        },
+      },
+    };
+  }
+  return {
+    folders: {},
+    files: {
+      'release-plan-v2.md': {
+        updatedAt: now - 1200_000,
+        content: `# 外部项目目录 · release-plan-v2.md
+
+> [!NOTE]
+> 这篇文档直接位于本机外部目录（\`~/Projects/product-docs\`），无需拷贝导入，原地编辑且完全不污染工作区同步仓库。
+
+## v1.6.0 多文件夹核心能力
+- 通过 \`⌘⇧O\` / \`⌘O\`、系统右键「打开方式」或拖到程序坞图标直开本机文档与目录。
+- 外部仓库切分支或修改文件时自动静默热刷新，完整保留原 \`CRLF\` 与 \`UTF-8 BOM\`。
+- 粘贴图片按同名 \`release-plan-v2.assets/\` 规则相对归档，重命名文档时同步联动迁移。
+`,
+      },
+      'api-handbook.md': {
+        updatedAt: now - 4800_000,
+        content: `# 外部仓库接口手册
+
+- 自动隐藏不含文档的构建目录与杂项代码，目录树始终清爽。
+- 删除任何文档或文件夹统一移入系统废纸篓 / 回收站，误删随时可找回。
 `,
       },
     },
@@ -412,6 +500,7 @@ let memLang: Lang | null = null;
 let memConfig: AppConfig | null = null;
 let memWorkspace: WorkspaceData | null = null;
 let memDocs: DemoDocsStore | null = null;
+let memExtDocs: DemoDocsStore | null = null;
 
 function ensureDemoState(defaultConfig: AppConfig): void {
   const initial = getDemoQueryParams();
@@ -432,6 +521,9 @@ function ensureDemoState(defaultConfig: AppConfig): void {
   if (!memDocs) {
     memDocs = buildDemoDocs(memLang);
   }
+  if (!memExtDocs) {
+    memExtDocs = buildDemoExternalDocs(memLang);
+  }
 }
 
 export function resetDemoLanguage(lang: Lang, defaultConfig: AppConfig): WorkspaceData {
@@ -439,6 +531,7 @@ export function resetDemoLanguage(lang: Lang, defaultConfig: AppConfig): Workspa
   memLang = lang;
   memWorkspace = buildDemoWorkspace(lang);
   memDocs = buildDemoDocs(lang);
+  memExtDocs = buildDemoExternalDocs(lang);
   if (memConfig) {
     memConfig = { ...memConfig, lang };
   }
@@ -469,19 +562,37 @@ export function saveDemoWorkspace(data: WorkspaceData): void {
 }
 
 export function getDemoFlagshipDocPath(lang: Lang): string {
-  return lang === 'en' ? 'Design/Deep-Sea-Liquid-Glass.md' : '产品设计/深海与液态玻璃规范.md';
+  return lang === 'en' ? 'Guide/Workspace-Overview.md' : '产品指南/工作台核心能力一览.md';
 }
 
-export function demoDocsList(defaultConfig: AppConfig): DocEntry[] {
+/** 返回官网体验沙箱中的演示外部挂载根目录列表 */
+export function demoListDocRoots(defaultConfig: AppConfig): DocRootInfo[] {
   ensureDemoState(defaultConfig);
-  const s = memDocs!;
+  return [
+    {
+      id: DEMO_EXT_ROOT_ID,
+      name: 'product-docs',
+      path: '~/Projects/product-docs',
+      kind: 'folder',
+      addedAt: Date.now() - 86_400_000,
+      available: true,
+    },
+  ];
+}
+
+export function demoDocsList(defaultConfig: AppConfig, rootId?: string | null): DocEntry[] {
+  ensureDemoState(defaultConfig);
+  if (rootId && rootId !== DEMO_EXT_ROOT_ID) return [];
+  const store = rootId === DEMO_EXT_ROOT_ID ? memExtDocs! : memDocs!;
   const entries: DocEntry[] = [];
-  for (const [relPath, updatedAt] of Object.entries(s.folders)) {
-    entries.push({ relPath, name: getBaseName(relPath), isDir: true, updatedAt, size: 0 });
+  for (const [relPath, updatedAt] of Object.entries(store.folders)) {
+    const outPath = rootId ? toVirtualDocPath(rootId, relPath) : relPath;
+    entries.push({ relPath: outPath, name: getBaseName(relPath), isDir: true, updatedAt, size: 0 });
   }
-  for (const [relPath, file] of Object.entries(s.files)) {
+  for (const [relPath, file] of Object.entries(store.files)) {
+    const outPath = rootId ? toVirtualDocPath(rootId, relPath) : relPath;
     entries.push({
-      relPath,
+      relPath: outPath,
       name: getBaseName(relPath),
       isDir: false,
       updatedAt: file.updatedAt,
@@ -491,45 +602,132 @@ export function demoDocsList(defaultConfig: AppConfig): DocEntry[] {
   return entries;
 }
 
-export function demoDocsRead(relPath: string, defaultConfig: AppConfig): DocFileContent {
+export function demoDocsRead(virtualPath: string, defaultConfig: AppConfig): DocFileContent {
   ensureDemoState(defaultConfig);
-  const norm = normalizeDocRelPath(relPath);
-  const file = memDocs!.files[norm];
-  if (!file) throw new Error(`Document not found: ${norm}`);
-  return { relPath: norm, content: file.content, updatedAt: file.updatedAt };
+  const parsed = parseVirtualDocPath(virtualPath);
+  const store = parsed.rootId === DEMO_EXT_ROOT_ID ? memExtDocs! : memDocs!;
+  const norm = normalizeDocRelPath(parsed.relPath);
+  const file = store.files[norm];
+  if (!file) throw new Error(`Document not found: ${virtualPath}`);
+  return {
+    relPath: toVirtualDocPath(parsed.rootId, norm),
+    content: file.content,
+    updatedAt: file.updatedAt,
+  };
 }
 
 export function demoDocsWrite(
-  relPath: string,
+  virtualPath: string,
   content: string,
   defaultConfig: AppConfig,
 ): DocFileContent {
   ensureDemoState(defaultConfig);
-  const norm = normalizeDocRelPath(relPath);
+  const parsed = parseVirtualDocPath(virtualPath);
+  const store = parsed.rootId === DEMO_EXT_ROOT_ID ? memExtDocs! : memDocs!;
+  const norm = normalizeDocRelPath(parsed.relPath);
   const now = Date.now();
   const parts = norm.split('/');
   for (let i = 1; i < parts.length; i += 1) {
     const dir = parts.slice(0, i).join('/');
-    if (!memDocs!.folders[dir]) memDocs!.folders[dir] = now;
+    if (!store.folders[dir]) store.folders[dir] = now;
   }
-  memDocs!.files[norm] = { content, updatedAt: now };
-  return { relPath: norm, content, updatedAt: now };
+  store.files[norm] = { content, updatedAt: now };
+  return {
+    relPath: toVirtualDocPath(parsed.rootId, norm),
+    content,
+    updatedAt: now,
+  };
 }
 
-export function demoDocsCreateFolder(relPath: string, defaultConfig: AppConfig): DocEntry {
+export function demoDocsCreateFolder(virtualPath: string, defaultConfig: AppConfig): DocEntry {
   ensureDemoState(defaultConfig);
-  const norm = normalizeDocRelPath(relPath);
+  const parsed = parseVirtualDocPath(virtualPath);
+  const store = parsed.rootId === DEMO_EXT_ROOT_ID ? memExtDocs! : memDocs!;
+  const norm = normalizeDocRelPath(parsed.relPath);
   const now = Date.now();
-  memDocs!.folders[norm] = now;
-  return { relPath: norm, name: getBaseName(norm), isDir: true, updatedAt: now, size: 0 };
+  store.folders[norm] = now;
+  return {
+    relPath: toVirtualDocPath(parsed.rootId, norm),
+    name: getBaseName(norm),
+    isDir: true,
+    updatedAt: now,
+    size: 0,
+  };
 }
 
-export function demoDocsSearch(query: string, defaultConfig: AppConfig): DocSearchHit[] {
+/** 在官网内存沙盒中重命名或移动文档与文件夹，支持工作区与虚拟外部目录且严禁跨目录移动 */
+export function demoDocsRename(
+  oldVirtualPath: string,
+  newVirtualPath: string,
+  defaultConfig: AppConfig,
+): string {
+  ensureDemoState(defaultConfig);
+  const oldParsed = parseVirtualDocPath(oldVirtualPath);
+  const newParsed = parseVirtualDocPath(newVirtualPath);
+  if (oldParsed.rootId !== newParsed.rootId) {
+    throw new Error('不同文件夹之间暂不支持移动');
+  }
+  const store = oldParsed.rootId === DEMO_EXT_ROOT_ID ? memExtDocs! : memDocs!;
+  const oldNorm = normalizeDocRelPath(oldParsed.relPath);
+  const newNorm = normalizeDocRelPath(newParsed.relPath);
+
+  if (store.files[oldNorm]) {
+    if (store.files[newNorm] && oldNorm !== newNorm) {
+      throw new Error(`目标文档已存在：${newNorm}`);
+    }
+    store.files[newNorm] = store.files[oldNorm];
+    if (oldNorm !== newNorm) delete store.files[oldNorm];
+  } else if (store.folders[oldNorm]) {
+    if (newNorm.startsWith(`${oldNorm}/`)) {
+      throw new Error('不能将文件夹移动到自身目录内');
+    }
+    const prefix = `${oldNorm}/`;
+    const nextFolders: Record<string, number> = {};
+    for (const [k, v] of Object.entries(store.folders)) {
+      if (k === oldNorm) nextFolders[newNorm] = v;
+      else if (k.startsWith(prefix)) nextFolders[`${newNorm}/${k.slice(prefix.length)}`] = v;
+      else nextFolders[k] = v;
+    }
+    const nextFiles: Record<string, { content: string; updatedAt: number }> = {};
+    for (const [k, v] of Object.entries(store.files)) {
+      if (k.startsWith(prefix)) nextFiles[`${newNorm}/${k.slice(prefix.length)}`] = v;
+      else nextFiles[k] = v;
+    }
+    store.folders = nextFolders;
+    store.files = nextFiles;
+  }
+  return toVirtualDocPath(oldParsed.rootId, newNorm);
+}
+
+/** 在官网内存沙盒中删除指定文档或文件夹（不触碰浏览器 localStorage） */
+export function demoDocsDelete(virtualPath: string, defaultConfig: AppConfig): void {
+  ensureDemoState(defaultConfig);
+  const parsed = parseVirtualDocPath(virtualPath);
+  const store = parsed.rootId === DEMO_EXT_ROOT_ID ? memExtDocs! : memDocs!;
+  const norm = normalizeDocRelPath(parsed.relPath);
+  const prefix = `${norm}/`;
+  delete store.files[norm];
+  delete store.folders[norm];
+  for (const k of Object.keys(store.files)) {
+    if (k.startsWith(prefix)) delete store.files[k];
+  }
+  for (const k of Object.keys(store.folders)) {
+    if (k.startsWith(prefix)) delete store.folders[k];
+  }
+}
+
+export function demoDocsSearch(
+  query: string,
+  defaultConfig: AppConfig,
+  rootId?: string | null,
+): DocSearchHit[] {
   ensureDemoState(defaultConfig);
   const q = query.trim().toLowerCase();
   if (!q) return [];
+  if (rootId && rootId !== DEMO_EXT_ROOT_ID) return [];
+  const store = rootId === DEMO_EXT_ROOT_ID ? memExtDocs! : memDocs!;
   const hits: DocSearchHit[] = [];
-  for (const [relPath, file] of Object.entries(memDocs!.files)) {
+  for (const [relPath, file] of Object.entries(store.files)) {
     const name = getBaseName(relPath);
     if (
       relPath.toLowerCase().includes(q) ||
@@ -541,7 +739,12 @@ export function demoDocsSearch(query: string, defaultConfig: AppConfig): DocSear
           .split(/\r?\n/)
           .map((l) => l.trim())
           .find((l) => l.toLowerCase().includes(q)) || '';
-      hits.push({ relPath, name, snippet: snippet.slice(0, 100), updatedAt: file.updatedAt });
+      hits.push({
+        relPath: toVirtualDocPath(rootId, relPath),
+        name,
+        snippet: snippet.slice(0, 100),
+        updatedAt: file.updatedAt,
+      });
     }
   }
   return hits;

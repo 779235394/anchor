@@ -44,6 +44,7 @@ import {
   type AbsorbedFileRoot,
   type DocRootInfo,
 } from '@/domain/docRoots';
+import { isWebsiteDemoMode } from '@/services/demoMode';
 import {
   defaultQuickCaptureShortcut,
   defaultStickyShortcut,
@@ -376,7 +377,7 @@ function createDefaultViewState(today: string): ViewStateSlice {
         viewMode: 'view' as KnowledgeViewModeKey,
         editSourceMode: false,
         sidebarCollapsed: false,
-        tocOpen: false,
+        tocOpen: true,
         tocFloating: savedKb.tocFloating,
         openTabs: [],
         pinnedTabs: [],
@@ -1066,7 +1067,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
       });
 
       syncTrayForData(next, effectiveConfig.lang, true);
-      if (isTauriRuntime()) {
+      if (isTauriRuntime() || isWebsiteDemoMode()) {
         void get().refreshDocRoots();
       }
 
@@ -1589,7 +1590,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
       set({ view: 'knowledge', inspector: null, activeDocPath: relPath });
     },
     refreshDocRoots: async () => {
-      if (!isTauriRuntime()) {
+      if (!isTauriRuntime() && !isWebsiteDemoMode()) {
         set({ docRoots: [] });
         return [];
       }

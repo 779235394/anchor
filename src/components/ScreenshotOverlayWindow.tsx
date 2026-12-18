@@ -1398,31 +1398,45 @@ export const ScreenshotOverlayWindow: React.FC = () => {
     [selection, paragraphBlocks, isMac, ocrResult, ensureOcrForSelection, executeTranslation],
   );
 
+  /** 复制当前选中的 OCR 文字或全部识别/翻译文本，并在复制成功后立即关闭截图窗口 */
   const handleCopyActiveText = useCallback(
     async (preferSelection = true) => {
+      if (busy) return;
       const rawSelected = preferSelection ? (window.getSelection()?.toString() ?? '') : '';
       const selected = rawSelected.trim().length > 0 ? rawSelected : '';
       let textToCopy = selected;
-      let label = isEn ? 'Copied selected text' : '已复制选中文字';
 
       if (!textToCopy) {
         if (tool === 'translate' && renderedTranslations.length > 0 && !showOriginalCompare) {
           textToCopy = renderedTranslations.map((b) => b.translatedText).join('\n');
-          label = isEn ? 'Copied translation' : '已复制全部译文';
         } else if (ocrResult?.fullText) {
           textToCopy = ocrResult.fullText;
-          label = isEn ? 'Copied all text' : '已复制全部文字';
         }
       }
       if (!textToCopy) return;
+      const capturedSessionId = activeSessionIdRef.current;
+      setBusy(true);
       try {
         await screenshotOcrApi.copyText(textToCopy);
-        showTransientInfo(label);
+        window.getSelection()?.removeAllRanges();
+        clearOverlayIfSameSession(capturedSessionId);
       } catch (err) {
         showTransientError(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (activeSessionIdRef.current === capturedSessionId || activeSessionIdRef.current === null) {
+          setBusy(false);
+        }
       }
     },
-    [tool, renderedTranslations, showOriginalCompare, ocrResult, isEn, showTransientInfo, showTransientError],
+    [
+      busy,
+      tool,
+      renderedTranslations,
+      showOriginalCompare,
+      ocrResult,
+      clearOverlayIfSameSession,
+      showTransientError,
+    ],
   );
 
   const handleDownloadMissingPacks = useCallback(async () => {
@@ -2560,8 +2574,9 @@ export const ScreenshotOverlayWindow: React.FC = () => {
                   <div className="w-px h-4" style={{ background: 'var(--hairline)' }} />
                   <button
                     type="button"
+                    disabled={busy}
                     onClick={() => void handleCopyActiveText(true)}
-                    className="px-2.5 py-0.5 rounded-full font-medium flex items-center gap-1 cursor-pointer hover:opacity-90"
+                    className="px-2.5 py-0.5 rounded-full font-medium flex items-center gap-1 cursor-pointer hover:opacity-90 disabled:opacity-50"
                     style={{ background: 'var(--accent)', color: 'var(--accent-ink)' }}
                   >
                     <Copy className="w-3 h-3" />
@@ -2674,8 +2689,9 @@ export const ScreenshotOverlayWindow: React.FC = () => {
                         </button>
                         <button
                           type="button"
+                          disabled={busy}
                           onClick={() => void handleCopyActiveText(true)}
-                          className="px-2 py-0.5 rounded-full hover:bg-[var(--bg-subtle-hover)] flex items-center gap-1 cursor-pointer"
+                          className="px-2 py-0.5 rounded-full hover:bg-[var(--bg-subtle-hover)] flex items-center gap-1 cursor-pointer disabled:opacity-50"
                           style={{ color: 'var(--text-1)' }}
                         >
                           <Copy className="w-3 h-3" />

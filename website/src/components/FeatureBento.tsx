@@ -1,20 +1,26 @@
-import { useState } from 'react';
+import { useState, type MouseEvent } from 'react';
 import { motion, useReducedMotion } from 'motion/react';
 import {
+  BookOpenText,
   Camera,
+  Check,
   CheckCircle,
   ClipboardText,
   ClockCounterClockwise,
   Command,
   Crop,
+  FolderOpen,
   Image,
   Keyboard,
   MagnifyingGlass,
+  Moon,
   Palette,
   PencilSimple,
   PushPin,
   ShieldCheck,
   Star,
+  Sun,
+  Trash,
 } from '@phosphor-icons/react';
 import type { AccentKey, Lang, SiteCopy, ThemeMode } from '@/i18n/copy';
 import { SpecularCard } from './SpecularCard';
@@ -24,20 +30,24 @@ interface FeatureBentoProps {
   lang: Lang;
   theme: ThemeMode;
   accent: AccentKey;
+  onToggleTheme: (event?: MouseEvent<HTMLButtonElement>) => void;
   onSelectAccent: (accent: AccentKey) => void;
   primaryCtaLabel: string;
 }
 
 const ACCENT_SWATCHES: Array<{ key: AccentKey; color: string }> = [
-  { key: 'brass', color: '#C9A063' },
-  { key: 'blue', color: '#3D8EF0' },
-  { key: 'chart', color: '#6AAFCF' },
-  { key: 'green', color: '#4CC38A' },
-  { key: 'graphite', color: '#B4B6BA' },
+  { key: 'brass', color: '#D2AA6B' },
+  { key: 'blue', color: '#4A9BFF' },
+  { key: 'chart', color: '#70B9DC' },
+  { key: 'green', color: '#4ECA90' },
+  { key: 'graphite', color: '#C0C8D0' },
 ];
 
-/** 返回截图演示三阶段对应的中文/英文说明文本 */
-function resolveShotStageCopy(stage: 'window' | 'annotate' | 'pin', lang: Lang): string {
+type ShotStageKey = 'window' | 'annotate' | 'translate' | 'pin';
+type MdLensKey = 'read' | 'edit' | 'source' | 'split';
+
+/** 返回截图演示四阶段对应的中文/英文说明文本 */
+function resolveShotStageCopy(stage: ShotStageKey, lang: Lang): string {
   if (stage === 'window') {
     return lang === 'zh'
       ? '零编码冻结当前屏幕并高亮鼠标所在窗口；单击锁定、双击复制，拖动进入自由框选。'
@@ -48,14 +58,32 @@ function resolveShotStageCopy(stage: 'window' | 'annotate' | 'pin', lang: Lang):
       ? '支持 8× 像素放大镜按 C 取色、3 档画笔马赛克，以及支持原地二次编辑的高精度文字标注。'
       : '8× pixel magnifier with C color pick, 3-size brush mosaic, and IME-safe re-editable text annotations.';
   }
+  if (stage === 'translate') {
+    return lang === 'zh'
+      ? '内置原生离线 OCR 原图划选复制与 9 语种离线原位覆盖翻译，智能取色平滑盖住原文且不截断长段落。'
+      : 'Native offline OCR text selection plus 9-language offline overlay translation with background color matching and zero truncation.';
+  }
   return lang === 'zh'
     ? '贴图悬浮于全屏应用之上且锁定宽高比，支持 25%–400% 滚轮缩放、4 档透明度并自动存入剪贴板历史。'
     : 'Floats above fullscreen apps with aspect-ratio lock, 25%–400% wheel zoom, 4 opacity presets, and clipboard history sync.';
 }
 
+/** 返回截图演示四阶段顶部徽章文字 */
+function resolveShotBadge(stage: ShotStageKey, lang: Lang): string {
+  if (stage === 'window') return 'Anchor · 1440 × 900';
+  if (stage === 'annotate') {
+    return lang === 'zh' ? '矩形 · 箭头 · 马赛克 · 文字 · 撤销' : 'Rect · Arrow · Mosaic · Text · Undo';
+  }
+  if (stage === 'translate') {
+    return lang === 'zh' ? 'O 离线提字 · L 九语种原位翻译' : 'O Offline OCR · L 9-Lang Overlay';
+  }
+  return lang === 'zh' ? '跨全屏等比贴图 · 125%' : 'Aspect-Locked Pin · 125%';
+}
+
 const SEARCH_CORPUS = [
+  { id: 's0', kindZh: '外部目录', kindEn: 'External', zh: 'product-docs / release-plan-v2.md', en: 'product-docs / release-plan-v2.md' },
   { id: 's1', kindZh: '日程排期', kindEn: 'Schedule', zh: '十二月迭代排期与农历视图', en: 'December sprint calendar & lunar view' },
-  { id: 's2', kindZh: '海图室', kindEn: 'Chartroom', zh: 'v1.5 深海液态玻璃设计语言规范.md', en: 'v1.5 Deep Sea Liquid Glass design spec.md' },
+  { id: 's2', kindZh: '知识库', kindEn: 'Docs', zh: 'v1.6 多文件夹直开与多主题使用指南.md', en: 'v1.6 multi-folder & multi-theme guide.md' },
   { id: 's3', kindZh: 'PDF', kindEn: 'PDF', zh: '产品架构评审与接口规范手册.pdf', en: 'Architecture review & API specification.pdf' },
   { id: 's4', kindZh: '待办', kindEn: 'Task', zh: '核查 Git 同步记录级 LWW 合并用例', en: 'Verify Git record-level LWW merge suite' },
 ];
@@ -77,8 +105,8 @@ const CLOTHESLINE_DEMO_CARDS = [
   {
     id: 'c2',
     kind: 'color' as const,
-    titleZh: '黄铜主色',
-    titleEn: 'Brass Accent',
+    titleZh: '界面主色值',
+    titleEn: 'Primary Accent',
     subZh: '色值 · 2 分钟前 · Figma',
     subEn: 'Color · 2m ago · Figma',
     meta: '#C9A063',
@@ -107,13 +135,17 @@ export function FeatureBento({
   lang,
   theme,
   accent,
+  onToggleTheme,
   onSelectAccent,
   primaryCtaLabel,
 }: FeatureBentoProps) {
   const reduceMotion = useReducedMotion();
   const [query, setQuery] = useState('');
   const [clipQuery, setClipQuery] = useState('');
-  const [shotStage, setShotStage] = useState<'window' | 'annotate' | 'pin'>('window');
+  const [shotStage, setShotStage] = useState<ShotStageKey>('translate');
+  const [compareOriginal, setCompareOriginal] = useState(false);
+  const [mdLens, setMdLens] = useState<MdLensKey>('split');
+  const [folderTab, setFolderTab] = useState<'external' | 'workspace'>('external');
   const [pasted, setPasted] = useState(false);
   const [snapshotVerified, setSnapshotVerified] = useState(false);
 
@@ -131,8 +163,22 @@ export function FeatureBento({
 
   const bannerArt =
     theme === 'dark'
-      ? `${import.meta.env.BASE_URL}images/obsidian-glass-art.jpg`
-      : `${import.meta.env.BASE_URL}images/porcelain-glass-art.jpg`;
+      ? `${import.meta.env.BASE_URL}images/hero-dark.webp`
+      : `${import.meta.env.BASE_URL}images/hero-light.webp`;
+
+  let compareBtnLabel = lang === 'zh' ? '按住对比原文' : 'Hold for Original';
+  if (compareOriginal) {
+    compareBtnLabel = lang === 'zh' ? '正在对比英文原图' : 'Showing Original';
+  }
+
+  let translatePreviewText = resolveShotStageCopy('translate', lang);
+  if (compareOriginal) {
+    translatePreviewText =
+      'Translate nine languages in-place offline with smart background matching and zero truncation.';
+  } else if (lang === 'zh') {
+    translatePreviewText =
+      '支持 9 种常用语言本机离线原位互译，智能取色平滑覆盖原文，长段落译文完整展示零截断。';
+  }
 
   return (
     <section id="highlights" className="relative py-20 sm:py-28">
@@ -155,8 +201,190 @@ export function FeatureBento({
           </p>
         </motion.div>
 
-        {/* Exact 6-Cell Asymmetric Grid: 7+5, 4+4+4, 12 */}
+        {/* v1.4.0 & v1.6.0 Flagship Row (7+5): Markdown Engine + Direct Multi-Folder */}
         <div className="mt-10 grid grid-cols-1 gap-5 lg:grid-cols-12">
+          <motion.div
+            initial={reduceMotion ? false : { opacity: 0, y: 20 }}
+            whileInView={{ opacity: 1, y: 0 }}
+            viewport={{ once: true, amount: 0.2 }}
+            transition={{ duration: 0.48 }}
+            className="lg:col-span-7"
+          >
+            <SpecularCard className="site-glass-shell flex h-full flex-col justify-between rounded-[22px] border p-6">
+              <div>
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5">
+                    <BookOpenText size={20} weight="duotone" style={{ color: 'var(--accent)' }} />
+                    <h3 className="text-[18px] font-semibold" style={{ color: 'var(--text-1)' }}>
+                      {copy.bento.markdownTitle}
+                    </h3>
+                  </div>
+                  <div className="flex items-center gap-1 rounded-full border p-1 text-[11.5px]" style={{ background: 'var(--bg-subtle)', borderColor: 'var(--hairline-soft)' }}>
+                    {(
+                      [
+                        { id: 'read', zh: '阅读', en: 'Read' },
+                        { id: 'edit', zh: '编辑', en: 'Edit' },
+                        { id: 'source', zh: '源码', en: 'Source' },
+                        { id: 'split', zh: '分屏', en: 'Split' },
+                      ] as const
+                    ).map((mode) => {
+                      const active = mdLens === mode.id;
+                      return (
+                        <button
+                          key={mode.id}
+                          type="button"
+                          onClick={() => setMdLens(mode.id)}
+                          className="rounded-full px-2.5 py-0.5 font-semibold transition-colors"
+                          style={{
+                            background: active ? 'var(--accent)' : 'transparent',
+                            color: active ? 'var(--accent-ink)' : 'var(--text-2)',
+                          }}
+                        >
+                          {lang === 'zh' ? mode.zh : mode.en}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+                <p className="mt-2 text-[14px] leading-[1.6]" style={{ color: 'var(--text-2)' }}>
+                  {copy.bento.markdownDesc}
+                </p>
+              </div>
+
+              <div className="site-card mt-4 grid grid-cols-1 gap-3 rounded-[16px] p-4 sm:grid-cols-2">
+                {(mdLens === 'source' || mdLens === 'split') && (
+                  <div
+                    className={mdLens === 'source' ? 'rounded-[12px] border p-3.5 font-mono text-[11.5px] leading-[1.7] sm:col-span-2' : 'rounded-[12px] border p-3.5 font-mono text-[11.5px] leading-[1.7]'}
+                    style={{ background: 'var(--bg-canvas-elevated)', borderColor: 'var(--hairline-soft)', color: 'var(--text-2)' }}
+                  >
+                    <div style={{ color: 'var(--accent)' }}># {lang === 'zh' ? 'Markdown 长文写作引擎' : 'Markdown Writing Engine'}</div>
+                    <div>&gt; [!TIP] {lang === 'zh' ? '支持 Typora 快捷键与斜杠菜单' : 'Typora shortcuts & slash menu'}</div>
+                    <div>$$e^{'{i\\pi}'} + 1 = 0$$</div>
+                    <div>```mermaid → graph LR; A--&gt;B; ```</div>
+                  </div>
+                )}
+
+                {(mdLens === 'read' || mdLens === 'edit' || mdLens === 'split') && (
+                  <div
+                    className={mdLens === 'split' ? 'rounded-[12px] border p-3.5 text-[12.5px] leading-[1.65]' : 'rounded-[12px] border p-3.5 text-[12.5px] leading-[1.65] sm:col-span-2'}
+                    style={{ background: 'var(--bg-card-solid)', borderColor: 'var(--hairline-soft)' }}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <strong style={{ color: 'var(--text-1)' }}>
+                        {lang === 'zh' ? 'Markdown 长文写作引擎' : 'Markdown Writing Engine'}
+                      </strong>
+                      {mdLens === 'edit' && (
+                        <span className="rounded px-2 py-0.5 font-mono text-[10.5px]" style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}>
+                          B / I / H2 / /slash
+                        </span>
+                      )}
+                    </div>
+                    <div
+                      className="mt-2 rounded-r-md border-l-2 px-2.5 py-1.5 text-[11.5px]"
+                      style={{ borderColor: 'var(--status-green)', background: 'var(--status-green-soft)', color: 'var(--text-1)' }}
+                    >
+                      {lang === 'zh' ? 'KaTeX 公式、Mermaid 图表、40 门语言高亮与 A4 矢量 PDF 导出' : 'KaTeX math, Mermaid diagrams, 40-lang code & A4 vector PDF export'}
+                    </div>
+                    <div className="mt-2.5 flex flex-wrap gap-1.5 text-[11px]" style={{ color: 'var(--text-3)' }}>
+                      <span className="rounded-full px-2 py-0.5" style={{ background: 'var(--bg-subtle)' }}>A4 PDF</span>
+                      <span className="rounded-full px-2 py-0.5" style={{ background: 'var(--bg-subtle)' }}>HTML</span>
+                      <span className="rounded-full px-2 py-0.5" style={{ background: 'var(--bg-subtle)' }}>2× PNG</span>
+                      <span className="rounded-full px-2 py-0.5" style={{ background: 'var(--bg-subtle)' }}>
+                        {lang === 'zh' ? '近 20 份历史 Diff' : '20 Local Diffs'}
+                      </span>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </SpecularCard>
+          </motion.div>
+
+          <motion.div
+            initial={reduceMotion ? false : { opacity: 0, y: 20 }}
+            whileInView={{ opacity: 1, y: 0 }}
+            viewport={{ once: true, amount: 0.2 }}
+            transition={{ duration: 0.48, delay: 0.06 }}
+            className="site-card flex flex-col justify-between rounded-[22px] p-6 lg:col-span-5"
+          >
+            <div>
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <FolderOpen size={20} weight="duotone" style={{ color: 'var(--accent)' }} />
+                  <h3 className="text-[18px] font-semibold" style={{ color: 'var(--text-1)' }}>
+                    {copy.bento.multiFolderTitle}
+                  </h3>
+                </div>
+                <div className="flex items-center gap-1">
+                  <kbd className="site-kbd">⌘</kbd>
+                  <kbd className="site-kbd">⇧</kbd>
+                  <kbd className="site-kbd">O</kbd>
+                </div>
+              </div>
+              <p className="mt-2 text-[14px] leading-[1.6]" style={{ color: 'var(--text-2)' }}>
+                {copy.bento.multiFolderDesc}
+              </p>
+            </div>
+
+            <div className="mt-4 space-y-2.5">
+              <div className="grid grid-cols-2 gap-1.5 rounded-[12px] p-1" style={{ background: 'var(--bg-subtle)' }}>
+                <button
+                  type="button"
+                  onClick={() => setFolderTab('external')}
+                  className="rounded-[9px] px-2.5 py-1.5 text-[12px] font-semibold transition-all"
+                  style={{
+                    background: folderTab === 'external' ? 'var(--accent)' : 'transparent',
+                    color: folderTab === 'external' ? 'var(--accent-ink)' : 'var(--text-2)',
+                  }}
+                >
+                  {lang === 'zh' ? '外部目录 product-docs' : 'External product-docs'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFolderTab('workspace')}
+                  className="rounded-[9px] px-2.5 py-1.5 text-[12px] font-semibold transition-all"
+                  style={{
+                    background: folderTab === 'workspace' ? 'var(--accent)' : 'transparent',
+                    color: folderTab === 'workspace' ? 'var(--accent-ink)' : 'var(--text-2)',
+                  }}
+                >
+                  {lang === 'zh' ? '工作区知识库' : 'Workspace Docs'}
+                </button>
+              </div>
+
+              <div className="rounded-[14px] border p-3.5 text-[12.5px] leading-[1.65]" style={{ background: 'var(--bg-canvas-elevated)', borderColor: 'var(--hairline-soft)' }}>
+                {folderTab === 'external' ? (
+                  <>
+                    <div className="flex items-center justify-between font-mono text-[11.5px]" style={{ color: 'var(--accent)' }}>
+                      <span>~/Projects/product-docs/release-plan-v2.md</span>
+                      <span style={{ color: 'var(--status-green)' }}>{lang === 'zh' ? '原地读写' : 'In-Place'}</span>
+                    </div>
+                    <p className="mt-1.5" style={{ color: 'var(--text-2)' }}>
+                      {lang === 'zh'
+                        ? '外部切分支自动热刷新，图片存入同名 .assets/ 且保留原 CRLF / BOM，绝不污染工作区 Git。'
+                        : 'Hot-reloads across Git branches, stores images in sibling .assets/, and preserves CRLF/BOM.'}
+                    </p>
+                  </>
+                ) : (
+                  <>
+                    <div className="flex items-center justify-between font-mono text-[11.5px]" style={{ color: 'var(--accent)' }}>
+                      <span>docs/架构评审手册.pdf</span>
+                      <span style={{ color: 'var(--status-sky)' }}>{lang === 'zh' ? '双栏对照' : 'PDF Split'}</span>
+                    </div>
+                    <p className="mt-1.5" style={{ color: 'var(--text-2)' }}>
+                      {lang === 'zh'
+                        ? '与外部项目文档并列展示，边读离线高清 PDF 边写 Markdown 方案，支持引用直达。'
+                        : 'Read offline PDFs side by side with external Markdown drafts using fuzzy document links.'}
+                    </p>
+                  </>
+                )}
+                <div className="mt-2.5 flex items-center gap-1.5 text-[11.5px] font-medium" style={{ color: 'var(--status-green)' }}>
+                  <Trash size={14} weight="duotone" />
+                  <span>{lang === 'zh' ? '所有删除均移入系统废纸篓 / 回收站，误删可一键撤销' : 'All deletes move safely to OS Trash / Recycle Bin'}</span>
+                </div>
+              </div>
+            </div>
+          </motion.div>
+
           {/* Cell 1 (7 cols): Live Interactive Spotlight Search */}
           <motion.div
             initial={reduceMotion ? false : { opacity: 0, y: 20 }}
@@ -252,33 +480,66 @@ export function FeatureBento({
               </p>
             </div>
 
-            <div className="mt-6 flex flex-wrap gap-2">
-              {ACCENT_SWATCHES.map((sw) => {
-                const active = accent === sw.key;
-                return (
-                  <button
-                    key={sw.key}
-                    type="button"
-                    onClick={() => onSelectAccent(sw.key)}
-                    className="flex items-center gap-2 rounded-[12px] border px-3 py-2.5 text-left transition-all"
-                    style={{
-                      background: active ? 'var(--accent-soft)' : 'var(--bg-subtle)',
-                      borderColor: active ? 'var(--accent)' : 'var(--hairline-soft)',
-                    }}
-                  >
-                    <span
-                      className="h-3.5 w-3.5 shrink-0 rounded-full"
+            <div className="mt-6 space-y-4">
+              <div className="grid grid-cols-2 gap-1.5 rounded-[12px] p-1" style={{ background: 'var(--bg-subtle)' }}>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    if (theme !== 'dark') onToggleTheme(e);
+                  }}
+                  className="flex items-center justify-center gap-1.5 rounded-[9px] px-3 py-1.5 text-[12.5px] font-semibold transition-all"
+                  style={{
+                    background: theme === 'dark' ? 'var(--accent)' : 'transparent',
+                    color: theme === 'dark' ? 'var(--accent-ink)' : 'var(--text-2)',
+                  }}
+                >
+                  <Moon size={14} weight="duotone" />
+                  <span>{lang === 'zh' ? '深色模式' : 'Dark Mode'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    if (theme !== 'light') onToggleTheme(e);
+                  }}
+                  className="flex items-center justify-center gap-1.5 rounded-[9px] px-3 py-1.5 text-[12.5px] font-semibold transition-all"
+                  style={{
+                    background: theme === 'light' ? 'var(--accent)' : 'transparent',
+                    color: theme === 'light' ? 'var(--accent-ink)' : 'var(--text-2)',
+                  }}
+                >
+                  <Sun size={14} weight="duotone" />
+                  <span>{lang === 'zh' ? '浅色模式' : 'Light Mode'}</span>
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-3">
+                {ACCENT_SWATCHES.map((sw) => {
+                  const active = accent === sw.key;
+                  return (
+                    <button
+                      key={sw.key}
+                      type="button"
+                      onClick={() => onSelectAccent(sw.key)}
+                      aria-label={copy.bento.accentNames[sw.key]}
+                      title={copy.bento.accentNames[sw.key]}
+                      className="flex h-10 w-10 items-center justify-center rounded-full border transition-transform hover:scale-105"
                       style={{
                         background: sw.color,
-                        boxShadow: active ? `0 0 0 3px color-mix(in srgb, ${sw.color} 32%, transparent)` : 'none',
+                        borderColor: active ? 'var(--text-1)' : 'transparent',
+                        boxShadow: active ? `0 0 0 3px color-mix(in srgb, ${sw.color} 35%, transparent)` : 'none',
                       }}
-                    />
-                    <span className="text-[12.5px] font-semibold" style={{ color: 'var(--text-1)' }}>
-                      {copy.bento.accentNames[sw.key]}
-                    </span>
-                  </button>
-                );
-              })}
+                    >
+                      {active && <Check size={16} weight="bold" color="#111820" />}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <p className="text-[12px]" style={{ color: 'var(--text-3)' }}>
+                {lang === 'zh'
+                  ? '支持深浅双模式与 5 组主题配色，点击实时同步整页与桌面端沙箱'
+                  : 'Dark/light modes + 5 palettes synced live across page and desktop sandbox'}
+              </p>
             </div>
           </motion.div>
 
@@ -298,12 +559,6 @@ export function FeatureBento({
                     <h3 className="text-[18px] font-semibold" style={{ color: 'var(--text-1)' }}>
                       {copy.bento.clotheslineTitle}
                     </h3>
-                    <span
-                      className="rounded-full px-2 py-0.5 text-[10.5px] font-semibold"
-                      style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
-                    >
-                      v1.1.0
-                    </span>
                   </div>
                   <div className="flex items-center gap-1">
                     <kbd className="site-kbd">⌥</kbd>
@@ -474,14 +729,15 @@ export function FeatureBento({
               </p>
             </div>
 
-            {/* Interactive 3-Stage Screenshot Workflow Preview */}
+            {/* Interactive 4-Stage Screenshot + Offline OCR Translation Workflow Preview */}
             <div className="mt-4 space-y-3">
-              <div className="grid grid-cols-3 gap-1.5 rounded-[12px] p-1" style={{ background: 'var(--bg-subtle)' }}>
+              <div className="grid grid-cols-4 gap-1 rounded-[12px] p-1" style={{ background: 'var(--bg-subtle)' }}>
                 {(
                   [
-                    { id: 'window', zh: '窗口预选', en: 'Auto Snap' },
-                    { id: 'annotate', zh: '5 项标注', en: 'Annotate' },
-                    { id: 'pin', zh: '屏幕贴图', en: 'Screen Pin' },
+                    { id: 'window', zh: '窗口预选', en: 'Snap' },
+                    { id: 'annotate', zh: '5 项标注', en: 'Draw' },
+                    { id: 'translate', zh: '离线翻译', en: 'OCR/Tr' },
+                    { id: 'pin', zh: '屏幕贴图', en: 'Pin' },
                   ] as const
                 ).map((step) => {
                   const active = shotStage === step.id;
@@ -489,8 +745,11 @@ export function FeatureBento({
                     <button
                       key={step.id}
                       type="button"
-                      onClick={() => setShotStage(step.id)}
-                      className="rounded-[9px] px-2 py-1.5 text-[12px] font-semibold transition-all cursor-pointer"
+                      onClick={() => {
+                        setShotStage(step.id);
+                        setCompareOriginal(false);
+                      }}
+                      className="rounded-[9px] px-1.5 py-1.5 text-[11.5px] font-semibold transition-all cursor-pointer"
                       style={{
                         background: active ? 'var(--accent)' : 'transparent',
                         color: active ? 'var(--accent-ink)' : 'var(--text-2)',
@@ -503,37 +762,59 @@ export function FeatureBento({
               </div>
 
               <div
-                className="relative flex h-[142px] flex-col justify-between overflow-hidden rounded-[14px] border p-3.5"
+                className="relative flex min-h-[152px] flex-col justify-between overflow-hidden rounded-[14px] border p-3.5"
                 style={{
-                  background: theme === 'dark' ? 'rgba(9, 13, 22, 0.85)' : 'rgba(241, 245, 249, 0.9)',
+                  background: theme === 'dark' ? 'rgba(13, 21, 29, 0.90)' : 'rgba(241, 246, 248, 0.94)',
                   borderColor: 'var(--accent)',
                   boxShadow: '0 0 0 1px color-mix(in srgb, var(--accent) 30%, transparent)',
                 }}
               >
-                <div className="flex items-center justify-between text-[11px]">
+                <div className="flex items-center justify-between gap-2 text-[11px]">
                   <span
                     className="inline-flex items-center gap-1.5 rounded-md px-2 py-0.5 font-mono text-[10.5px] font-semibold text-white"
                     style={{ background: 'rgba(15, 23, 42, 0.88)' }}
                   >
-                    {shotStage === 'window' && (lang === 'zh' ? 'Anchor · 1440 × 900' : 'Anchor · 1440 × 900')}
-                    {shotStage === 'annotate' && (lang === 'zh' ? '矩形 · 箭头 · 马赛克 · 文字 · 撤销' : 'Rect · Arrow · Mosaic · Text · Undo')}
-                    {shotStage === 'pin' && (lang === 'zh' ? '跨全屏等比贴图 · 125%' : 'Aspect-Locked Pin · 125%')}
+                    {resolveShotBadge(shotStage, lang)}
                   </span>
-                  <PushPin
-                    size={15}
-                    weight={shotStage === 'pin' ? 'fill' : 'duotone'}
-                    style={{ color: 'var(--accent)' }}
-                  />
+                  {shotStage === 'translate' ? (
+                    <button
+                      type="button"
+                      onPointerDown={() => setCompareOriginal(true)}
+                      onPointerUp={() => setCompareOriginal(false)}
+                      onPointerLeave={() => setCompareOriginal(false)}
+                      onClick={() => setCompareOriginal((v) => !v)}
+                      className="rounded-full border px-2.5 py-0.5 text-[10.5px] font-semibold transition-colors"
+                      style={{
+                        borderColor: 'var(--accent)',
+                        background: compareOriginal ? 'var(--accent)' : 'var(--accent-soft)',
+                        color: compareOriginal ? 'var(--accent-ink)' : 'var(--accent)',
+                      }}
+                    >
+                      {compareBtnLabel}
+                    </button>
+                  ) : (
+                    <PushPin
+                      size={15}
+                      weight={shotStage === 'pin' ? 'fill' : 'duotone'}
+                      style={{ color: 'var(--accent)' }}
+                    />
+                  )}
                 </div>
 
-                <p className="text-[12.5px] leading-[1.6]" style={{ color: 'var(--text-1)' }}>
-                  {resolveShotStageCopy(shotStage, lang)}
-                </p>
+                {shotStage === 'translate' ? (
+                  <p className="my-2 text-[12.5px] leading-[1.6]" style={{ color: 'var(--text-1)' }}>
+                    {translatePreviewText}
+                  </p>
+                ) : (
+                  <p className="my-2 text-[12.5px] leading-[1.6]" style={{ color: 'var(--text-1)' }}>
+                    {resolveShotStageCopy(shotStage, lang)}
+                  </p>
+                )}
 
                 <div className="flex items-center gap-2 font-mono text-[10.5px]" style={{ color: 'var(--text-3)' }}>
                   <span>~53ms RGBA</span>
                   <span>·</span>
-                  <span>{lang === 'zh' ? '零额外权限' : 'Zero Extra Perms'}</span>
+                  <span>{lang === 'zh' ? '9 语种离线原位翻译' : '9-Lang Offline'}</span>
                   <span>·</span>
                   <span>{lang === 'zh' ? '最多 10 张贴图' : 'Up to 10 Pins'}</span>
                 </div>

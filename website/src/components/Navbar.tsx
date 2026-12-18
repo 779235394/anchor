@@ -1,10 +1,11 @@
+import type { MouseEvent } from 'react';
 import { DownloadSimple, Moon, Sun, Translate } from '@phosphor-icons/react';
 import type { SiteCopy, ThemeMode } from '@/i18n/copy';
 
 interface NavbarProps {
   copy: SiteCopy;
   theme: ThemeMode;
-  onToggleTheme: () => void;
+  onToggleTheme: (event?: MouseEvent<HTMLButtonElement>) => void;
   onToggleLang: () => void;
   primaryCtaLabel: string;
 }

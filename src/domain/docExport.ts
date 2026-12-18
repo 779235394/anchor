@@ -639,6 +639,20 @@ ${extraMathCss}
 }
 
 /**
+ * 将含 foreignObject 的 SVG 编码为内联 Base64 Data URL。
+ * 规避 macOS WKWebView 对 blob: URL SVG 绘制到 Canvas 时触发跨源污染（SecurityError: The operation is insecure.）。
+ */
+export function encodeSvgMarkupToDataUrl(svgMarkup: string): string {
+  const bytes = new TextEncoder().encode(svgMarkup);
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return `data:image/svg+xml;base64,${btoa(binary)}`;
+}
+
+/**
  * 通过 Shadow DOM 隔离测量 + 原生 SVG foreignObject + 离屏 Canvas 渲染高清 PNG 长图字节流（严禁污染主窗口全局样式）。
  */
 export async function renderDocToLongPngBytes(options: {
@@ -744,40 +758,35 @@ export async function renderDocToLongPngBytes(options: {
     </foreignObject>
   </svg>`;
 
-  const svgBlob = new Blob([svgMarkup], { type: 'image/svg+xml;charset=utf-8' });
-  const svgUrl = URL.createObjectURL(svgBlob);
-  try {
-    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-      const el = new Image();
-      el.onload = () => resolve(el);
-      el.onerror = () => reject(new Error('渲染长图画布失败'));
-      el.src = svgUrl;
-    });
+  const svgUrl = encodeSvgMarkupToDataUrl(svgMarkup);
+  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const el = new Image();
+    el.onload = () => resolve(el);
+    el.onerror = () => reject(new Error('渲染长图画布失败'));
+    el.src = svgUrl;
+  });
 
-    // 动态适配像素缩放倍率，确保 Canvas 像素高度不超过浏览器 15000px 安全上限防白屏
-    let scale = 2;
-    if (measuredHeight * scale > 15000) {
-      scale = Math.max(1, Number((15000 / measuredHeight).toFixed(2)));
-    }
-    const canvas = document.createElement('canvas');
-    canvas.width = Math.round(cardWidth * scale);
-    canvas.height = Math.round(measuredHeight * scale);
-    const ctx = canvas.getContext('2d');
-    if (!ctx) throw new Error('无法初始化离屏画布上下文');
-    ctx.fillStyle = bg;
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    ctx.scale(scale, scale);
-    ctx.drawImage(img, 0, 0);
-
-    const pngBlob = await new Promise<Blob>((resolve, reject) => {
-      canvas.toBlob((blob) => {
-        if (blob) resolve(blob);
-        else reject(new Error('编码 PNG 长图失败'));
-      }, 'image/png');
-    });
-    const buf = await pngBlob.arrayBuffer();
-    return new Uint8Array(buf);
-  } finally {
-    URL.revokeObjectURL(svgUrl);
+  // 动态适配像素缩放倍率，确保 Canvas 像素高度不超过浏览器 15000px 安全上限防白屏
+  let scale = 2;
+  if (measuredHeight * scale > 15000) {
+    scale = Math.max(1, Number((15000 / measuredHeight).toFixed(2)));
   }
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.round(cardWidth * scale);
+  canvas.height = Math.round(measuredHeight * scale);
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('无法初始化离屏画布上下文');
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.scale(scale, scale);
+  ctx.drawImage(img, 0, 0);
+
+  const pngBlob = await new Promise<Blob>((resolve, reject) => {
+    canvas.toBlob((blob) => {
+      if (blob) resolve(blob);
+      else reject(new Error('编码 PNG 长图失败'));
+    }, 'image/png');
+  });
+  const buf = await pngBlob.arrayBuffer();
+  return new Uint8Array(buf);
 }

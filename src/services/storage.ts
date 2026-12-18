@@ -504,6 +504,10 @@ export const storageApi = {
     if (isTauriRuntime()) {
       return invoke<DocRootInfo[]>('list_doc_roots_cmd');
     }
+    if (isWebsiteDemoMode()) {
+      const demo = await loadDemoBridge();
+      return demo.demoListDocRoots(DEFAULT_WEB_CONFIG);
+    }
     return [];
   },
 
@@ -553,11 +557,11 @@ export const storageApi = {
         relPath: toVirtualDocPath(rootId, e.relPath),
       }));
     }
-    if (rootId) return [];
     if (isWebsiteDemoMode()) {
       const demo = await loadDemoBridge();
-      return demo.demoDocsList(DEFAULT_WEB_CONFIG);
+      return demo.demoDocsList(DEFAULT_WEB_CONFIG, rootId);
     }
+    if (rootId) return [];
     return browserDocsList();
   },
 
@@ -657,6 +661,10 @@ export const storageApi = {
       });
       return toVirtualDocPath(oldParsed.rootId, renamed);
     }
+    if (isWebsiteDemoMode()) {
+      const demo = await loadDemoBridge();
+      return demo.demoDocsRename(oldVirtualPath, newVirtualPath, DEFAULT_WEB_CONFIG);
+    }
     return browserDocsRename(oldVirtualPath, newVirtualPath);
   },
 
@@ -667,6 +675,11 @@ export const storageApi = {
         relPath: parsed.relPath,
         ...(parsed.rootId ? { rootId: parsed.rootId } : {}),
       });
+      return;
+    }
+    if (isWebsiteDemoMode()) {
+      const demo = await loadDemoBridge();
+      demo.demoDocsDelete(virtualPath, DEFAULT_WEB_CONFIG);
       return;
     }
     browserDocsDelete(virtualPath);
@@ -1070,11 +1083,11 @@ export const storageApi = {
         relPath: toVirtualDocPath(rootId, h.relPath),
       }));
     }
-    if (rootId) return [];
     if (isWebsiteDemoMode()) {
       const demo = await loadDemoBridge();
-      return demo.demoDocsSearch(query, DEFAULT_WEB_CONFIG);
+      return demo.demoDocsSearch(query, DEFAULT_WEB_CONFIG, rootId);
     }
+    if (rootId) return [];
     return browserDocsSearch(query);
   },
 

@@ -145,6 +145,7 @@ import { formatMarkdownDocument } from '@/domain/markdownFormat';
 import { parseMarkdownImageTarget, toggleMarkdownTaskItem } from '@/domain/markdown';
 import { resolveCurrentThemeMode } from '@/services/mermaidRender';
 import { getDict } from '@/i18n';
+import { isWebsiteDemoMode } from '@/services/demoMode';
 import {
   isTauriRuntime,
   registerNativeDropZone,
@@ -799,7 +800,8 @@ export function KnowledgeView() {
     async (overrideRoots?: DocRootInfo[]) => {
       try {
         const roots = overrideRoots ?? docRootsRef.current;
-        const availableRoots = isTauriRuntime() ? roots.filter((r) => r.available) : [];
+        const canUseRoots = isTauriRuntime() || isWebsiteDemoMode();
+        const availableRoots = canUseRoots ? roots.filter((r) => r.available) : [];
         const [wsList, ...extLists] = await Promise.all([
           storageApi.listDocsTree(),
           ...availableRoots.map((r) => storageApi.listDocsTree(r.id).catch(() => [] as DocEntry[])),
@@ -862,7 +864,8 @@ export function KnowledgeView() {
       setNavHistoryState({ stack: [], idx: -1 });
     }
     const loadAll = async () => {
-      const roots = isTauriRuntime() ? await refreshDocRoots() : [];
+      const canUseRoots = isTauriRuntime() || isWebsiteDemoMode();
+      const roots = canUseRoots ? await refreshDocRoots() : [];
       if (!mounted) return;
       const list = await refreshTree(roots);
       if (!mounted) return;
@@ -1883,7 +1886,7 @@ export function KnowledgeView() {
     }
   }, [exportingAsset, lang, pushToast, resolveDocImagesForExport, zh]);
 
-  /** 导出高清长图 PNG（支持海图白浅色或深海石墨深色纸面） */
+  /** 导出高清长图 PNG（支持浅色或深色纸面） */
   const handleExportLongPng = useCallback(
     async (pngTheme: 'light' | 'dark') => {
       const curPath = activePathRef.current;
@@ -3425,7 +3428,8 @@ export function KnowledgeView() {
     }
     setContentSearching(true);
     const timer = setTimeout(() => {
-      const availableRoots = isTauriRuntime() ? docRootsRef.current.filter((r) => r.available) : [];
+      const canUseRoots = isTauriRuntime() || isWebsiteDemoMode();
+      const availableRoots = canUseRoots ? docRootsRef.current.filter((r) => r.available) : [];
       const tasks: Array<Promise<DocSearchHit[]>> = [
         storageApi.searchDocs(q).catch(() => []),
         ...availableRoots.map((root) => storageApi.searchDocs(q, root.id).catch(() => [])),
@@ -6345,7 +6349,7 @@ export function KnowledgeView() {
       {
         id: 'export-png-light',
         category: 'export',
-        label: zh ? '导出高清长图（海图白浅色）' : 'Export Long PNG (Light)',
+        label: zh ? '导出高清长图（浅色）' : 'Export Long PNG (Light)',
         keywords: ['export', 'png', 'image', 'light', 'ct', '长图', '图片'],
         icon: <ImageIcon className="w-3.5 h-3.5" />,
         disabled: !hasActiveDoc || exportingPdf || exportingAsset,
@@ -6354,7 +6358,7 @@ export function KnowledgeView() {
       {
         id: 'export-png-dark',
         category: 'export',
-        label: zh ? '导出高清长图（深海石墨深色）' : 'Export Long PNG (Dark)',
+        label: zh ? '导出高清长图（深色）' : 'Export Long PNG (Dark)',
         keywords: ['export', 'png', 'image', 'dark', 'ct', '长图', '深色'],
         icon: <ImageIcon className="w-3.5 h-3.5" />,
         disabled: !hasActiveDoc || exportingPdf || exportingAsset,
@@ -8301,7 +8305,7 @@ export function KnowledgeView() {
                     className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-subtle)] flex items-center gap-2 disabled:opacity-50"
                   >
                     <ImageIcon className="w-3.5 h-3.5 opacity-70" />
-                    <span>{zh ? '导出高清长图（海图白浅色）' : 'Export PNG (Light)'}</span>
+                    <span>{zh ? '导出高清长图（浅色）' : 'Export PNG (Light)'}</span>
                   </button>
                   <button
                     type="button"
@@ -8313,7 +8317,7 @@ export function KnowledgeView() {
                     className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-subtle)] flex items-center gap-2 disabled:opacity-50"
                   >
                     <ImageIcon className="w-3.5 h-3.5 opacity-70" />
-                    <span>{zh ? '导出高清长图（深海石墨深色）' : 'Export PNG (Dark)'}</span>
+                    <span>{zh ? '导出高清长图（深色）' : 'Export PNG (Dark)'}</span>
                   </button>
                   <div className="my-1" style={{ borderTop: '1px solid var(--hairline-soft)' }} />
                     </>

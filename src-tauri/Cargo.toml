@@ -1,7 +1,7 @@
 [package]
 name = "anchor"
-version = "1.6.0"
-description = "Anchor — Local-First Personal Desktop Workspace with Deep Sea & Liquid Glass UI, Tasks, Kanban, Lunar Schedule, Chartroom Markdown & PDF Knowledge Base, Clipboard Clothesline, Screenshot OCR & Pins, Floating Stickies, Ship Log Reviews & QR Mobile Companion"
+version = "1.6.1"
+description = "Anchor — Local-First Personal Desktop Workspace with Dark & Light Modes and Multiple Themes: Tasks, Kanban, Lunar Schedule, Local Markdown & PDF Knowledge Base with Multi-Folder Editing, Clipboard History, Screenshot OCR & Offline Translation, Floating Stickies, Multi-Range Reviews & QR Mobile Companion"
 homepage = "https://779235394.github.io/anchor/"
 repository = "https://github.com/779235394/anchor"
 authors = ["Anchor"]
