@@ -42,6 +42,27 @@ fn default_theme() -> String {
 fn default_ui_accent() -> String {
     "brass".to_string()
 }
+/// 默认全局诗境主题（v1.7.0 原生「海月潮生」）
+pub fn default_ui_skin() -> String {
+    "nautical".to_string()
+}
+/// 归一化全局诗境主题标识，过滤未知旧值或非法字符串
+pub fn normalize_ui_skin(raw: &str) -> &'static str {
+    match raw {
+        "nautical" => "nautical",
+        "lapis" => "lapis",
+        "bamboo" => "bamboo",
+        "briefing" => "briefing",
+        "column" => "column",
+        "academic" => "academic",
+        "flexoki" => "flexoki",
+        "newsprint" => "newsprint",
+        "xuan" => "xuan",
+        "frost-night" => "frost-night",
+        "pure-print" => "pure-print",
+        _ => "nautical",
+    }
+}
 fn default_lang() -> String {
     "zh".to_string()
 }
@@ -107,6 +128,8 @@ pub struct AppConfig {
     pub theme: String,
     #[serde(default = "default_ui_accent")]
     pub ui_accent: String,
+    #[serde(default = "default_ui_skin")]
+    pub ui_skin: String,
     #[serde(default = "default_lang")]
     pub lang: String,
     #[serde(default = "default_true")]
@@ -189,6 +212,7 @@ impl AppConfig {
             data_dir: local_str,
             theme: "system".to_string(),
             ui_accent: "brass".to_string(),
+            ui_skin: default_ui_skin(),
             lang: "zh".to_string(),
             close_to_tray: true,
             quick_capture_enabled: true,
@@ -312,6 +336,12 @@ impl AppConfig {
                 }
                 changed = true;
             }
+        }
+
+        let normalized_skin = normalize_ui_skin(&self.ui_skin);
+        if self.ui_skin != normalized_skin {
+            self.ui_skin = normalized_skin.to_string();
+            changed = true;
         }
 
         let synced = self.active_data_dir().to_string_lossy().to_string();
@@ -1921,7 +1951,20 @@ mod tests {
         assert_ne!(cfg.local_data_dir, cfg.git_data_dir);
         assert_eq!(cfg.data_dir, "/tmp/anchor");
         assert_eq!(cfg.ui_accent, "brass");
+        assert_eq!(cfg.ui_skin, "nautical");
         assert_eq!(cfg.ignored_update_version, "");
+    }
+
+    #[test]
+    fn normalizes_valid_and_invalid_ui_skin_values() {
+        assert_eq!(normalize_ui_skin("lapis"), "lapis");
+        assert_eq!(normalize_ui_skin("frost-night"), "frost-night");
+        assert_eq!(normalize_ui_skin("pure-print"), "pure-print");
+        assert_eq!(normalize_ui_skin("unknown-theme"), "nautical");
+        let raw = r#"{"dataDir":"/tmp/anchor","uiSkin":"invalid_skin"}"#;
+        let mut cfg: AppConfig = serde_json::from_str(raw).unwrap();
+        assert!(cfg.normalize_storage_dirs(Path::new("/tmp/default/Anchor")));
+        assert_eq!(cfg.ui_skin, "nautical");
     }
 
     #[test]

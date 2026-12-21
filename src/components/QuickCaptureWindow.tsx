@@ -18,6 +18,7 @@ import {
 import {
   createId,
   isActive,
+  normalizePoeticSkinId,
   type AppConfig,
   type Attachment,
   type Note,
@@ -25,6 +26,7 @@ import {
   type Project,
   type Task,
 } from '@/domain/types';
+import { applyPoeticAppearanceToRoot } from '@/domain/poeticThemes';
 import { shiftDate, todayStr } from '@/domain/date';
 import { normalizeTask } from '@/domain/merge';
 import { buildTaskFieldsFromContent } from '@/domain/taskContent';
@@ -163,14 +165,14 @@ export function QuickCaptureWindow({ standalone = false, onClose }: QuickCapture
     }, 30);
   }, []);
 
+  /** 将全局诗境、明暗极性、强调色与语言同步至快捷记录浮窗文档根节点 */
   const applyThemeToDocument = useCallback((configObj: AppConfig) => {
-    const root = document.documentElement;
-    const mq = window.matchMedia('(prefers-color-scheme: dark)');
-    const resolved =
-      configObj.theme === 'system' ? (mq.matches ? 'dark' : 'light') : configObj.theme;
-    root.dataset.theme = resolved;
-    root.dataset.accent = configObj.uiAccent;
-    root.lang = configObj.lang === 'en' ? 'en' : 'zh-CN';
+    applyPoeticAppearanceToRoot(document.documentElement, {
+      uiSkin: configObj.uiSkin,
+      theme: configObj.theme,
+      uiAccent: configObj.uiAccent,
+      lang: configObj.lang,
+    });
   }, []);
 
   const hydrateStandaloneTheme = useCallback(async () => {
@@ -232,7 +234,13 @@ export function QuickCaptureWindow({ standalone = false, onClose }: QuickCapture
       .onPrefsChanged((prefs) => {
         if (disposed) return;
         setCfg((prev) => {
-          const next = { ...prev, theme: prefs.theme, uiAccent: prefs.uiAccent, lang: prefs.lang };
+          const next: AppConfig = {
+            ...prev,
+            theme: prefs.theme,
+            uiAccent: prefs.uiAccent,
+            uiSkin: normalizePoeticSkinId(prefs.uiSkin ?? prev.uiSkin),
+            lang: prefs.lang,
+          };
           applyThemeToDocument(next);
           return next;
         });
@@ -248,9 +256,11 @@ export function QuickCaptureWindow({ standalone = false, onClose }: QuickCapture
     };
   }, [standalone, hydrateStandaloneTheme, refreshStandaloneContext, applyThemeToDocument]);
 
-  // 独立快捷小窗在跟随系统外观时监听 OS 深浅色变化
+  // 独立快捷小窗仅在「海月潮生」跟随系统外观时监听 OS 深浅色变化
   useEffect(() => {
-    if (!standalone || cfg.theme !== 'system') return;
+    if (!standalone || normalizePoeticSkinId(cfg.uiSkin) !== 'nautical' || cfg.theme !== 'system') {
+      return;
+    }
     const mq = window.matchMedia('(prefers-color-scheme: dark)');
     const onSystemChange = () => applyThemeToDocument(cfg);
     mq.addEventListener('change', onSystemChange);

@@ -1,7 +1,8 @@
 import { lazy, Suspense, useEffect, useState, type ReactNode } from 'react';
 import { AlertTriangle, X } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
-import { isAccentColor, type ViewKey } from '@/domain/types';
+import { isAccentColor, isPoeticSkinId, type ViewKey } from '@/domain/types';
+import { applyPoeticAppearanceToRoot } from '@/domain/poeticThemes';
 import { toVirtualDocPath, type SystemOpenPathResult } from '@/domain/docRoots';
 import { flushRegisteredBeforeHooks, useWorkbenchStore } from '@/store/workbenchStore';
 import { Sidebar } from '@/components/Sidebar';
@@ -101,6 +102,7 @@ export function App() {
     ready,
     theme,
     uiAccent,
+    uiSkin,
     lang,
     view,
     warnings,
@@ -125,6 +127,7 @@ export function App() {
       ready: s.ready,
       theme: s.config.theme,
       uiAccent: s.config.uiAccent,
+      uiSkin: s.config.uiSkin,
       lang: s.config.lang,
       view: s.view,
       warnings: s.warnings,
@@ -164,30 +167,30 @@ export function App() {
     return () => clearTimeout(timer);
   }, [ready]);
 
-  // Apply Light / Dark / System theme + Accent color to document root
+  // 将当前全局诗境、明暗极性、强调色与语言双属性正交挂载到文档根节点
   useEffect(() => {
-    // 配置尚未从磁盘载入前保留 index.html 首帧预还原的主题与强调色，杜绝深色用户闪回默认浅色
+    // 配置尚未从磁盘载入前保留 index.html 首帧预还原的诗境与明暗态，杜绝深色或暖纸用户冷启动闪白
     if (!ready && !isWebsiteDemoMode()) return;
     const root = document.documentElement;
     const mq = window.matchMedia('(prefers-color-scheme: dark)');
 
     const apply = () => {
-      let resolved: string = theme;
-      if (theme === 'system') {
-        resolved = mq.matches ? 'dark' : 'light';
-      }
-      root.dataset.theme = resolved;
-      root.dataset.accent = uiAccent;
-      root.lang = lang === 'en' ? 'en' : 'zh-CN';
+      applyPoeticAppearanceToRoot(root, {
+        uiSkin,
+        theme,
+        uiAccent,
+        lang,
+        prefersDark: mq.matches,
+      });
     };
 
     apply();
     if (ready && !isWebsiteDemoMode()) {
-      saveBootVisualSnapshot({ theme, uiAccent, lang });
+      saveBootVisualSnapshot({ theme, uiAccent, uiSkin, lang });
     }
     mq.addEventListener('change', apply);
     return () => mq.removeEventListener('change', apply);
-  }, [ready, theme, uiAccent, lang]);
+  }, [ready, theme, uiAccent, uiSkin, lang]);
 
   // 全局液态玻璃镜面指针跟随（rAF 节流，严格遵循系统减弱动态与减少透明度偏好）
   useEffect(() => {
@@ -435,6 +438,7 @@ export function App() {
           view?: ViewKey;
           theme?: 'dark' | 'light';
           accent?: string;
+          skin?: string;
           lang?: 'zh' | 'en';
           overlay?: 'quick-capture' | 'spotlight' | 'mobile' | 'none';
         };
@@ -452,10 +456,12 @@ export function App() {
           }
         } else if (msg.type === 'ANCHOR_DEMO_SET_THEME') {
           const nextAccent = isAccentColor(msg.accent) ? msg.accent : st.config.uiAccent;
+          const nextSkin = isPoeticSkinId(msg.skin) ? msg.skin : st.config.uiSkin;
           const nextCfg = {
             ...st.config,
             theme: msg.theme ?? st.config.theme,
             uiAccent: nextAccent,
+            uiSkin: nextSkin,
           };
           demo.saveDemoConfig(nextCfg);
           useWorkbenchStore.setState({ config: nextCfg });

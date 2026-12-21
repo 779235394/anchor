@@ -43,6 +43,7 @@ import {
   Loader2,
   LocateFixed,
   MoreHorizontal,
+  Palette,
   PanelLeftClose,
   PanelLeftOpen,
   Pencil,
@@ -128,7 +129,17 @@ import {
   type DocTreeNode,
   type ExternalDocAssetRef,
 } from '@/domain/docs';
-import { buildEnhancedDocHtml, renderDocToLongPngBytes } from '@/domain/docExport';
+import {
+  buildEnhancedDocHtml,
+  renderDocToLongPngBytes,
+  type ExportPngLayout,
+} from '@/domain/docExport';
+import { normalizePoeticSkinId, type PoeticSkinId } from '@/domain/types';
+import {
+  POETIC_THEMES,
+  getPoeticThemeName,
+  getPoeticThemePreset,
+} from '@/domain/poeticThemes';
 import {
   buildExternalAssetCacheKey,
   buildRootDisplayNameMap,
@@ -168,6 +179,12 @@ import { hasOpenDialog, isImeComposing, useDialogA11y } from '@/hooks/useDialogA
 /** 仅在切换到源码或分屏模式时才动态加载精简 CodeMirror 6 独立分包 */
 const LazyDocCodeMirrorEditor = lazy(() => import('@/components/DocCodeMirrorEditor'));
 const LazyDocPdfViewer = lazy(() => import('@/components/DocPdfViewer'));
+/** 统一「排版与导出预览」弹窗按需独立拆包，不增加主窗首屏包体积 */
+const LazyDocThemeExportModal = lazy(() =>
+  import('@/components/docEditor/DocThemeExportModal').then((m) => ({
+    default: m.DocThemeExportModal,
+  })),
+);
 
 type DocDisplayMode = KnowledgeViewModeKey;
 type SaveIndicator = 'saved' | 'dirty' | 'saving';
@@ -338,6 +355,8 @@ let kbFormatBarSessionOpen = true;
 export function KnowledgeView() {
   const {
     lang,
+    uiSkin,
+    uiAccent,
     pinnedDocsRaw,
     docsSortBy,
     docsSidebarWidth,
@@ -365,6 +384,8 @@ export function KnowledgeView() {
   } = useWorkbenchStore(
     useShallow((s) => ({
       lang: s.config.lang,
+      uiSkin: s.config.uiSkin,
+      uiAccent: s.config.uiAccent,
       pinnedDocsRaw: s.config.pinnedDocs,
       docsSortBy: s.config.docsSortBy,
       docsSidebarWidth: s.config.docsSidebarWidth,
@@ -392,6 +413,8 @@ export function KnowledgeView() {
     })),
   );
   const t = getDict(lang);
+  const activeSkin = normalizePoeticSkinId(uiSkin);
+  const activeSkinPreset = getPoeticThemePreset(activeSkin);
   const pinnedDocs = pinnedDocsRaw ?? [];
   const pinnedDocsRef = useRef<string[]>(pinnedDocs);
   pinnedDocsRef.current = pinnedDocs;
@@ -548,6 +571,7 @@ export function KnowledgeView() {
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [editorPrefsOpen, setEditorPrefsOpen] = useState(false);
   const [statsPopoverOpen, setStatsPopoverOpen] = useState(false);
+  const [skinPopoverOpen, setSkinPopoverOpen] = useState(false);
   const newBtnRef = useRef<HTMLButtonElement | null>(null);
   const openBtnRef = useRef<HTMLButtonElement | null>(null);
   const importBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -555,6 +579,11 @@ export function KnowledgeView() {
   const prefsBtnRef = useRef<HTMLButtonElement | null>(null);
   const moreBtnRef = useRef<HTMLButtonElement | null>(null);
   const [historyModalOpen, setHistoryModalOpen] = useState(false);
+  const [exportPreviewOpen, setExportPreviewOpen] = useState(false);
+  const [exportPreviewSnapshot, setExportPreviewSnapshot] = useState<{
+    title: string;
+    markdown: string;
+  } | null>(null);
   const [exportingAsset, setExportingAsset] = useState(false);
   const [exportingAssetLabel, setExportingAssetLabel] = useState<string | null>(null);
   const [selectedText, setSelectedText] = useState('');
@@ -1679,57 +1708,75 @@ export function KnowledgeView() {
     [imageDataMap],
   );
 
-  const handleExportPdf = useCallback(async () => {
+  /** 采集最新文档快照并打开统一「排版与导出预览」弹窗（D4） */
+  const openExportPreviewModal = useCallback(() => {
     const curPath = activePathRef.current;
-    if (!curPath || exportingPdf || exportingAsset) return;
-    setExportingPdf(true);
-    setExportingAssetLabel(zh ? '正在生成 PDF…' : 'Exporting PDF…');
-    try {
-      const latestMd = editorControlRef.current?.flush() ?? contentRef.current;
-      if (docDirtyRef.current || editorControlRef.current?.isDirty()) {
-        await flushSave(curPath, latestMd);
-      }
-      const resolvedImages = await resolveDocImagesForExport(latestMd);
-      const docTitle = stripMdExtension(getBaseName(curPath)) || 'document';
-      const html = await buildEnhancedDocHtml({
-        title: docTitle,
-        markdown: latestMd,
-        imageDataMap: resolvedImages,
-        theme: 'light',
-        mode: 'pdf',
-        lang,
-      });
+    if (!curPath || isPdfDocPath(curPath)) return;
+    const latestMd = editorControlRef.current?.flush() ?? contentRef.current;
+    const docTitle = stripMdExtension(getBaseName(curPath)) || 'document';
+    setExportPreviewSnapshot({ title: docTitle, markdown: latestMd });
+    setExportPreviewOpen(true);
+  }, []);
 
-      if (isTauriRuntime()) {
-        try {
-          const dest = await storageApi.exportDocPdf(docTitle, html);
-          if (dest) {
-            pushToast(t.kbExportedPdf(dest), 'ok');
+  const handleExportPdf = useCallback(
+    async (targetSkin?: PoeticSkinId, targetPolarity?: 'light' | 'dark') => {
+      const curPath = activePathRef.current;
+      if (!curPath || exportingPdf || exportingAsset) return;
+      setExportingPdf(true);
+      setExportingAssetLabel(zh ? '正在生成 PDF…' : 'Exporting PDF…');
+      try {
+        const latestMd = editorControlRef.current?.flush() ?? contentRef.current;
+        if (docDirtyRef.current || editorControlRef.current?.isDirty()) {
+          await flushSave(curPath, latestMd);
+        }
+        const resolvedImages = await resolveDocImagesForExport(latestMd);
+        const docTitle = stripMdExtension(getBaseName(curPath)) || 'document';
+        const effectiveSkin = targetSkin ?? activeSkin;
+        const html = await buildEnhancedDocHtml({
+          title: docTitle,
+          markdown: latestMd,
+          imageDataMap: resolvedImages,
+          theme: targetPolarity ?? resolveCurrentThemeMode(),
+          uiSkin: effectiveSkin,
+          uiAccent,
+          mode: 'pdf',
+          lang,
+        });
+
+        if (isTauriRuntime()) {
+          try {
+            const dest = await storageApi.exportDocPdf(docTitle, html);
+            if (dest) {
+              pushToast(t.kbExportedPdf(dest), 'ok');
+            }
+          } catch (err) {
+            console.warn('[Anchor PDF Export fallback]', err);
+            printHtmlFallback(html);
+            pushToast(t.kbExportPdfFallback, 'info');
           }
-        } catch (err) {
-          console.warn('[Anchor PDF Export fallback]', err);
+        } else {
           printHtmlFallback(html);
           pushToast(t.kbExportPdfFallback, 'info');
         }
-      } else {
-        printHtmlFallback(html);
-        pushToast(t.kbExportPdfFallback, 'info');
+      } finally {
+        setExportingPdf(false);
+        setExportingAssetLabel(null);
       }
-    } finally {
-      setExportingPdf(false);
-      setExportingAssetLabel(null);
-    }
-  }, [
-    exportingAsset,
-    exportingPdf,
-    flushSave,
-    lang,
-    printHtmlFallback,
-    pushToast,
-    resolveDocImagesForExport,
-    t,
-    zh,
-  ]);
+    },
+    [
+      activeSkin,
+      exportingAsset,
+      exportingPdf,
+      flushSave,
+      lang,
+      printHtmlFallback,
+      pushToast,
+      resolveDocImagesForExport,
+      t,
+      uiAccent,
+      zh,
+    ],
+  );
 
   // 组件卸载时确保移除可能残留的分栏拖拽窗口监听器与 body 样式
   useEffect(() => {
@@ -1856,39 +1903,48 @@ export function KnowledgeView() {
     [displayMode, hasVisualEditor, isPreviewMode, lockPreviewScrollSyncBriefly],
   );
 
-  /** 导出独立自包含 HTML 单文件（内嵌双主题样式、代码高亮、矢量图表与图片） */
-  const handleExportHtml = useCallback(async () => {
-    const curPath = activePathRef.current;
-    if (!curPath || exportingAsset) return;
-    setExportingAsset(true);
-    setExportingAssetLabel(zh ? '正在生成 HTML…' : 'Exporting HTML…');
-    try {
-      const latestMd = editorControlRef.current?.flush() ?? contentRef.current;
-      const resolvedImages = await resolveDocImagesForExport(latestMd);
-      const docTitle = stripMdExtension(getBaseName(curPath)) || 'document';
-      const html = await buildEnhancedDocHtml({
-        title: docTitle,
-        markdown: latestMd,
-        imageDataMap: resolvedImages,
-        theme: resolveCurrentThemeMode(),
-        mode: 'html',
-        lang,
-      });
-      const dest = await storageApi.exportDocHtml(`${docTitle}.html`, html);
-      if (dest) {
-        pushToast(zh ? `已导出独立 HTML：${dest}` : `Exported HTML: ${dest}`, 'ok');
+  /** 导出独立自包含 HTML 单文件（内嵌所选诗境出版样式、代码高亮、矢量图表与图片） */
+  const handleExportHtml = useCallback(
+    async (targetSkin?: PoeticSkinId, targetPolarity?: 'light' | 'dark') => {
+      const curPath = activePathRef.current;
+      if (!curPath || exportingAsset) return;
+      setExportingAsset(true);
+      setExportingAssetLabel(zh ? '正在生成 HTML…' : 'Exporting HTML…');
+      try {
+        const latestMd = editorControlRef.current?.flush() ?? contentRef.current;
+        const resolvedImages = await resolveDocImagesForExport(latestMd);
+        const docTitle = stripMdExtension(getBaseName(curPath)) || 'document';
+        const html = await buildEnhancedDocHtml({
+          title: docTitle,
+          markdown: latestMd,
+          imageDataMap: resolvedImages,
+          theme: targetPolarity ?? resolveCurrentThemeMode(),
+          uiSkin: targetSkin ?? activeSkin,
+          uiAccent,
+          mode: 'html',
+          lang,
+        });
+        const dest = await storageApi.exportDocHtml(`${docTitle}.html`, html);
+        if (dest) {
+          pushToast(zh ? `已导出独立 HTML：${dest}` : `Exported HTML: ${dest}`, 'ok');
+        }
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : String(err), 'err');
+      } finally {
+        setExportingAsset(false);
+        setExportingAssetLabel(null);
       }
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : String(err), 'err');
-    } finally {
-      setExportingAsset(false);
-      setExportingAssetLabel(null);
-    }
-  }, [exportingAsset, lang, pushToast, resolveDocImagesForExport, zh]);
+    },
+    [activeSkin, exportingAsset, lang, pushToast, resolveDocImagesForExport, uiAccent, zh],
+  );
 
-  /** 导出高清长图 PNG（支持浅色或深色纸面） */
+  /** 导出高清长图 PNG（支持全部 11 套诗境以及桌面宽版 820px / 手机竖版 480px 双画幅） */
   const handleExportLongPng = useCallback(
-    async (pngTheme: 'light' | 'dark') => {
+    async (
+      pngTheme?: 'light' | 'dark',
+      targetSkin?: PoeticSkinId,
+      targetLayout: ExportPngLayout = 'desktop',
+    ) => {
       const curPath = activePathRef.current;
       if (!curPath || exportingAsset) return;
       setExportingAsset(true);
@@ -1901,7 +1957,10 @@ export function KnowledgeView() {
           title: docTitle,
           markdown: latestMd,
           imageDataMap: resolvedImages,
-          theme: pngTheme,
+          theme: pngTheme ?? resolveCurrentThemeMode(),
+          uiSkin: targetSkin ?? activeSkin,
+          uiAccent,
+          layout: targetLayout,
           lang,
         });
         const dest = await storageApi.exportDocPng(`${docTitle}.png`, pngBytes);
@@ -1915,39 +1974,44 @@ export function KnowledgeView() {
         setExportingAssetLabel(null);
       }
     },
-    [exportingAsset, lang, pushToast, resolveDocImagesForExport, zh],
+    [activeSkin, exportingAsset, lang, pushToast, resolveDocImagesForExport, uiAccent, zh],
   );
 
-  /** 复制为带排版的纯净富文本（可直接粘贴到邮件、办公文档或公众号后台） */
-  const handleCopyRichText = useCallback(async () => {
-    const curPath = activePathRef.current;
-    if (!curPath) return;
-    try {
-      const latestMd = editorControlRef.current?.flush() ?? contentRef.current;
-      const resolvedImages = await resolveDocImagesForExport(latestMd);
-      const docTitle = stripMdExtension(getBaseName(curPath)) || 'document';
-      const richHtml = await buildEnhancedDocHtml({
-        title: docTitle,
-        markdown: latestMd,
-        imageDataMap: resolvedImages,
-        theme: 'light',
-        mode: 'clipboard-rich',
-        lang,
-      });
-      if (typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
-        const item = new ClipboardItem({
-          'text/html': new Blob([richHtml], { type: 'text/html' }),
-          'text/plain': new Blob([latestMd], { type: 'text/plain' }),
+  /** 复制为带诗境排版的纯净富文本（自动实化伪元素，高保真粘贴到公众号、邮件与办公文档） */
+  const handleCopyRichText = useCallback(
+    async (targetSkin?: PoeticSkinId, targetPolarity?: 'light' | 'dark') => {
+      const curPath = activePathRef.current;
+      if (!curPath) return;
+      try {
+        const latestMd = editorControlRef.current?.flush() ?? contentRef.current;
+        const resolvedImages = await resolveDocImagesForExport(latestMd);
+        const docTitle = stripMdExtension(getBaseName(curPath)) || 'document';
+        const richHtml = await buildEnhancedDocHtml({
+          title: docTitle,
+          markdown: latestMd,
+          imageDataMap: resolvedImages,
+          theme: targetPolarity ?? resolveCurrentThemeMode(),
+          uiSkin: targetSkin ?? activeSkin,
+          uiAccent,
+          mode: 'clipboard-rich',
+          lang,
         });
-        await navigator.clipboard.write([item]);
-      } else {
-        await navigator.clipboard?.writeText(richHtml);
+        if (typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
+          const item = new ClipboardItem({
+            'text/html': new Blob([richHtml], { type: 'text/html' }),
+            'text/plain': new Blob([latestMd], { type: 'text/plain' }),
+          });
+          await navigator.clipboard.write([item]);
+        } else {
+          await navigator.clipboard?.writeText(richHtml);
+        }
+        pushToast(zh ? '已复制为带主题排版的富文本' : 'Copied styled rich text', 'ok');
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : String(err), 'err');
       }
-      pushToast(zh ? '已复制为带格式富文本' : 'Copied as rich text', 'ok');
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : String(err), 'err');
-    }
-  }, [pushToast, resolveDocImagesForExport, zh]);
+    },
+    [activeSkin, lang, pushToast, resolveDocImagesForExport, uiAccent, zh],
+  );
 
   /** 将文档中的外部网络图片一键下载并转存至本地（工作区进 attachments/，外部根进文档同名 .assets/） */
   const handleLocalizeExternalImage = useCallback(
@@ -2425,6 +2489,7 @@ export function KnowledgeView() {
     setMoreMenuOpen(false);
     setEditorPrefsOpen(false);
     setStatsPopoverOpen(false);
+    setSkinPopoverOpen(false);
     setContextMenu(null);
     setRootContextMenu(null);
   }, []);
@@ -2437,6 +2502,7 @@ export function KnowledgeView() {
       moreMenuOpen ||
       editorPrefsOpen ||
       statsPopoverOpen ||
+      skinPopoverOpen ||
       contextMenu ||
       rootContextMenu,
   );
@@ -5192,6 +5258,7 @@ export function KnowledgeView() {
       assetNotice ||
       moveAssetsPrompt ||
       historyModalOpen ||
+      exportPreviewOpen ||
       shortcutsModalOpen ||
       docCommandPaletteOpen ||
       commandPaletteOpen ||
@@ -6305,12 +6372,39 @@ export function KnowledgeView() {
         },
       },
       {
+        id: 'open-theme-export-preview',
+        category: 'export',
+        label: t.docPublishPreviewMenu,
+        description: zh ? '切换 11 套主题实时预览，导出长图、PDF、HTML 或公众号富文本' : 'Preview & export in 11 themes',
+        keywords: [
+          'theme',
+          'skin',
+          'export',
+          'preview',
+          'pdf',
+          'html',
+          'png',
+          'wechat',
+          '排版',
+          '导出',
+          '预览',
+          '长图',
+          '公众号',
+          '富文本',
+          '主题',
+          '诗境',
+        ],
+        icon: <Palette className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />,
+        disabled: !hasActiveDoc || isActivePdf,
+        run: () => openExportPreviewModal(),
+      },
+      {
         id: 'copy-rich-text',
         category: 'export',
         label: zh ? '复制为富文本（带排版格式）' : 'Copy as Rich Text',
         keywords: ['copy', 'rich', 'html', 'wechat', 'fwb', '富文本', '公众号'],
         icon: <Copy className="w-3.5 h-3.5" />,
-        disabled: !hasActiveDoc,
+        disabled: !hasActiveDoc || isActivePdf,
         run: () => void handleCopyRichText(),
       },
       {
@@ -6334,7 +6428,7 @@ export function KnowledgeView() {
         label: t.kbExportPdf,
         keywords: ['export', 'pdf', 'print', 'dc', 'daochu', '导出'],
         icon: <FileText className="w-3.5 h-3.5" />,
-        disabled: !hasActiveDoc || exportingPdf || exportingAsset,
+        disabled: !hasActiveDoc || isActivePdf || exportingPdf || exportingAsset,
         run: () => void handleExportPdf(),
       },
       {
@@ -6343,27 +6437,56 @@ export function KnowledgeView() {
         label: zh ? '导出独立 HTML' : 'Export Standalone HTML',
         keywords: ['export', 'html', 'web', 'dc', 'daochu', '导出'],
         icon: <FileCode2 className="w-3.5 h-3.5" />,
-        disabled: !hasActiveDoc || exportingPdf || exportingAsset,
+        disabled: !hasActiveDoc || isActivePdf || exportingPdf || exportingAsset,
         run: () => void handleExportHtml(),
       },
       {
-        id: 'export-png-light',
+        id: 'export-png-desktop',
         category: 'export',
-        label: zh ? '导出高清长图（浅色）' : 'Export Long PNG (Light)',
-        keywords: ['export', 'png', 'image', 'light', 'ct', '长图', '图片'],
+        label: zh ? '导出高清长图（当前主题 · 桌面宽版）' : 'Export Long PNG (Desktop)',
+        keywords: ['export', 'png', 'image', 'desktop', 'ct', '长图', '图片'],
         icon: <ImageIcon className="w-3.5 h-3.5" />,
-        disabled: !hasActiveDoc || exportingPdf || exportingAsset,
-        run: () => void handleExportLongPng('light'),
+        disabled: !hasActiveDoc || isActivePdf || exportingPdf || exportingAsset,
+        run: () => void handleExportLongPng(resolveCurrentThemeMode(), activeSkin, 'desktop'),
       },
       {
-        id: 'export-png-dark',
+        id: 'export-png-mobile',
         category: 'export',
-        label: zh ? '导出高清长图（深色）' : 'Export Long PNG (Dark)',
-        keywords: ['export', 'png', 'image', 'dark', 'ct', '长图', '深色'],
+        label: zh ? '导出高清长图（当前主题 · 手机竖版）' : 'Export Long PNG (Mobile)',
+        keywords: ['export', 'png', 'image', 'mobile', 'phone', 'ct', '长图', '手机'],
         icon: <ImageIcon className="w-3.5 h-3.5" />,
-        disabled: !hasActiveDoc || exportingPdf || exportingAsset,
-        run: () => void handleExportLongPng('dark'),
+        disabled: !hasActiveDoc || isActivePdf || exportingPdf || exportingAsset,
+        run: () => void handleExportLongPng(resolveCurrentThemeMode(), activeSkin, 'mobile'),
       },
+
+      // 全局古典诗境一键切换（11 套）
+      ...POETIC_THEMES.map((preset) => ({
+        id: `switch-skin-${preset.id}`,
+        category: 'view' as const,
+        label: t.poeticSkinSwitchAction(zh ? preset.nameZh : preset.nameEn),
+        description: zh ? `${preset.groupZh} · ${preset.taglineZh}` : preset.taglineEn,
+        keywords: [
+          'theme',
+          'skin',
+          preset.id,
+          preset.nameZh,
+          preset.nameEn.toLowerCase(),
+          preset.groupZh,
+          '主题',
+          '诗境',
+          '换肤',
+        ],
+        icon: (
+          <span
+            className="w-2.5 h-2.5 rounded-full inline-block"
+            style={{ background: preset.accent }}
+          />
+        ),
+        run: () => {
+          void updateConfig({ uiSkin: preset.id });
+          pushToast(t.poeticSkinSwitched(getPoeticThemeName(preset.id, lang)), 'ok');
+        },
+      })),
 
       // 内置模板新建
       ...(
@@ -6407,6 +6530,7 @@ export function KnowledgeView() {
   }, [
     activeDocPath,
     activeParentDir,
+    activeSkin,
     customTemplateEntries,
     displayMode,
     docCommandPaletteOpen,
@@ -6425,14 +6549,18 @@ export function KnowledgeView() {
     handleFormatDocument,
     handleOpenDocRoot,
     hasVisualEditor,
+    isActivePdf,
     isPreviewSource,
     isSecondaryPaneOpen,
     isSourceEdit,
+    lang,
+    openExportPreviewModal,
     patchViewState,
     pinnedDocs,
     pushToast,
     resolveDefaultCreateTargetDir,
     setFocusMode,
+    updateConfig,
     setShowToc,
     showLineNumbers,
     showToc,
@@ -8248,18 +8376,6 @@ export function KnowledgeView() {
                   </button>
                   <button
                     type="button"
-                    onClick={() => {
-                      setMoreMenuOpen(false);
-                      void handleCopyRichText();
-                    }}
-                    className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-subtle)] flex items-center gap-2"
-                  >
-                    <Copy className="w-3.5 h-3.5 opacity-70" />
-                    <span>{zh ? '复制为富文本（带格式）' : 'Copy as Rich Text'}</span>
-                  </button>
-                  <div className="my-1" style={{ borderTop: '1px solid var(--hairline-soft)' }} />
-                  <button
-                    type="button"
                     onClick={async () => {
                       setMoreMenuOpen(false);
                       await flushSave();
@@ -8271,53 +8387,19 @@ export function KnowledgeView() {
                     <Download className="w-3.5 h-3.5 opacity-70" />
                     <span>{t.kbExportMd}</span>
                   </button>
+                  <div className="my-1" style={{ borderTop: '1px solid var(--hairline-soft)' }} />
                   <button
                     type="button"
                     disabled={exportingPdf || exportingAsset}
                     onClick={() => {
                       setMoreMenuOpen(false);
-                      void handleExportPdf();
+                      openExportPreviewModal();
                     }}
-                    className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-subtle)] flex items-center gap-2 disabled:opacity-50"
+                    className="w-full px-3 py-1.5 text-left text-[12.5px] font-medium hover:bg-[var(--bg-subtle)] flex items-center gap-2 disabled:opacity-50"
+                    style={{ color: 'var(--accent)' }}
                   >
-                    <FileText className="w-3.5 h-3.5 opacity-70" />
-                    <span>{exportingPdf ? t.kbExportingPdf : t.kbExportPdf}</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={exportingPdf || exportingAsset}
-                    onClick={() => {
-                      setMoreMenuOpen(false);
-                      void handleExportHtml();
-                    }}
-                    className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-subtle)] flex items-center gap-2 disabled:opacity-50"
-                  >
-                    <FileCode2 className="w-3.5 h-3.5 opacity-70" />
-                    <span>{zh ? '导出独立 HTML' : 'Export Standalone HTML'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={exportingPdf || exportingAsset}
-                    onClick={() => {
-                      setMoreMenuOpen(false);
-                      void handleExportLongPng('light');
-                    }}
-                    className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-subtle)] flex items-center gap-2 disabled:opacity-50"
-                  >
-                    <ImageIcon className="w-3.5 h-3.5 opacity-70" />
-                    <span>{zh ? '导出高清长图（浅色）' : 'Export PNG (Light)'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={exportingPdf || exportingAsset}
-                    onClick={() => {
-                      setMoreMenuOpen(false);
-                      void handleExportLongPng('dark');
-                    }}
-                    className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-subtle)] flex items-center gap-2 disabled:opacity-50"
-                  >
-                    <ImageIcon className="w-3.5 h-3.5 opacity-70" />
-                    <span>{zh ? '导出高清长图（深色）' : 'Export PNG (Dark)'}</span>
+                    <Palette className="w-3.5 h-3.5 shrink-0" />
+                    <span>{t.docPublishPreviewMenu}</span>
                   </button>
                   <div className="my-1" style={{ borderTop: '1px solid var(--hairline-soft)' }} />
                     </>
@@ -9077,23 +9159,121 @@ export function KnowledgeView() {
                 )}
               </div>
 
-              <div className="flex items-center gap-3 shrink-0 ap-din" style={{ color: 'var(--text-4)' }}>
-                {(() => {
-                  if (isActivePdf) {
-                    const totalLabel = pdfStatus.pageCount > 0 ? pdfStatus.pageCount : '-';
-                    if (zh) {
-                      return `PDF · 第 ${pdfStatus.currentPage} / ${totalLabel} 页 · 缩放 ${pdfStatus.scalePercent}%`;
+              <div className="flex items-center gap-3 shrink-0 ap-din relative" style={{ color: 'var(--text-4)' }}>
+                {/* 底栏当前诗境微胶囊：一键速切 11 套诗境，底部直达统一排版与导出预览 */}
+                <button
+                  data-kb-popover-trigger="1"
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    const next = !skinPopoverOpen;
+                    closeAllPopovers();
+                    setSkinPopoverOpen(next);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full hover:bg-[var(--hover)] hover:text-[var(--text-1)] ap-ease"
+                  style={{ color: skinPopoverOpen ? 'var(--accent)' : 'var(--text-3)' }}
+                  title={t.docSkinCapsuleTitle}
+                >
+                  <span
+                    className="w-2 h-2 rounded-full shrink-0"
+                    style={{ background: activeSkinPreset.accent }}
+                  />
+                  <span className="text-[11px] font-medium">
+                    {zh ? activeSkinPreset.nameZh : activeSkinPreset.nameEn}
+                  </span>
+                </button>
+
+                {skinPopoverOpen && (
+                  <div
+                    data-kb-popover="1"
+                    onClick={(e) => e.stopPropagation()}
+                    className="absolute right-0 bottom-7 z-40 w-[236px] rounded-[12px] p-1.5 ap-glass-float"
+                  >
+                    <div
+                      className="px-2 py-1 text-[11px] font-semibold flex items-center justify-between"
+                      style={{ color: 'var(--text-3)' }}
+                    >
+                      <span>{t.docSkinCapsuleTitle}</span>
+                      <span className="ap-din opacity-75">11</span>
+                    </div>
+                    <div className="max-h-[280px] overflow-y-auto space-y-0.5 my-1">
+                      {POETIC_THEMES.map((preset) => {
+                        const selected = preset.id === activeSkin;
+                        const groupLabel = zh ? preset.groupZh : preset.groupEn;
+                        return (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            onClick={() => {
+                              setSkinPopoverOpen(false);
+                              void updateConfig({ uiSkin: preset.id });
+                            }}
+                            className="w-full px-2 py-1.5 rounded-[8px] flex items-center justify-between gap-2 text-left text-[12px] hover:bg-[var(--hover)] ap-ease"
+                            style={{
+                              background: selected ? 'var(--accent-soft)' : 'transparent',
+                              color: selected ? 'var(--accent)' : 'var(--text-1)',
+                            }}
+                          >
+                            <span className="flex items-center gap-2 min-w-0">
+                              <span
+                                className="w-2.5 h-2.5 rounded-full shrink-0"
+                                style={{
+                                  background: preset.accent,
+                                  border: '1px solid rgba(128,128,128,0.28)',
+                                }}
+                              />
+                              <span className="font-medium truncate">
+                                {zh ? preset.nameZh : preset.nameEn}
+                              </span>
+                            </span>
+                            <span className="text-[10.5px] shrink-0" style={{ color: 'var(--text-3)' }}>
+                              {selected ? (
+                                <Check className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
+                              ) : (
+                                groupLabel
+                              )}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                    {!isActivePdf && (
+                      <div className="pt-1 mt-1" style={{ borderTop: '0.5px solid var(--hairline-soft)' }}>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSkinPopoverOpen(false);
+                            openExportPreviewModal();
+                          }}
+                          className="w-full px-2 py-1.5 rounded-[8px] flex items-center gap-2 text-left text-[12px] font-medium hover:bg-[var(--hover)] ap-ease"
+                          style={{ color: 'var(--accent)' }}
+                        >
+                          <Palette className="w-3.5 h-3.5 shrink-0" />
+                          <span>{t.docPublishPreviewMenu}</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <span>
+                  {(() => {
+                    if (isActivePdf) {
+                      const totalLabel = pdfStatus.pageCount > 0 ? pdfStatus.pageCount : '-';
+                      if (zh) {
+                        return `PDF · 第 ${pdfStatus.currentPage} / ${totalLabel} 页 · 缩放 ${pdfStatus.scalePercent}%`;
+                      }
+                      return `PDF · Page ${pdfStatus.currentPage} / ${totalLabel} · ${pdfStatus.scalePercent}%`;
                     }
-                    return `PDF · Page ${pdfStatus.currentPage} / ${totalLabel} · ${pdfStatus.scalePercent}%`;
-                  }
-                  if (isSourceEdit || isPreviewMode) {
-                    if (zh) {
-                      return `行 ${cursorPos.line}，列 ${cursorPos.col}`;
+                    if (isSourceEdit || isPreviewMode) {
+                      if (zh) {
+                        return `行 ${cursorPos.line}，列 ${cursorPos.col}`;
+                      }
+                      return `Ln ${cursorPos.line}, Col ${cursorPos.col}`;
                     }
-                    return `Ln ${cursorPos.line}, Col ${cursorPos.col}`;
-                  }
-                  return 'Markdown · UTF-8';
-                })()}
+                    return 'Markdown · UTF-8';
+                  })()}
+                </span>
               </div>
             </footer>
           </>
@@ -9655,6 +9835,30 @@ export function KnowledgeView() {
           }}
           onClose={() => setHistoryModalOpen(false)}
         />
+      )}
+
+      {/* 知识库统一「排版与导出预览」懒加载弹窗（D4） */}
+      {exportPreviewOpen && exportPreviewSnapshot && (
+        <Suspense fallback={null}>
+          <LazyDocThemeExportModal
+            open={exportPreviewOpen}
+            title={exportPreviewSnapshot.title}
+            markdown={exportPreviewSnapshot.markdown}
+            lang={lang}
+            globalSkin={activeSkin}
+            globalAccent={uiAccent}
+            resolveDocImages={resolveDocImagesForExport}
+            onApplyGlobalSkin={(skin) => {
+              void updateConfig({ uiSkin: skin });
+              pushToast(t.poeticSkinSwitched(getPoeticThemeName(skin, lang)), 'ok');
+            }}
+            onExportPdf={(skin, polarity) => handleExportPdf(skin, polarity)}
+            onExportHtml={(skin, polarity) => handleExportHtml(skin, polarity)}
+            onExportPng={(skin, polarity, layout) => handleExportLongPng(polarity, skin, layout)}
+            onCopyRichText={(skin, polarity) => handleCopyRichText(skin, polarity)}
+            onClose={() => setExportPreviewOpen(false)}
+          />
+        </Suspense>
       )}
 
       {/* 快捷键速查浮窗 */}

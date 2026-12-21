@@ -12,6 +12,36 @@
       html[data-vibrancy="solid"][data-theme="light"]:not(.ap-transparent-root) {
         background-color: #e9f0f1;
       }
+      html[data-vibrancy="solid"][data-skin="lapis"]:not(.ap-transparent-root) {
+        background-color: #e6eef7;
+      }
+      html[data-vibrancy="solid"][data-skin="bamboo"]:not(.ap-transparent-root) {
+        background-color: #e6f0eb;
+      }
+      html[data-vibrancy="solid"][data-skin="briefing"]:not(.ap-transparent-root) {
+        background-color: #e3ebf4;
+      }
+      html[data-vibrancy="solid"][data-skin="column"]:not(.ap-transparent-root) {
+        background-color: #efeff2;
+      }
+      html[data-vibrancy="solid"][data-skin="academic"]:not(.ap-transparent-root) {
+        background-color: #eae9e3;
+      }
+      html[data-vibrancy="solid"][data-skin="flexoki"]:not(.ap-transparent-root) {
+        background-color: #efece0;
+      }
+      html[data-vibrancy="solid"][data-skin="newsprint"]:not(.ap-transparent-root) {
+        background-color: #e7e1d6;
+      }
+      html[data-vibrancy="solid"][data-skin="xuan"]:not(.ap-transparent-root) {
+        background-color: #e4d9c5;
+      }
+      html[data-vibrancy="solid"][data-skin="frost-night"]:not(.ap-transparent-root) {
+        background-color: #212630;
+      }
+      html[data-vibrancy="solid"][data-skin="pure-print"]:not(.ap-transparent-root) {
+        background-color: #f4f4f4;
+      }
     </style>
     <script>
       (function () {
@@ -41,8 +71,24 @@
             val === 'graphite'
           );
         };
+        var isValidSkin = function (val) {
+          return (
+            val === 'nautical' ||
+            val === 'lapis' ||
+            val === 'bamboo' ||
+            val === 'briefing' ||
+            val === 'column' ||
+            val === 'academic' ||
+            val === 'flexoki' ||
+            val === 'newsprint' ||
+            val === 'xuan' ||
+            val === 'frost-night' ||
+            val === 'pure-print'
+          );
+        };
         var theme = 'system';
         var uiAccent = 'brass';
+        var uiSkin = 'nautical';
         var lang = 'zh';
         try {
           window.localStorage.removeItem('anchor_boot_visual_v1');
@@ -50,9 +96,13 @@
           if (qs.get('demo') === '1' && !('__TAURI_INTERNALS__' in window)) {
             var qTheme = qs.get('theme');
             var qAccent = qs.get('accent');
+            var qSkin = qs.get('skin');
             theme = qTheme === 'light' || qTheme === 'dark' ? qTheme : 'dark';
             if (isValidAccent(qAccent)) {
               uiAccent = qAccent;
+            }
+            if (isValidSkin(qSkin)) {
+              uiSkin = qSkin;
             }
             lang = qs.get('lang') === 'en' ? 'en' : 'zh';
           } else {
@@ -68,16 +118,28 @@
               if (parsed && isValidAccent(parsed.uiAccent)) {
                 uiAccent = parsed.uiAccent;
               }
+              if (parsed && isValidSkin(parsed.uiSkin)) {
+                uiSkin = parsed.uiSkin;
+              }
               if (parsed && parsed.lang === 'en') {
                 lang = 'en';
               }
             }
           }
         } catch (e) {}
-        var resolved = theme;
-        if (theme === 'system') {
+        var resolved = 'light';
+        if (uiSkin === 'frost-night') {
+          resolved = 'dark';
+        } else if (uiSkin !== 'nautical') {
+          resolved = 'light';
+        } else if (theme === 'dark') {
+          resolved = 'dark';
+        } else if (theme === 'light') {
+          resolved = 'light';
+        } else {
           resolved = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
         }
+        root.dataset.skin = uiSkin;
         root.dataset.theme = resolved;
         root.dataset.accent = uiAccent;
         root.lang = lang === 'en' ? 'en' : 'zh-CN';

@@ -102,6 +102,7 @@ pub struct MobileShardUpdateEvent {
 pub struct MobileUiPrefs {
     pub lang: String,
     pub ui_accent: String,
+    pub ui_skin: String,
     pub theme: String,
 }
 
@@ -3163,6 +3164,7 @@ mod tests {
             ui_prefs: Arc::new(|| MobileUiPrefs {
                 lang: "zh".into(),
                 ui_accent: "brass".into(),
+                ui_skin: "nautical".into(),
                 theme: "system".into(),
             }),
             tracker: SelfWriteTracker::default(),

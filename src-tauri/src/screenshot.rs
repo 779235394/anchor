@@ -695,6 +695,7 @@ mod macos_capture {
         }
     }
 
+    /// 在主线程将隐藏的截图遮罩窗口转为跨全屏 NSPanel 并预对齐尺寸（若窗口正在销毁则直接跳过）
     pub fn prepare_overlay_hidden_on_main(
         app: &AppHandle,
         win: &WebviewWindow,
@@ -703,6 +704,9 @@ mod macos_capture {
         w: f64,
         h: f64,
     ) {
+        if crate::is_window_destroying(SCREENSHOT_OVERLAY_LABEL) {
+            return;
+        }
         let panel = match app.get_webview_panel(SCREENSHOT_OVERLAY_LABEL) {
             Ok(existing) => Some(existing),
             Err(_) => win.to_panel::<ScreenshotOverlayPanel>().ok(),
@@ -716,6 +720,7 @@ mod macos_capture {
         }
     }
 
+    /// 在主线程重刷截图遮罩 NSPanel 集合掩码并揭幕聚焦（若窗口正在销毁则直接跳过）
     pub fn reveal_overlay_on_main(
         app: &AppHandle,
         win: &WebviewWindow,
@@ -724,6 +729,9 @@ mod macos_capture {
         w: f64,
         h: f64,
     ) {
+        if crate::is_window_destroying(SCREENSHOT_OVERLAY_LABEL) {
+            return;
+        }
         let panel = match app.get_webview_panel(SCREENSHOT_OVERLAY_LABEL) {
             Ok(existing) => Some(existing),
             Err(_) => win.to_panel::<ScreenshotOverlayPanel>().ok(),
@@ -777,6 +785,7 @@ mod macos_capture {
         panel.set_collection_behavior(fullscreen_panel_collection_behavior());
     }
 
+    /// 在主线程将屏幕贴图窗口转为跨全屏 NSPanel 并按锁定纵横比显示（若窗口正在销毁则直接跳过）
     pub fn show_pin_on_main(
         app: &AppHandle,
         win: &WebviewWindow,
@@ -787,6 +796,9 @@ mod macos_capture {
         h: f64,
         opacity: f64,
     ) {
+        if crate::is_window_destroying(label) {
+            return;
+        }
         let panel = match app.get_webview_panel(label) {
             Ok(existing) => Some(existing),
             Err(_) => win.to_panel::<ScreenPinPanel>().ok(),
@@ -824,9 +836,20 @@ mod macos_capture {
         }
     }
 
-    pub fn destroy_pin_panel_on_main(app: &AppHandle, label: &str) {
+    /// 在主线程通过销毁门控安全还原 NSPanel 为原始 NSWindow 并触发异步销毁
+    pub fn destroy_pin_panel_on_main(app: &AppHandle, label: &str) -> crate::MainDestroyStart {
+        if crate::is_window_destroying(label) {
+            return crate::MainDestroyStart::AlreadyDestroying;
+        }
+        let existing_panel = app.get_webview_panel(label).ok();
+        if existing_panel.is_none() && app.get_webview_window(label).is_none() {
+            return crate::MainDestroyStart::NotPresent;
+        }
+        if !crate::try_begin_window_destroy(label) {
+            return crate::MainDestroyStart::AlreadyDestroying;
+        }
         // Same safe NSPanel teardown pattern as StickyNotePanel (restore Tao NSWindow before destroy).
-        let win_to_destroy = if let Ok(panel) = app.get_webview_panel(label) {
+        let win_to_destroy = if let Some(panel) = existing_panel {
             panel.hide();
             let converted = panel.to_window();
             drop(panel);
@@ -836,8 +859,12 @@ mod macos_capture {
         };
         if let Some(win) = win_to_destroy {
             let _ = win.hide();
-            let _ = win.destroy();
+            if win.destroy().is_ok() {
+                return crate::MainDestroyStart::Initiated;
+            }
         }
+        crate::abort_window_destroy(label);
+        crate::MainDestroyStart::NotPresent
     }
 }
 
@@ -1107,9 +1134,9 @@ static SCREENSHOT_OVERLAY_WINDOW_LOCK: std::sync::OnceLock<std::sync::Mutex<()>>
 static PENDING_OVERLAY_REBUILD_AFTER_HIDE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// 当 macOS 显示器插拔 / 合盖切屏 / 分辨率变更后，安全销毁处于闲置隐藏态的预热截图面板并按开关重建（F-046）
+/// 当 macOS 显示器插拔 / 合盖切屏 / 唤醒稳定后，按事件驱动安全销毁闲置预热截图面板并等待 `WindowEvent::Destroyed` 后按开关重建（F-046）
 #[cfg(target_os = "macos")]
-pub fn handle_macos_screen_change_for_overlay(app: &AppHandle, should_reprewarm: bool) {
+pub fn rebuild_macos_overlay_on_screen_change_blocking(app: &AppHandle, should_reprewarm: bool) {
     let has_active_session = app
         .try_state::<Arc<ScreenshotRuntime>>()
         .and_then(|rt| rt.active_capture.lock().ok().map(|g| g.is_some()))
@@ -1120,36 +1147,57 @@ pub fn handle_macos_screen_change_for_overlay(app: &AppHandle, should_reprewarm:
         return;
     }
 
-    let app_c = app.clone();
-    let _ = app.run_on_main_thread(move || {
-        use tauri_nspanel::ManagerExt;
-        let visible_now = if let Ok(panel) = app_c.get_webview_panel(SCREENSHOT_OVERLAY_LABEL) {
-            panel.is_visible()
-        } else if let Some(win) = app_c.get_webview_window(SCREENSHOT_OVERLAY_LABEL) {
-            win.is_visible().unwrap_or(false)
-        } else {
-            false
-        };
-        if visible_now {
-            PENDING_OVERLAY_REBUILD_AFTER_HIDE.store(true, std::sync::atomic::Ordering::Release);
-            crate::hotkey_diag::log_event("SCREEN_REBUILD_DEFERRED", "overlay=visible");
-            return;
-        }
-        if app_c.get_webview_window(SCREENSHOT_OVERLAY_LABEL).is_some() {
-            macos_capture::destroy_pin_panel_on_main(&app_c, SCREENSHOT_OVERLAY_LABEL);
-            crate::hotkey_diag::log_event("SCREEN_REBUILD_DESTROYED", "window=screenshot-overlay");
-        }
-        if should_reprewarm {
-            let app_bg = app_c.clone();
-            tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(120)).await;
-                let _ = tauri::async_runtime::spawn_blocking(move || {
-                    let _ = ensure_screenshot_overlay_window(&app_bg);
-                })
-                .await;
-            });
-        }
-    });
+    let outcome = crate::destroy_idle_panel_and_wait_destroyed(
+        app,
+        SCREENSHOT_OVERLAY_LABEL,
+        move |app_main| {
+            use tauri_nspanel::ManagerExt;
+            let active_now = app_main
+                .try_state::<Arc<ScreenshotRuntime>>()
+                .and_then(|rt| rt.active_capture.lock().ok().map(|g| g.is_some()))
+                .unwrap_or(false);
+            if active_now {
+                PENDING_OVERLAY_REBUILD_AFTER_HIDE
+                    .store(true, std::sync::atomic::Ordering::Release);
+                crate::hotkey_diag::log_event("SCREEN_REBUILD_DEFERRED", "overlay=active_session");
+                return crate::MainDestroyStart::SkippedActive;
+            }
+            let visible_now = if let Ok(panel) = app_main.get_webview_panel(SCREENSHOT_OVERLAY_LABEL)
+            {
+                panel.is_visible()
+            } else if let Some(win) = app_main.get_webview_window(SCREENSHOT_OVERLAY_LABEL) {
+                win.is_visible().unwrap_or(false)
+            } else {
+                false
+            };
+            if visible_now {
+                PENDING_OVERLAY_REBUILD_AFTER_HIDE
+                    .store(true, std::sync::atomic::Ordering::Release);
+                crate::hotkey_diag::log_event("SCREEN_REBUILD_DEFERRED", "overlay=visible");
+                return crate::MainDestroyStart::SkippedActive;
+            }
+            macos_capture::destroy_pin_panel_on_main(app_main, SCREENSHOT_OVERLAY_LABEL)
+        },
+    );
+
+    if outcome == crate::IdlePanelDestroyOutcome::Destroyed {
+        crate::hotkey_diag::log_event("SCREEN_REBUILD_DESTROYED", "window=screenshot-overlay");
+    }
+
+    let still_enabled = should_reprewarm
+        && app
+            .try_state::<crate::AppRuntime>()
+            .and_then(|rt| rt.config.lock().ok().map(|c| c.screenshot_enabled))
+            .unwrap_or(false);
+    if still_enabled
+        && matches!(
+            outcome,
+            crate::IdlePanelDestroyOutcome::Destroyed | crate::IdlePanelDestroyOutcome::NotPresent
+        )
+        && !crate::hotkey_diag::is_macos_sleeping_or_display_asleep()
+    {
+        let _ = ensure_screenshot_overlay_window(app);
+    }
 }
 
 /// Pre-warms the hidden fullscreen screenshot overlay window on startup so triggering
@@ -1159,6 +1207,10 @@ pub fn ensure_screenshot_overlay_window(app: &AppHandle) -> Result<tauri::Webvie
         .get_or_init(|| std::sync::Mutex::new(()))
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+
+    if !crate::wait_until_window_not_destroying(SCREENSHOT_OVERLAY_LABEL, Duration::from_secs(5)) {
+        return Err("截图遮罩窗口正在销毁，等待超时".to_string());
+    }
 
     if let Some(existing) = app.get_webview_window(SCREENSHOT_OVERLAY_LABEL) {
         return Ok(existing);
@@ -1413,15 +1465,7 @@ pub fn hide_screenshot_overlay(app: &AppHandle, clear_capture: bool) {
         let _ = app.emit_to(SCREENSHOT_OVERLAY_LABEL, "screenshot://cleared", ());
         #[cfg(target_os = "macos")]
         if PENDING_OVERLAY_REBUILD_AFTER_HIDE.swap(false, std::sync::atomic::Ordering::AcqRel) {
-            let app_rebuild = app.clone();
-            tauri::async_runtime::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(80)).await;
-                let should_reprewarm = app_rebuild
-                    .try_state::<crate::AppRuntime>()
-                    .and_then(|rt| rt.config.lock().ok().map(|c| c.screenshot_enabled))
-                    .unwrap_or(false);
-                handle_macos_screen_change_for_overlay(&app_rebuild, should_reprewarm);
-            });
+            crate::schedule_macos_overlay_rebuild_after_hide(app);
         }
     }
 }
@@ -1456,7 +1500,7 @@ pub fn destroy_screenshot_overlay_window(
                     return;
                 }
             }
-            macos_capture::destroy_pin_panel_on_main(&app_c, SCREENSHOT_OVERLAY_LABEL);
+            let _ = macos_capture::destroy_pin_panel_on_main(&app_c, SCREENSHOT_OVERLAY_LABEL);
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -1464,8 +1508,12 @@ pub fn destroy_screenshot_overlay_window(
                 if win.is_visible().unwrap_or(false) {
                     return;
                 }
-                let _ = win.hide();
-                let _ = win.destroy();
+                if crate::try_begin_window_destroy(SCREENSHOT_OVERLAY_LABEL) {
+                    let _ = win.hide();
+                    if win.destroy().is_err() {
+                        crate::abort_window_destroy(SCREENSHOT_OVERLAY_LABEL);
+                    }
+                }
             }
         }
     });
@@ -1796,7 +1844,7 @@ pub fn close_pin_window(app: &AppHandle, pin_id: &str) -> Result<(), String> {
     {
         let app_c = app.clone();
         let _ = app.run_on_main_thread(move || {
-            macos_capture::destroy_pin_panel_on_main(&app_c, &label);
+            let _ = macos_capture::destroy_pin_panel_on_main(&app_c, &label);
         });
     }
     #[cfg(not(target_os = "macos"))]

@@ -34,22 +34,23 @@ function loadDemoBridge(): Promise<typeof import('./demoBridge')> {
   }
   return demoBridgePromise;
 }
-import type {
-  AppConfig,
-  Attachment,
-  GitAuth,
-  GitConnectionResult,
-  GitStatus,
-  Lang,
-  MobileServerStatus,
-  MobileShardUpdateEvent,
-  OrphanCleanupResult,
-  SnapshotInfo,
-  StickyNote,
-  StorageMode,
-  ViewKey,
-  WorkspaceData,
-  WorkspaceLoadResult,
+import {
+  normalizePoeticSkinId,
+  type AppConfig,
+  type Attachment,
+  type GitAuth,
+  type GitConnectionResult,
+  type GitStatus,
+  type Lang,
+  type MobileServerStatus,
+  type MobileShardUpdateEvent,
+  type OrphanCleanupResult,
+  type SnapshotInfo,
+  type StickyNote,
+  type StorageMode,
+  type ViewKey,
+  type WorkspaceData,
+  type WorkspaceLoadResult,
 } from '@/domain/types';
 
 export interface StickyBounds {
@@ -160,6 +161,7 @@ const DEFAULT_WEB_CONFIG: AppConfig = {
   dataDir: '~/Documents/Anchor (Browser Preview)',
   theme: 'system',
   uiAccent: 'brass',
+  uiSkin: 'nautical',
   lang: 'zh',
   closeToTray: true,
   quickCaptureEnabled: true,
@@ -219,6 +221,7 @@ export const storageApi = {
       return {
         ...DEFAULT_WEB_CONFIG,
         ...cfg,
+        uiSkin: normalizePoeticSkinId(cfg.uiSkin),
         quickCaptureShortcut: cfg.quickCaptureShortcut || defaultQuickCaptureShortcut(),
         quickCaptureDefaultMode: cfg.quickCaptureDefaultMode || 'last',
         stickyShortcut: cfg.stickyShortcut || defaultStickyShortcut(),
@@ -242,6 +245,7 @@ export const storageApi = {
         return {
           ...DEFAULT_WEB_CONFIG,
           ...parsed,
+          uiSkin: normalizePoeticSkinId(parsed.uiSkin),
           quickCaptureShortcut: parsed.quickCaptureShortcut || defaultQuickCaptureShortcut(),
         };
       }
@@ -297,6 +301,7 @@ export const storageApi = {
         config: {
           ...DEFAULT_WEB_CONFIG,
           ...raw.config,
+          uiSkin: normalizePoeticSkinId(raw.config.uiSkin),
         },
         workspace: hydrateBundle(raw.workspace),
       };

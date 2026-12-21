@@ -89,10 +89,10 @@ use std::time::Duration;
 use storage::{
     append_shard_item, cleanup_orphan_attachments, copy_workspace_files, delete_attachment_file,
     derive_sibling_dir, export_markdown_report, import_attachment_file, list_snapshots,
-    load_app_config, load_workspace, read_attachment_data_url, resolve_attachment_path,
-    restore_snapshot, save_app_config, save_attachment_bytes, save_shard_with_options,
-    try_import_local_path, AppConfig, OrphanCleanupResult, SaveResult, SelfWriteTracker,
-    SnapshotInfo, StoredAttachmentMeta, SwitchStorageModeResult, WorkspaceBundle,
+    load_app_config, load_workspace, normalize_ui_skin, read_attachment_data_url,
+    resolve_attachment_path, restore_snapshot, save_app_config, save_attachment_bytes,
+    save_shard_with_options, try_import_local_path, AppConfig, OrphanCleanupResult, SaveResult,
+    SelfWriteTracker, SnapshotInfo, StoredAttachmentMeta, SwitchStorageModeResult, WorkspaceBundle,
 };
 #[cfg(target_os = "macos")]
 use tauri::{
@@ -101,7 +101,9 @@ use tauri::{
 };
 #[cfg(target_os = "windows")]
 use tauri::window::{Effect, EffectsBuilder};
-use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{
+    AppHandle, Emitter, Manager, State, Theme, WebviewUrl, WebviewWindowBuilder, WindowEvent,
+};
 use tauri_plugin_autostart::MacosLauncher;
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
@@ -451,6 +453,7 @@ fn save_app_config_cmd(
     if config.storage_mode != "local" && config.storage_mode != "git" {
         config.storage_mode = "local".to_string();
     }
+    config.ui_skin = normalize_ui_skin(&config.ui_skin).to_string();
     config.data_dir = config.active_data_dir().to_string_lossy().to_string();
     let (prev_spec, prefs_changed) = {
         let mut guard = state.config.lock().unwrap();
@@ -460,10 +463,19 @@ fn save_app_config_cmd(
         let prev = read_shortcuts_spec(&guard);
         let changed = guard.theme != config.theme
             || guard.ui_accent != config.ui_accent
+            || guard.ui_skin != config.ui_skin
             || guard.lang != config.lang;
         *guard = config.clone();
         (prev, changed)
     };
+    if prefs_changed {
+        if let Some(main_win) = app.get_webview_window("main") {
+            let _ = main_win.set_theme(resolve_native_window_theme(
+                &config.ui_skin,
+                &config.theme,
+            ));
+        }
+    }
     let next_spec = read_shortcuts_spec(&config);
     sync_prewarmed_hidden_windows(&app, &prev_spec, &next_spec);
     if let Some(cb) = app.try_state::<Arc<ClipboardRuntime>>() {
@@ -482,6 +494,7 @@ fn save_app_config_cmd(
         serde_json::json!({
             "theme": config.theme,
             "uiAccent": config.ui_accent,
+            "uiSkin": config.ui_skin,
             "lang": config.lang,
             "screenshotTranslateTargetLang": config.screenshot_translate_target_lang,
         }),
@@ -779,19 +792,253 @@ fn hide_quick_capture_cmd(app: AppHandle) -> Result<(), String> {
     hide_quick_capture_window(&app)
 }
 
-/// macOS 显示器插拔 / 合盖切换 / 分辨率变更后 300ms 防抖重建处于闲置隐藏态的预热 NSPanel（F-046）
+/// 跟踪正在执行异步销毁（已调用 `win.destroy()` 但尚未收到 `WindowEvent::Destroyed`）的窗口标签，
+/// 防止 `panel.to_window()` 还原类指针后、窗口真正销毁前被重建或呼出路径再次转换为 `NSPanel` 破坏 KVO 类指针
+struct WindowDestroyGate {
+    destroying: Mutex<HashSet<String>>,
+    cv: std::sync::Condvar,
+}
+
+static WINDOW_DESTROY_GATE: std::sync::OnceLock<WindowDestroyGate> = std::sync::OnceLock::new();
+
+/// 获取全局窗口销毁门控单例
+fn window_destroy_gate() -> &'static WindowDestroyGate {
+    WINDOW_DESTROY_GATE.get_or_init(|| WindowDestroyGate {
+        destroying: Mutex::new(HashSet::new()),
+        cv: std::sync::Condvar::new(),
+    })
+}
+
+/// 登记指定标签窗口开始执行异步销毁；若已在销毁流程中则返回 `false` 避免重复销毁
+pub(crate) fn try_begin_window_destroy(label: &str) -> bool {
+    let gate = window_destroy_gate();
+    let mut guard = gate.destroying.lock().unwrap_or_else(|e| e.into_inner());
+    guard.insert(label.to_string())
+}
+
+/// 撤销指定标签窗口的销毁登记（仅在窗口不存在或 `win.destroy()` 调用失败时清理）
+pub(crate) fn abort_window_destroy(label: &str) {
+    let gate = window_destroy_gate();
+    let mut guard = gate.destroying.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.remove(label) {
+        gate.cv.notify_all();
+    }
+}
+
+/// 判断指定标签窗口当前是否处于异步销毁进行中状态（供主线程 `to_panel()` 入口快速拦截）
+pub(crate) fn is_window_destroying(label: &str) -> bool {
+    let gate = window_destroy_gate();
+    let guard = gate.destroying.lock().unwrap_or_else(|e| e.into_inner());
+    guard.contains(label)
+}
+
+/// 收到 `WindowEvent::Destroyed` 时解除指定标签窗口的销毁门控并唤醒全部等待线程
+pub(crate) fn notify_window_destroyed(label: &str) {
+    let gate = window_destroy_gate();
+    let mut guard = gate.destroying.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.remove(label) {
+        gate.cv.notify_all();
+    }
+}
+
+/// 在后台线程阻塞等待指定标签窗口完成异步销毁（收到 `WindowEvent::Destroyed`）；超时返回 `false`
+pub(crate) fn wait_until_window_not_destroying(label: &str, timeout: Duration) -> bool {
+    // 防止意外在 macOS 主线程等待主事件循环派发的 Destroyed 回调而死锁
+    #[cfg(target_os = "macos")]
+    if objc2::MainThreadMarker::new().is_some() {
+        return !is_window_destroying(label);
+    }
+
+    let gate = window_destroy_gate();
+    let deadline = std::time::Instant::now() + timeout;
+    let mut guard = gate.destroying.lock().unwrap_or_else(|e| e.into_inner());
+    while guard.contains(label) {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let (next_guard, wait_res) = gate
+            .cv
+            .wait_timeout(guard, deadline.saturating_duration_since(now))
+            .unwrap_or_else(|e| e.into_inner());
+        guard = next_guard;
+        if wait_res.timed_out() && guard.contains(label) {
+            return false;
+        }
+    }
+    true
+}
+
+/// 主线程尝试启动闲置面板销毁时的瞬时结果
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MainDestroyStart {
+    /// 本次已登记销毁门控并成功发起 `win.destroy()`
+    Initiated,
+    /// 该窗口已在另一处销毁流程中，调用方只需等待其 `WindowEvent::Destroyed`
+    AlreadyDestroying,
+    /// 窗口当前处于可见或活跃使用态，跳过销毁以免打断用户
+    SkippedActive,
+    /// 窗口不存在或 `win.destroy()` 调用失败
+    NotPresent,
+}
+
+/// 事件驱动销毁等待协调器的最终结果，供重建流程决定是否继续建窗
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IdlePanelDestroyOutcome {
+    /// 已确认旧窗口收到 `WindowEvent::Destroyed` 并完成退场
+    Destroyed,
+    /// 窗口处于可见或活跃状态，主动跳过本次销毁与重建
+    SkippedActive,
+    /// 窗口原本就不存在，可直接按开关状态补建
+    NotPresent,
+    /// 主线程派发或等待 `WindowEvent::Destroyed` 超时，禁止立即重建
+    TimedOut,
+}
+
+/// 在主线程发起闲置面板销毁，并阻塞等待对应 `WindowEvent::Destroyed` 落定（彻底替代固定毫秒盲等）
+#[cfg(target_os = "macos")]
+pub(crate) fn destroy_idle_panel_and_wait_destroyed(
+    app: &AppHandle,
+    label: &str,
+    destroy_on_main: impl FnOnce(&AppHandle) -> MainDestroyStart + Send + 'static,
+) -> IdlePanelDestroyOutcome {
+    let (tx, rx) = mpsc::sync_channel::<MainDestroyStart>(1);
+    let app_c = app.clone();
+    if app
+        .run_on_main_thread(move || {
+            let start = destroy_on_main(&app_c);
+            let _ = tx.send(start);
+        })
+        .is_err()
+    {
+        return IdlePanelDestroyOutcome::TimedOut;
+    }
+
+    let start = match rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(v) => v,
+        Err(_) => {
+            hotkey_diag::log_event(
+                "PANEL_DESTROY_TIMEOUT",
+                &format!("label={label} stage=main_dispatch"),
+            );
+            hotkey_diag::mark_pending_topology_recheck();
+            return IdlePanelDestroyOutcome::TimedOut;
+        }
+    };
+
+    match start {
+        MainDestroyStart::SkippedActive => IdlePanelDestroyOutcome::SkippedActive,
+        MainDestroyStart::NotPresent => IdlePanelDestroyOutcome::NotPresent,
+        MainDestroyStart::Initiated | MainDestroyStart::AlreadyDestroying => {
+            if wait_until_window_not_destroying(label, Duration::from_secs(5)) {
+                IdlePanelDestroyOutcome::Destroyed
+            } else {
+                hotkey_diag::log_event(
+                    "PANEL_DESTROY_TIMEOUT",
+                    &format!("label={label} stage=destroyed_event"),
+                );
+                hotkey_diag::mark_pending_topology_recheck();
+                IdlePanelDestroyOutcome::TimedOut
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+static MACOS_SCREEN_CHANGE_SEQ: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "macos")]
+static MACOS_SCREEN_REBUILD_PENDING: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "macos")]
+static MACOS_SCREEN_REBUILD_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =
+    std::sync::OnceLock::new();
+
+/// 获取 macOS 显示器变更重建串行锁，防止多轮防抖重建重叠交错
+#[cfg(target_os = "macos")]
+fn macos_screen_rebuild_lock() -> &'static tokio::sync::Mutex<()> {
+    MACOS_SCREEN_REBUILD_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+/// 系统即将进入休眠或息屏时取消尚未执行的防抖重建；若确有待执行重建被取消则返回 `true` 以便唤醒后补建
+#[cfg(target_os = "macos")]
+pub(crate) fn cancel_pending_macos_screen_rebuild() -> bool {
+    MACOS_SCREEN_CHANGE_SEQ.fetch_add(1, Ordering::AcqRel);
+    MACOS_SCREEN_REBUILD_PENDING.swap(false, Ordering::AcqRel)
+}
+
+/// 在串行重建每个闲置面板前复核序号是否仍为最新且系统未重新进入休眠/息屏
+#[cfg(target_os = "macos")]
+fn should_continue_macos_screen_rebuild(seq: u64) -> bool {
+    if MACOS_SCREEN_CHANGE_SEQ.load(Ordering::Acquire) != seq {
+        return false;
+    }
+    if hotkey_diag::is_macos_sleeping_or_display_asleep() {
+        hotkey_diag::mark_pending_topology_recheck();
+        return false;
+    }
+    true
+}
+
+/// 活跃截图会话收起后，复用串行重建锁安全执行被延后的截图遮罩面板重建
+#[cfg(target_os = "macos")]
+pub(crate) fn schedule_macos_overlay_rebuild_after_hide(app: &AppHandle) {
+    let app_c = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        if hotkey_diag::is_macos_sleeping_or_display_asleep() {
+            hotkey_diag::mark_pending_topology_recheck();
+            return;
+        }
+        let _rebuild_guard = macos_screen_rebuild_lock().lock().await;
+        if hotkey_diag::is_macos_sleeping_or_display_asleep() {
+            hotkey_diag::mark_pending_topology_recheck();
+            return;
+        }
+        let should_reprewarm = app_c
+            .try_state::<AppRuntime>()
+            .and_then(|rt| rt.config.lock().ok().map(|c| c.screenshot_enabled))
+            .unwrap_or(false);
+        let app_bg = app_c.clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            screenshot::rebuild_macos_overlay_on_screen_change_blocking(&app_bg, should_reprewarm);
+        })
+        .await;
+    });
+}
+
+/// macOS 显示器插拔 / 合盖切换 / 分辨率变更后 300ms 防抖并串行执行事件驱动的闲置预热 NSPanel 重建（F-046）
 #[cfg(target_os = "macos")]
 pub(crate) fn on_macos_screen_parameters_changed(app: &AppHandle) {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SCREEN_CHANGE_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    let seq = SCREEN_CHANGE_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+    let seq = MACOS_SCREEN_CHANGE_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+    MACOS_SCREEN_REBUILD_PENDING.store(true, Ordering::Release);
     let app_c = app.clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_millis(300)).await;
-        if SCREEN_CHANGE_SEQ.load(Ordering::Acquire) != seq {
+        if MACOS_SCREEN_CHANGE_SEQ.load(Ordering::Acquire) != seq {
             return;
         }
+        if hotkey_diag::is_macos_sleeping_or_display_asleep() {
+            MACOS_SCREEN_REBUILD_PENDING.store(false, Ordering::Release);
+            hotkey_diag::mark_pending_topology_recheck();
+            hotkey_diag::log_event("SCREEN_REBUILD_SKIP", &format!("seq={seq} reason=sleeping"));
+            return;
+        }
+
+        let _rebuild_guard = macos_screen_rebuild_lock().lock().await;
+        if MACOS_SCREEN_CHANGE_SEQ.load(Ordering::Acquire) != seq {
+            return;
+        }
+        if hotkey_diag::is_macos_sleeping_or_display_asleep() {
+            MACOS_SCREEN_REBUILD_PENDING.store(false, Ordering::Release);
+            hotkey_diag::mark_pending_topology_recheck();
+            hotkey_diag::log_event(
+                "SCREEN_REBUILD_SKIP",
+                &format!("seq={seq} reason=sleeping_after_lock"),
+            );
+            return;
+        }
+
         let (qc_on, clip_on, ss_on) = app_c
             .try_state::<AppRuntime>()
             .and_then(|rt| {
@@ -807,28 +1054,51 @@ pub(crate) fn on_macos_screen_parameters_changed(app: &AppHandle) {
             &format!("seq={seq} qc={qc_on} clip={clip_on} ss={ss_on}"),
         );
 
-        // 1. 截图遮罩面板（活跃会话期间自动延迟至收起后重建）
-        screenshot::handle_macos_screen_change_for_overlay(&app_c, ss_on);
+        let app_bg = app_c.clone();
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            // 1. 截图遮罩面板（活跃会话期间自动延迟至收起后重建）
+            if should_continue_macos_screen_rebuild(seq) {
+                screenshot::rebuild_macos_overlay_on_screen_change_blocking(&app_bg, ss_on);
+            }
 
-        // 2. 快捷记录与剪贴板晾衣绳闲置面板（可见时 destroy_* 内部自动跳过，绝不打断正在使用的用户）
-        if qc_on {
-            destroy_quick_capture_window(&app_c, |_| true);
-        }
-        if clip_on {
-            destroy_clothesline_window(&app_c, |_| true);
-        }
-        if qc_on || clip_on {
-            tokio::time::sleep(Duration::from_millis(120)).await;
-            let app_bg = app_c.clone();
-            let _ = tauri::async_runtime::spawn_blocking(move || {
-                if qc_on && !is_feature_still_disabled(&app_bg, |c| c.quick_capture_enabled) {
+            // 2. 快捷记录闲置面板（等待 WindowEvent::Destroyed 落定后再按开关重建，绝不打断可见窗口）
+            if qc_on && should_continue_macos_screen_rebuild(seq) {
+                let outcome = destroy_idle_panel_and_wait_destroyed(
+                    &app_bg,
+                    QUICK_CAPTURE_LABEL,
+                    quick_capture::destroy_panel_on_main_for_rebuild,
+                );
+                if matches!(
+                    outcome,
+                    IdlePanelDestroyOutcome::Destroyed | IdlePanelDestroyOutcome::NotPresent
+                ) && should_continue_macos_screen_rebuild(seq)
+                    && !is_feature_still_disabled(&app_bg, |c| c.quick_capture_enabled)
+                {
                     let _ = ensure_quick_capture_window(&app_bg);
                 }
-                if clip_on && !is_feature_still_disabled(&app_bg, |c| c.clipboard_enabled) {
+            }
+
+            // 3. 剪贴板晾衣绳闲置面板（等待 WindowEvent::Destroyed 落定后再按开关重建，绝不打断可见窗口）
+            if clip_on && should_continue_macos_screen_rebuild(seq) {
+                let outcome = destroy_idle_panel_and_wait_destroyed(
+                    &app_bg,
+                    CLIPBOARD_WINDOW_LABEL,
+                    clipboard_macos::destroy_clothesline_panel_on_main,
+                );
+                if matches!(
+                    outcome,
+                    IdlePanelDestroyOutcome::Destroyed | IdlePanelDestroyOutcome::NotPresent
+                ) && should_continue_macos_screen_rebuild(seq)
+                    && !is_feature_still_disabled(&app_bg, |c| c.clipboard_enabled)
+                {
                     let _ = ensure_clothesline_window(&app_bg);
                 }
-            })
-            .await;
+            }
+        })
+        .await;
+
+        if MACOS_SCREEN_CHANGE_SEQ.load(Ordering::Acquire) == seq {
+            MACOS_SCREEN_REBUILD_PENDING.store(false, Ordering::Release);
         }
     });
 }
@@ -3429,10 +3699,27 @@ fn is_windows_11_or_later() -> bool {
     status == 0 && info.dw_build_number >= 22000
 }
 
+/// 按全局诗境主题与外观模式计算桌面主窗原生毛玻璃的明暗基座（防止暗色系统壁纸染灰浅色暖宣纸侧栏）
+fn resolve_native_window_theme(ui_skin: &str, theme: &str) -> Option<Theme> {
+    let skin = normalize_ui_skin(ui_skin);
+    if skin == "frost-night" {
+        return Some(Theme::Dark);
+    }
+    if skin != "nautical" {
+        return Some(Theme::Light);
+    }
+    match theme {
+        "dark" => Some(Theme::Dark),
+        "light" => Some(Theme::Light),
+        _ => None,
+    }
+}
+
 /// 按当前操作系统能力动态创建主窗口并挂载原生液态玻璃材质（macOS Sidebar / Win11 Mica / Win10 实色）
-fn create_main_window(app: &AppHandle) -> tauri::Result<()> {
+fn create_main_window(app: &AppHandle, ui_skin: &str, theme: &str) -> tauri::Result<()> {
     let builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
         .title("Anchor")
+        .theme(resolve_native_window_theme(ui_skin, theme))
         .inner_size(1460.0, 900.0)
         .min_inner_size(1420.0, 780.0)
         .center();
@@ -3557,6 +3844,8 @@ pub fn run() {
             let tracker = SelfWriteTracker::default();
             let shard_lock = Arc::new(Mutex::new(()));
             let initial_doc_roots = config.doc_roots.clone();
+            let initial_ui_skin = config.ui_skin.clone();
+            let initial_theme = config.theme.clone();
             let runtime = AppRuntime {
                 config_path,
                 config: Mutex::new(config),
@@ -3598,6 +3887,7 @@ pub fn run() {
                     MobileUiPrefs {
                         lang: cfg.lang.clone(),
                         ui_accent: cfg.ui_accent.clone(),
+                        ui_skin: cfg.ui_skin.clone(),
                         theme: cfg.theme.clone(),
                     }
                 }),
@@ -3631,8 +3921,8 @@ pub fn run() {
             );
             app.manage(mobile_state);
 
-            // 所有全局 Runtime 状态注册就绪后再按平台能力动态创建主窗口并挂载原生材质
-            create_main_window(app.handle())?;
+            // 所有全局 Runtime 状态注册就绪后再按平台能力动态创建主窗口并挂载原生材质与匹配极性
+            create_main_window(app.handle(), &initial_ui_skin, &initial_theme)?;
 
             if let Ok(tray_state) = setup_tray(app.handle()) {
                 app.manage(tray_state);
@@ -3673,6 +3963,9 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| match event {
+            WindowEvent::Destroyed => {
+                notify_window_destroyed(window.label());
+            }
             WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
                 if let Some(sid) = sticky_id_from_label(window.label()) {
                     if let Some(wv) = window.app_handle().get_webview_window(window.label()) {

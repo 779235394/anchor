@@ -10,6 +10,7 @@ import {
   type ScreenPinMeta,
 } from '@/domain/screenshot';
 import type { Lang } from '@/domain/types';
+import { applyPoeticAppearanceToRoot } from '@/domain/poeticThemes';
 import { clipboardApi } from '@/services/clipboard';
 import { screenshotApi } from '@/services/screenshot';
 import { isMacPlatform, isTauriRuntime, storageApi } from '@/services/storage';
@@ -65,23 +66,28 @@ export const ScreenshotPinWindow: React.FC<Props> = ({ pinId }) => {
     let unlistenResized: (() => void) | null = null;
     let unlistenMenuAction: (() => void) | null = null;
 
-    const syncPinTheme = (theme: 'system' | 'light' | 'dark', uiAccent?: string) => {
-      const root = document.documentElement;
-      const mq = window.matchMedia('(prefers-color-scheme: dark)');
-      root.dataset.theme = theme === 'system' ? (mq.matches ? 'dark' : 'light') : theme;
-      if (uiAccent) root.dataset.accent = uiAccent;
+    const syncPinTheme = (
+      theme: 'system' | 'light' | 'dark',
+      uiAccent?: string,
+      uiSkin?: string,
+    ) => {
+      applyPoeticAppearanceToRoot(document.documentElement, {
+        uiSkin,
+        theme,
+        uiAccent,
+      });
     };
 
     storageApi.getAppConfig().then((cfg) => {
       if (!disposed) {
         setLang(cfg.lang);
-        syncPinTheme(cfg.theme, cfg.uiAccent);
+        syncPinTheme(cfg.theme, cfg.uiAccent, cfg.uiSkin);
       }
     });
     clipboardApi.onPrefsChanged((p) => {
       if (!disposed) {
         setLang(p.lang);
-        syncPinTheme(p.theme, p.uiAccent);
+        syncPinTheme(p.theme, p.uiAccent, p.uiSkin);
       }
     }).then((fn) => {
       unlistenPrefs = fn;

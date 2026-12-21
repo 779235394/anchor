@@ -13,6 +13,48 @@ export type ProjectColor =
 export type ThemeMode = 'system' | 'light' | 'dark';
 export type AccentColor = 'brass' | 'blue' | 'chart' | 'green' | 'graphite';
 
+/** 十一套古典诗境全局主题枚举标识 */
+export type PoeticSkinId =
+  | 'nautical'
+  | 'lapis'
+  | 'bamboo'
+  | 'briefing'
+  | 'column'
+  | 'academic'
+  | 'flexoki'
+  | 'newsprint'
+  | 'xuan'
+  | 'frost-night'
+  | 'pure-print';
+
+/** 默认原生诗境标识（「海月潮生」） */
+export const DEFAULT_POETIC_SKIN: PoeticSkinId = 'nautical';
+
+/** 判断输入值是否为有效的古典诗境主题标识 */
+export function isPoeticSkinId(value: unknown): value is PoeticSkinId {
+  return (
+    value === 'nautical' ||
+    value === 'lapis' ||
+    value === 'bamboo' ||
+    value === 'briefing' ||
+    value === 'column' ||
+    value === 'academic' ||
+    value === 'flexoki' ||
+    value === 'newsprint' ||
+    value === 'xuan' ||
+    value === 'frost-night' ||
+    value === 'pure-print'
+  );
+}
+
+/** 归一化诗境主题标识，缺省或非法值回落至原生「海月潮生」 */
+export function normalizePoeticSkinId(value: unknown): PoeticSkinId {
+  if (isPoeticSkinId(value)) {
+    return value;
+  }
+  return DEFAULT_POETIC_SKIN;
+}
+
 /** 判断输入值是否为有效的系统强调色枚举 */
 export function isAccentColor(value: unknown): value is AccentColor {
   return (
@@ -168,6 +210,8 @@ export interface AppConfig {
   dataDir: string;
   theme: ThemeMode;
   uiAccent: AccentColor;
+  /** 全局古典诗境主题标识（本机私有偏好，默认海月潮生） */
+  uiSkin: PoeticSkinId;
   lang: Lang;
   closeToTray: boolean;
   quickCaptureEnabled: boolean;

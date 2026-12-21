@@ -257,6 +257,111 @@ fn secure_event_input_label() -> &'static str {
     "n/a"
 }
 
+#[cfg(target_os = "macos")]
+static SYSTEM_SLEEPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(target_os = "macos")]
+static SCREENS_ASLEEP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(target_os = "macos")]
+static PENDING_TOPOLOGY_RECHECK: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(target_os = "macos")]
+static WAKE_RECHECK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "macos")]
+static LAST_SCREEN_TOPOLOGY: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+/// 获取最近一次已确认的显示器拓扑签名存储锁
+#[cfg(target_os = "macos")]
+fn last_screen_topology() -> &'static Mutex<Option<String>> {
+    LAST_SCREEN_TOPOLOGY.get_or_init(|| Mutex::new(None))
+}
+
+/// 查询 macOS 当前是否处于系统休眠或显示器息屏状态（休眠与息屏期间禁止销毁或重建预热面板）
+#[cfg(target_os = "macos")]
+pub fn is_macos_sleeping_or_display_asleep() -> bool {
+    use std::sync::atomic::Ordering;
+    SYSTEM_SLEEPING.load(Ordering::Acquire) || SCREENS_ASLEEP.load(Ordering::Acquire)
+}
+
+/// 标记休眠/超时期间存在待复核的屏幕拓扑变更，待系统与屏幕完全唤醒后触发一次安全重建
+#[cfg(target_os = "macos")]
+pub fn mark_pending_topology_recheck() {
+    PENDING_TOPOLOGY_RECHECK.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// 在主线程采集当前显示器拓扑签名（名称 + 逻辑坐标与尺寸 + 物理后备像素尺寸），用于过滤 EDR/亮暗动画触发的伪屏幕变更风暴
+#[cfg(target_os = "macos")]
+fn capture_screen_topology_signature(mtm: objc2::MainThreadMarker) -> Option<String> {
+    use objc2_app_kit::NSScreen;
+    let screens = NSScreen::screens(mtm);
+    if screens.count() == 0 {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::with_capacity(screens.count());
+    for screen in screens.iter() {
+        let frame = screen.frame();
+        let backing = screen.convertRectToBacking(frame);
+        let name = screen.localizedName().to_string();
+        parts.push(format!(
+            "{name}@{:.0},{:.0}:{:.0}x{:.0}({:.0}x{:.0})",
+            frame.origin.x.round(),
+            frame.origin.y.round(),
+            frame.size.width.round(),
+            frame.size.height.round(),
+            backing.size.width.round(),
+            backing.size.height.round(),
+        ));
+    }
+    parts.sort();
+    Some(parts.join("|"))
+}
+
+/// 在系统与显示器均唤醒后延迟 500ms 复核显示器拓扑，若休眠期间发生过屏幕变更或拓扑与休眠前不一致则触发单次安全重建
+#[cfg(target_os = "macos")]
+fn schedule_wake_topology_recheck(app: &AppHandle) {
+    use std::sync::atomic::Ordering;
+    let seq = WAKE_RECHECK_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+    let app_c = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        if WAKE_RECHECK_SEQ.load(Ordering::Acquire) != seq || is_macos_sleeping_or_display_asleep() {
+            return;
+        }
+        let app_main = app_c.clone();
+        let _ = app_c.run_on_main_thread(move || {
+            if WAKE_RECHECK_SEQ.load(Ordering::Acquire) != seq
+                || is_macos_sleeping_or_display_asleep()
+            {
+                return;
+            }
+            let Some(mtm) = objc2::MainThreadMarker::new() else {
+                return;
+            };
+            let Some(current_sig) = capture_screen_topology_signature(mtm) else {
+                PENDING_TOPOLOGY_RECHECK.store(true, Ordering::Release);
+                return;
+            };
+            let changed = {
+                let mut guard = last_screen_topology()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let diff = guard.as_deref() != Some(current_sig.as_str());
+                if diff {
+                    *guard = Some(current_sig.clone());
+                }
+                diff
+            };
+            let had_pending = PENDING_TOPOLOGY_RECHECK.swap(false, Ordering::AcqRel);
+            if changed || had_pending {
+                log_event(
+                    "WAKE_TOPOLOGY_RECHECK",
+                    &format!("changed={changed} had_pending={had_pending} screens={current_sig}"),
+                );
+                crate::on_macos_screen_parameters_changed(&app_main);
+            }
+        });
+    });
+}
+
 /// 在 macOS 主线程安装系统睡眠、唤醒、锁屏、解锁、切屏与输入法切换观察者（进程内仅安装一次）
 #[cfg(target_os = "macos")]
 pub fn install_macos_observers(app: tauri::AppHandle) {
@@ -289,15 +394,90 @@ pub fn install_macos_observers(app: tauri::AppHandle) {
         unsafe impl NSObjectProtocol for AnchorHotkeyDiagObserver {}
 
         impl AnchorHotkeyDiagObserver {
-            /// 统一接收系统通知并写入轻量诊断日志；显示器拓扑变更时触发闲置预热面板重建（F-046）
+            /// 统一接收系统通知并执行休眠门控与显示器拓扑去重；仅在系统清醒且显示器拓扑真实变化时触发闲置预热面板重建（F-046）
             #[unsafe(method(handleNotification:))]
             fn handle_notification(&self, notification: &NSNotification) {
                 objc2::rc::autoreleasepool(|_| {
                     let name = notification.name().to_string();
-                    record_os_notification(&name);
-                    if name == "NSApplicationDidChangeScreenParametersNotification" {
-                        if let Some(app_handle) = OBSERVER_APP_HANDLE.get() {
-                            crate::on_macos_screen_parameters_changed(app_handle);
+                    match name.as_str() {
+                        "NSWorkspaceWillSleepNotification" => {
+                            SYSTEM_SLEEPING.store(true, Ordering::Release);
+                            WAKE_RECHECK_SEQ.fetch_add(1, Ordering::AcqRel);
+                            if crate::cancel_pending_macos_screen_rebuild() {
+                                PENDING_TOPOLOGY_RECHECK.store(true, Ordering::Release);
+                            }
+                            record_os_notification(&name);
+                        }
+                        "NSWorkspaceScreensDidSleepNotification" => {
+                            SCREENS_ASLEEP.store(true, Ordering::Release);
+                            WAKE_RECHECK_SEQ.fetch_add(1, Ordering::AcqRel);
+                            if crate::cancel_pending_macos_screen_rebuild() {
+                                PENDING_TOPOLOGY_RECHECK.store(true, Ordering::Release);
+                            }
+                            record_os_notification(&name);
+                        }
+                        "NSWorkspaceDidWakeNotification" => {
+                            SYSTEM_SLEEPING.store(false, Ordering::Release);
+                            record_os_notification(&name);
+                            if !is_macos_sleeping_or_display_asleep() {
+                                if let Some(app_handle) = OBSERVER_APP_HANDLE.get() {
+                                    schedule_wake_topology_recheck(app_handle);
+                                }
+                            }
+                        }
+                        "NSWorkspaceScreensDidWakeNotification" => {
+                            SCREENS_ASLEEP.store(false, Ordering::Release);
+                            record_os_notification(&name);
+                            if !is_macos_sleeping_or_display_asleep() {
+                                if let Some(app_handle) = OBSERVER_APP_HANDLE.get() {
+                                    schedule_wake_topology_recheck(app_handle);
+                                }
+                            }
+                        }
+                        "com.apple.screenIsUnlocked" => {
+                            let was_sleeping = SYSTEM_SLEEPING.swap(false, Ordering::AcqRel)
+                                || SCREENS_ASLEEP.swap(false, Ordering::AcqRel);
+                            record_os_notification(&name);
+                            if was_sleeping {
+                                if let Some(app_handle) = OBSERVER_APP_HANDLE.get() {
+                                    schedule_wake_topology_recheck(app_handle);
+                                }
+                            }
+                        }
+                        "NSApplicationDidChangeScreenParametersNotification" => {
+                            if is_macos_sleeping_or_display_asleep() {
+                                PENDING_TOPOLOGY_RECHECK.store(true, Ordering::Release);
+                                return;
+                            }
+                            let Some(mtm) = MainThreadMarker::new() else {
+                                return;
+                            };
+                            let Some(current_sig) = capture_screen_topology_signature(mtm) else {
+                                PENDING_TOPOLOGY_RECHECK.store(true, Ordering::Release);
+                                return;
+                            };
+                            let changed = {
+                                let mut guard = last_screen_topology()
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                let diff = guard.as_deref() != Some(current_sig.as_str());
+                                if diff {
+                                    *guard = Some(current_sig.clone());
+                                }
+                                diff
+                            };
+                            if !changed {
+                                return;
+                            }
+                            PENDING_TOPOLOGY_RECHECK.store(false, Ordering::Release);
+                            record_os_notification(&name);
+                            log_event("SCREEN_TOPOLOGY_CHANGED", &format!("screens={current_sig}"));
+                            if let Some(app_handle) = OBSERVER_APP_HANDLE.get() {
+                                crate::on_macos_screen_parameters_changed(app_handle);
+                            }
+                        }
+                        _ => {
+                            record_os_notification(&name);
                         }
                     }
                 });
@@ -305,15 +485,23 @@ pub fn install_macos_observers(app: tauri::AppHandle) {
         }
     );
 
-    if MainThreadMarker::new().is_none() {
+    let Some(mtm) = MainThreadMarker::new() else {
         log_event("OBSERVER_INIT", "skipped=not_main_thread");
         return;
-    }
+    };
     if OBSERVERS_INSTALLED
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
         return;
+    }
+
+    // 记录启动时的基线显示器拓扑签名，避免后续 EDR 亮暗过渡动画触发伪变更重建
+    if let Some(initial_sig) = capture_screen_topology_signature(mtm) {
+        let mut guard = last_screen_topology()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(initial_sig);
     }
 
     let observer: Retained<AnchorHotkeyDiagObserver> =

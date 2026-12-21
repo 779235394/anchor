@@ -72,6 +72,7 @@ import {
   type TranslationTargetPref,
 } from '@/domain/screenshotOcr';
 import type { Lang } from '@/domain/types';
+import { applyPoeticAppearanceToRoot } from '@/domain/poeticThemes';
 import { clipboardApi } from '@/services/clipboard';
 import { screenshotApi } from '@/services/screenshot';
 import { screenshotOcrApi } from '@/services/screenshotOcr';
@@ -698,18 +699,23 @@ export const ScreenshotOverlayWindow: React.FC = () => {
     let unlistenDownload: (() => void) | null = null;
     let unlistenPackChanged: (() => void) | null = null;
 
-    const syncOverlayTheme = (theme: 'system' | 'light' | 'dark', uiAccent?: string) => {
-      const root = document.documentElement;
-      const mq = window.matchMedia('(prefers-color-scheme: dark)');
-      root.dataset.theme = theme === 'system' ? (mq.matches ? 'dark' : 'light') : theme;
-      if (uiAccent) root.dataset.accent = uiAccent;
+    const syncOverlayTheme = (
+      theme: 'system' | 'light' | 'dark',
+      uiAccent?: string,
+      uiSkin?: string,
+    ) => {
+      applyPoeticAppearanceToRoot(document.documentElement, {
+        uiSkin,
+        theme,
+        uiAccent,
+      });
     };
 
     storageApi.getAppConfig().then((cfg) => {
       if (!disposed) {
         setLang(cfg.lang);
         setPreferredTargetLang(cfg.screenshotTranslateTargetLang || 'auto');
-        syncOverlayTheme(cfg.theme, cfg.uiAccent);
+        syncOverlayTheme(cfg.theme, cfg.uiAccent, cfg.uiSkin);
       }
     });
 
@@ -743,7 +749,7 @@ export const ScreenshotOverlayWindow: React.FC = () => {
     clipboardApi.onPrefsChanged((p) => {
       if (!disposed) {
         setLang(p.lang);
-        syncOverlayTheme(p.theme, p.uiAccent);
+        syncOverlayTheme(p.theme, p.uiAccent, p.uiSkin);
         if (p.screenshotTranslateTargetLang !== undefined) {
           setPreferredTargetLang(p.screenshotTranslateTargetLang || 'auto');
         }

@@ -443,7 +443,11 @@ fn position_panel_top_of_cursor_screen(panel: &PanelHandle<tauri::Wry>) {
     }
 }
 
+/// 在主线程将剪贴板晾衣绳窗口转换为跨全屏 NSPanel（若窗口正处于销毁流程则直接跳过，防止破坏 KVO 类指针）
 fn ensure_panel_on_main(app: &AppHandle, win: &WebviewWindow) -> Option<PanelHandle<tauri::Wry>> {
+    if crate::is_window_destroying(CLIPBOARD_WINDOW_LABEL) {
+        return None;
+    }
     if let Ok(existing) = app.get_webview_panel(CLIPBOARD_WINDOW_LABEL) {
         return Some(existing);
     }
@@ -465,11 +469,16 @@ fn ensure_panel_on_main(app: &AppHandle, win: &WebviewWindow) -> Option<PanelHan
 static CLOTHESLINE_WINDOW_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
     std::sync::OnceLock::new();
 
+/// 串行化确保 macOS 剪贴板晾衣绳浮窗已就绪；若旧窗口正在异步销毁，先等待 `WindowEvent::Destroyed` 落定
 pub fn ensure_clothesline_window(app: &AppHandle) -> Result<WebviewWindow, String> {
     let _create_guard = CLOTHESLINE_WINDOW_LOCK
         .get_or_init(|| std::sync::Mutex::new(()))
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+
+    if !crate::wait_until_window_not_destroying(CLIPBOARD_WINDOW_LABEL, Duration::from_secs(5)) {
+        return Err("剪贴板浮窗正在销毁，等待超时".to_string());
+    }
 
     if let Some(win) = app.get_webview_window(CLIPBOARD_WINDOW_LABEL) {
         let app_c = app.clone();
@@ -562,6 +571,47 @@ pub fn hide_clothesline_window(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// 在主线程安全销毁闲置隐藏的晾衣绳 NSPanel（先核查不可见并登记销毁门控，再 `panel.to_window()` 还原 NSWindow 并 `destroy()`）
+pub fn destroy_clothesline_panel_on_main(app: &AppHandle) -> crate::MainDestroyStart {
+    if crate::is_window_destroying(CLIPBOARD_WINDOW_LABEL) {
+        return crate::MainDestroyStart::AlreadyDestroying;
+    }
+    let existing_panel = app.get_webview_panel(CLIPBOARD_WINDOW_LABEL).ok();
+    if let Some(ref panel) = existing_panel {
+        if panel.is_visible() {
+            return crate::MainDestroyStart::SkippedActive;
+        }
+    } else if let Some(win) = app.get_webview_window(CLIPBOARD_WINDOW_LABEL) {
+        if win.is_visible().unwrap_or(false) {
+            return crate::MainDestroyStart::SkippedActive;
+        }
+    } else {
+        return crate::MainDestroyStart::NotPresent;
+    }
+
+    if !crate::try_begin_window_destroy(CLIPBOARD_WINDOW_LABEL) {
+        return crate::MainDestroyStart::AlreadyDestroying;
+    }
+
+    let _ = app.emit_to(CLIPBOARD_WINDOW_LABEL, "clipboard://hidden", ());
+    let win_to_destroy = if let Some(panel) = existing_panel {
+        panel.hide();
+        let converted = panel.to_window();
+        drop(panel);
+        converted
+    } else {
+        app.get_webview_window(CLIPBOARD_WINDOW_LABEL)
+    };
+    if let Some(win) = win_to_destroy {
+        let _ = win.hide();
+        if win.destroy().is_ok() {
+            return crate::MainDestroyStart::Initiated;
+        }
+    }
+    crate::abort_window_destroy(CLIPBOARD_WINDOW_LABEL);
+    crate::MainDestroyStart::NotPresent
+}
+
 /// 关闭剪贴板功能开关时，在主线程二次核查开关关闭且面板不可见后安全销毁闲置晾衣绳 NSPanel，释放渲染进程内存
 pub fn destroy_clothesline_window(
     app: &AppHandle,
@@ -575,28 +625,7 @@ pub fn destroy_clothesline_window(
         if !should_destroy(&app_c) {
             return;
         }
-        let win_to_destroy = if let Ok(panel) = app_c.get_webview_panel(CLIPBOARD_WINDOW_LABEL) {
-            if panel.is_visible() {
-                return;
-            }
-            let _ = app_c.emit_to(CLIPBOARD_WINDOW_LABEL, "clipboard://hidden", ());
-            panel.hide();
-            let converted = panel.to_window();
-            drop(panel);
-            converted
-        } else if let Some(win) = app_c.get_webview_window(CLIPBOARD_WINDOW_LABEL) {
-            if win.is_visible().unwrap_or(false) {
-                return;
-            }
-            let _ = app_c.emit_to(CLIPBOARD_WINDOW_LABEL, "clipboard://hidden", ());
-            Some(win)
-        } else {
-            None
-        };
-        if let Some(win) = win_to_destroy {
-            let _ = win.hide();
-            let _ = win.destroy();
-        }
+        let _ = destroy_clothesline_panel_on_main(&app_c);
     });
 }
 

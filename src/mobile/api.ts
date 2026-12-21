@@ -35,6 +35,7 @@ export interface MobileBootstrapPayload {
   prefs: {
     lang: Lang;
     uiAccent: AccentColor;
+    uiSkin?: import('@/domain/types').PoeticSkinId;
     theme: ThemeMode;
   };
   meta: Meta;

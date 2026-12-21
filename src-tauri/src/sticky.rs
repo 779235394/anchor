@@ -582,6 +582,9 @@ mod macos_sticky_panel {
         opacity: f64,
         focus: bool,
     ) {
+        if crate::is_window_destroying(label) {
+            return;
+        }
         let panel = match app.get_webview_panel(label) {
             Ok(existing) => Some(existing),
             Err(_) => match win.to_panel::<StickyNotePanel>() {
@@ -635,13 +638,24 @@ mod macos_sticky_panel {
         }
     }
 
+    /// 在主线程通过销毁门控安全还原便签 NSPanel 为原始 NSWindow 并触发异步销毁
     pub fn destroy_panel_on_main(app: &AppHandle, label: &str) {
+        if crate::is_window_destroying(label) {
+            return;
+        }
+        let existing_panel = app.get_webview_panel(label).ok();
+        if existing_panel.is_none() && app.get_webview_window(label).is_none() {
+            return;
+        }
+        if !crate::try_begin_window_destroy(label) {
+            return;
+        }
         // IMPORTANT: Do NOT call `app.remove_webview_panel(label)` before `panel.to_window()`.
         // `to_window()` itself removes the panel from `WebviewPanelManager`, clears its delegate,
         // sets `releasedWhenClosed = false`, and restores the original Tao NSWindow ObjC class.
         // Calling `remove_webview_panel` first caused `to_window()` to return `None`, leaving the
         // window swizzled as `NSPanel` and crashing AppKit on subsequent `win.destroy()`.
-        let win_to_destroy = if let Ok(panel) = app.get_webview_panel(label) {
+        let win_to_destroy = if let Some(panel) = existing_panel {
             panel.hide();
             let converted = panel.to_window();
             drop(panel);
@@ -652,8 +666,11 @@ mod macos_sticky_panel {
 
         if let Some(win) = win_to_destroy {
             let _ = win.hide();
-            let _ = win.destroy();
+            if win.destroy().is_ok() {
+                return;
+            }
         }
+        crate::abort_window_destroy(label);
     }
 }
 
@@ -812,6 +829,9 @@ fn open_sticky_window_inner(
     draft_color: Option<&str>,
 ) -> Result<StickyBounds, String> {
     let label = sticky_label(sticky_id)?;
+    if !crate::wait_until_window_not_destroying(&label, std::time::Duration::from_secs(5)) {
+        return Err(format!("便签窗口 {label} 正在销毁，请稍后重试"));
+    }
     let state = app.state::<StickyState>();
 
     // If already open, focus & ensure pin/opacity state

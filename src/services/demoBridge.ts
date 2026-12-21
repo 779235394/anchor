@@ -510,6 +510,7 @@ function ensureDemoState(defaultConfig: AppConfig): void {
       ...defaultConfig,
       theme: initial.theme,
       uiAccent: initial.uiAccent,
+      uiSkin: initial.uiSkin,
       lang: initial.lang,
       localDataDir: '~/Documents/Anchor',
       dataDir: '~/Documents/Anchor',

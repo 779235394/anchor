@@ -77,16 +77,17 @@ export function DocSelectionBubble({
     const rawLeft = pos.centerX - bubbleW / 2;
     const clampedLeft = Math.max(margin, Math.min(vw - bubbleW - margin, rawLeft));
 
-    let nextTop = pos.top - bubbleH - 8;
+    const gap = 12;
+    let nextTop = pos.top - bubbleH - gap;
     if (pos.preferBelow) {
-      const belowTop = pos.bottom + 8;
+      const belowTop = pos.bottom + gap;
       if (belowTop + bubbleH <= vh - margin) {
         nextTop = belowTop;
       } else {
-        nextTop = Math.max(margin, pos.top - bubbleH - 8);
+        nextTop = Math.max(margin, pos.top - bubbleH - gap);
       }
     } else if (nextTop < margin) {
-      nextTop = Math.min(vh - bubbleH - margin, pos.bottom + 8);
+      nextTop = Math.min(vh - bubbleH - margin, pos.bottom + gap);
     }
 
     setCoords({ top: Math.max(margin, nextTop), left: clampedLeft });
@@ -113,7 +114,7 @@ export function DocSelectionBubble({
             zIndex: 44,
           }}
           onMouseDown={(e) => e.preventDefault()}
-          className="inline-flex items-center gap-0.5 px-2 py-1.5 rounded-[12px] ap-glass-float select-none"
+          className="inline-flex items-center gap-0.5 px-2 py-1.5 rounded-[12px] ap-glass-float ap-selection-bubble select-none"
         >
           <EditorToolbarBtn
             label={zh ? '加粗' : 'Bold'}

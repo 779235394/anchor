@@ -74,10 +74,14 @@ mod macos_panel {
         }
     }
 
+    /// 在主线程将快捷记录窗口转换为跨全屏 NSPanel（若窗口正处于销毁流程则直接跳过，防止破坏 KVO 类指针）
     pub fn ensure_panel_on_main(
         app: &AppHandle,
         win: &WebviewWindow,
     ) -> Option<PanelHandle<tauri::Wry>> {
+        if crate::is_window_destroying(QUICK_CAPTURE_LABEL) {
+            return None;
+        }
         if let Ok(existing) = app.get_webview_panel(QUICK_CAPTURE_LABEL) {
             return Some(existing);
         }
@@ -128,29 +132,51 @@ mod macos_panel {
         }
     }
 
-    /// 在主线程安全销毁闲置隐藏的快捷记录 NSPanel（先确认当前不可见，再 `panel.to_window()` 还原 NSWindow 并 `destroy()`）
-    pub fn destroy_panel_on_main(app: &AppHandle) {
-        let win_to_destroy = if let Ok(panel) = app.get_webview_panel(QUICK_CAPTURE_LABEL) {
+    /// 在主线程安全销毁闲置隐藏的快捷记录 NSPanel（先确认当前不可见并登记销毁门控，再 `panel.to_window()` 还原 NSWindow 并 `destroy()`）
+    pub fn destroy_panel_on_main(app: &AppHandle) -> crate::MainDestroyStart {
+        if crate::is_window_destroying(QUICK_CAPTURE_LABEL) {
+            return crate::MainDestroyStart::AlreadyDestroying;
+        }
+        let existing_panel = app.get_webview_panel(QUICK_CAPTURE_LABEL).ok();
+        if let Some(ref panel) = existing_panel {
             if panel.is_visible() {
-                return;
+                return crate::MainDestroyStart::SkippedActive;
             }
+        } else if let Some(win) = app.get_webview_window(QUICK_CAPTURE_LABEL) {
+            if win.is_visible().unwrap_or(false) {
+                return crate::MainDestroyStart::SkippedActive;
+            }
+        } else {
+            return crate::MainDestroyStart::NotPresent;
+        }
+
+        if !crate::try_begin_window_destroy(QUICK_CAPTURE_LABEL) {
+            return crate::MainDestroyStart::AlreadyDestroying;
+        }
+
+        let win_to_destroy = if let Some(panel) = existing_panel {
             panel.hide();
             let converted = panel.to_window();
             drop(panel);
             converted
-        } else if let Some(win) = app.get_webview_window(QUICK_CAPTURE_LABEL) {
-            if win.is_visible().unwrap_or(false) {
-                return;
-            }
-            Some(win)
         } else {
-            None
+            app.get_webview_window(QUICK_CAPTURE_LABEL)
         };
         if let Some(win) = win_to_destroy {
             let _ = win.hide();
-            let _ = win.destroy();
+            if win.destroy().is_ok() {
+                return crate::MainDestroyStart::Initiated;
+            }
         }
+        crate::abort_window_destroy(QUICK_CAPTURE_LABEL);
+        crate::MainDestroyStart::NotPresent
     }
+}
+
+/// 供 macOS 屏幕变更事件驱动重建协调器在主线程销毁闲置快捷记录面板的入口
+#[cfg(target_os = "macos")]
+pub fn destroy_panel_on_main_for_rebuild(app: &AppHandle) -> crate::MainDestroyStart {
+    macos_panel::destroy_panel_on_main(app)
 }
 
 /// 在 Windows 上根据当前鼠标所在显示器的工作区（排除任务栏）精准定位快捷记录浮窗
@@ -241,11 +267,19 @@ fn position_spotlight_window(win: &WebviewWindow) {
 static QUICK_CAPTURE_WINDOW_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
     std::sync::OnceLock::new();
 
+/// 串行化确保快捷记录浮窗已就绪；若旧窗口正在执行异步销毁，先等待 `WindowEvent::Destroyed` 落定后再创建或复用
 pub fn ensure_quick_capture_window(app: &AppHandle) -> Result<WebviewWindow, String> {
     let _create_guard = QUICK_CAPTURE_WINDOW_LOCK
         .get_or_init(|| std::sync::Mutex::new(()))
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+
+    if !crate::wait_until_window_not_destroying(
+        QUICK_CAPTURE_LABEL,
+        std::time::Duration::from_secs(5),
+    ) {
+        return Err("快捷记录窗口正在销毁，等待超时".to_string());
+    }
 
     if let Some(win) = app.get_webview_window(QUICK_CAPTURE_LABEL) {
         #[cfg(not(target_os = "macos"))]
@@ -358,7 +392,7 @@ pub fn destroy_quick_capture_window(
         }
         #[cfg(target_os = "macos")]
         {
-            macos_panel::destroy_panel_on_main(&app_clone);
+            let _ = macos_panel::destroy_panel_on_main(&app_clone);
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -366,8 +400,12 @@ pub fn destroy_quick_capture_window(
                 if win.is_visible().unwrap_or(false) {
                     return;
                 }
-                let _ = win.hide();
-                let _ = win.destroy();
+                if crate::try_begin_window_destroy(QUICK_CAPTURE_LABEL) {
+                    let _ = win.hide();
+                    if win.destroy().is_err() {
+                        crate::abort_window_destroy(QUICK_CAPTURE_LABEL);
+                    }
+                }
             }
         }
     });

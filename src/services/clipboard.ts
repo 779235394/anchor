@@ -60,6 +60,7 @@ export function invalidateClipboardAssetUrl(relPath: string): void {
 export interface ClipboardPrefsEvent {
   theme: ThemeMode;
   uiAccent: AccentColor;
+  uiSkin?: import('@/domain/types').PoeticSkinId;
   lang: Lang;
   screenshotTranslateTargetLang?: TranslationTargetPref | null;
 }

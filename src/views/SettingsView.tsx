@@ -4,6 +4,7 @@ import {
   AlertCircle,
   Archive,
   ArrowUpCircle,
+  Check,
   CheckCircle2,
   ClipboardList,
   CloudDownload,
@@ -32,17 +33,19 @@ import {
   Wifi,
   Zap,
 } from 'lucide-react';
-import type {
-  AccentColor,
-  GitAuth,
-  GitAuthMode,
-  GitStatus,
-  Lang,
-  QuickCaptureDefaultMode,
-  StorageMode,
-  ThemeMode,
-  WorkspaceData,
+import {
+  normalizePoeticSkinId,
+  type AccentColor,
+  type GitAuth,
+  type GitAuthMode,
+  type GitStatus,
+  type Lang,
+  type QuickCaptureDefaultMode,
+  type StorageMode,
+  type ThemeMode,
+  type WorkspaceData,
 } from '@/domain/types';
+import { POETIC_THEMES, getPoeticThemePreset } from '@/domain/poeticThemes';
 import { todayStr } from '@/domain/date';
 import { detectMacProtectedDataDir, type MacProtectedFolder } from '@/domain/focusSync';
 import { validateBackupPayload } from '@/domain/merge';
@@ -62,6 +65,7 @@ import { ClipboardAndScreenshotSettingsCard } from '@/components/ClipboardAndScr
 import { ChoiceDialog, ConfirmDialog } from '@/components/Dialogs';
 import { RichTextView } from '@/components/RichTextView';
 import { ShortcutRecorder } from '@/components/ShortcutRecorder';
+import { PoeticThemeThumbnail } from '@/components/PoeticThemeThumbnail';
 
 /** 5 档系统强调色预设（通过 CSS 变量随当前深浅色实时联动） */
 const ACCENTS: Array<{
@@ -220,6 +224,9 @@ export function SettingsView() {
 
   const t = getDict(config.lang);
   const zh = config.lang === 'zh';
+  const activeSkin = normalizePoeticSkinId(config.uiSkin);
+  const activePreset = getPoeticThemePreset(activeSkin);
+  const isNativeDynamicSkin = activeSkin === 'nautical';
   const desktop = isTauriRuntime();
   const fileRef = useRef<HTMLInputElement | null>(null);
 
@@ -534,53 +541,162 @@ export function SettingsView() {
             {t.secAppearance}
           </h2>
 
+          {/* 全局诗境主题画廊（十一种古典诗境，一套同源驱动全工作台与知识库排版） */}
           <div
-            className="flex flex-wrap items-center justify-between gap-3 pt-3.5"
+            className="space-y-3 pt-3.5"
             style={{ borderTop: '0.5px solid var(--hairline-soft)' }}
           >
-            <span className="text-[13.5px]" style={{ color: 'var(--text-2)' }}>
-              {t.themeLabel}
-            </span>
-            <SegmentedControl<ThemeMode>
-              value={config.theme}
-              onChange={(theme) => void updateConfig({ theme })}
-              options={[
-                { value: 'system', label: t.themeSystem },
-                { value: 'light', label: t.themeLight },
-                { value: 'dark', label: t.themeDark },
-              ]}
-            />
-          </div>
+            <div className="flex flex-wrap items-baseline justify-between gap-2">
+              <div>
+                <div className="text-[13.5px] font-medium" style={{ color: 'var(--text-1)' }}>
+                  {t.poeticSkinLabel}
+                </div>
+                <div className="text-[12px] mt-0.5" style={{ color: 'var(--text-3)' }}>
+                  {t.poeticSkinDesc}
+                </div>
+              </div>
+              <span
+                className="text-[11.5px] font-medium px-2 py-0.5 rounded-full"
+                style={{
+                  background: 'var(--accent-soft)',
+                  color: 'var(--accent)',
+                }}
+              >
+                {zh ? activePreset.nameZh : activePreset.nameEn}
+              </span>
+            </div>
 
-          <div
-            className="flex flex-wrap items-center justify-between gap-3 pt-3.5"
-            style={{ borderTop: '0.5px solid var(--hairline-soft)' }}
-          >
-            <span className="text-[13.5px]" style={{ color: 'var(--text-2)' }}>
-              {t.accentLabel}
-            </span>
-            <div className="flex items-center gap-2.5">
-              {ACCENTS.map((a) => {
-                const active = config.uiAccent === a.key;
-                const accentLabel = zh ? a.labelZh : a.labelEn;
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2.5">
+              {POETIC_THEMES.map((preset) => {
+                const selected = preset.id === activeSkin;
+                const displayName = zh ? preset.nameZh : preset.nameEn;
+                const groupName = zh ? preset.groupZh : preset.groupEn;
                 return (
                   <button
-                    key={a.key}
+                    key={preset.id}
                     type="button"
-                    title={accentLabel}
-                    aria-label={accentLabel}
-                    onClick={() => void updateConfig({ uiAccent: a.key })}
-                    className="w-6 h-6 rounded-full transition-transform hover:scale-110"
+                    onClick={() => void updateConfig({ uiSkin: preset.id })}
+                    className="group text-left rounded-[12px] p-2 ap-ease flex flex-col gap-2 relative"
                     style={{
-                      background: a.swatch,
-                      outline: active ? '2px solid var(--text-1)' : 'none',
-                      outlineOffset: '2px',
+                      background: selected ? 'var(--bg-card)' : 'var(--bg-subtle)',
+                      border: selected
+                        ? '1.5px solid var(--accent)'
+                        : '1px solid var(--hairline-soft)',
+                      boxShadow: selected ? '0 0 0 3px var(--accent-soft)' : 'none',
                     }}
-                  />
+                    title={
+                      zh
+                        ? `${preset.nameZh} · ${preset.taglineZh}`
+                        : `${preset.nameEn} · ${preset.taglineEn}`
+                    }
+                  >
+                    <PoeticThemeThumbnail preset={preset} />
+                    <div className="flex items-center justify-between gap-1 px-0.5">
+                      <div className="min-w-0">
+                        <div
+                          className="text-[12.5px] font-semibold truncate flex items-center gap-1.5"
+                          style={{ color: selected ? 'var(--accent)' : 'var(--text-1)' }}
+                        >
+                          <span
+                            className="w-2 h-2 rounded-full shrink-0"
+                            style={{ background: preset.accent }}
+                          />
+                          <span className="truncate">{displayName}</span>
+                        </div>
+                        <div className="text-[10.5px] truncate mt-0.5" style={{ color: 'var(--text-3)' }}>
+                          {groupName}
+                        </div>
+                      </div>
+                      {selected && (
+                        <span
+                          className="w-4 h-4 rounded-full inline-flex items-center justify-center shrink-0"
+                          style={{ background: 'var(--accent)', color: 'var(--accent-ink)' }}
+                        >
+                          <Check className="w-2.5 h-2.5" strokeWidth={3} />
+                        </span>
+                      )}
+                    </div>
+                  </button>
                 );
               })}
             </div>
+
+            {/* 当前选中诗境的传世原诗题记卡片 */}
+            <div
+              className="rounded-[10px] px-3.5 py-2.5 flex flex-col gap-0.5"
+              style={{
+                background: 'var(--bg-subtle)',
+                borderLeft: '3px solid var(--accent)',
+              }}
+            >
+              <div
+                className="text-[13px] leading-relaxed"
+                style={{
+                  color: 'var(--text-1)',
+                  fontFamily:
+                    '"Songti SC", "STSong", "Noto Serif SC", "SimSun", Georgia, serif',
+                }}
+              >
+                {zh ? activePreset.poemZh : activePreset.poemEn}
+              </div>
+              <div className="text-[11.5px]" style={{ color: 'var(--text-3)' }}>
+                {zh ? activePreset.taglineZh : activePreset.taglineEn}
+              </div>
+            </div>
           </div>
+
+          {/* D1：仅原生「海月潮生」保留明暗三态与五档强调色，其余十套固定生效原配纸墨色板 */}
+          {isNativeDynamicSkin && (
+            <>
+              <div
+                className="flex flex-wrap items-center justify-between gap-3 pt-3.5"
+                style={{ borderTop: '0.5px solid var(--hairline-soft)' }}
+              >
+                <span className="text-[13.5px]" style={{ color: 'var(--text-2)' }}>
+                  {t.themeLabel}
+                </span>
+                <SegmentedControl<ThemeMode>
+                  value={config.theme}
+                  onChange={(theme) => void updateConfig({ theme })}
+                  options={[
+                    { value: 'system', label: t.themeSystem },
+                    { value: 'light', label: t.themeLight },
+                    { value: 'dark', label: t.themeDark },
+                  ]}
+                />
+              </div>
+
+              <div
+                className="flex flex-wrap items-center justify-between gap-3 pt-3.5"
+                style={{ borderTop: '0.5px solid var(--hairline-soft)' }}
+              >
+                <span className="text-[13.5px]" style={{ color: 'var(--text-2)' }}>
+                  {t.accentLabel}
+                </span>
+                <div className="flex items-center gap-2.5">
+                  {ACCENTS.map((a) => {
+                    const active = config.uiAccent === a.key;
+                    const accentLabel = zh ? a.labelZh : a.labelEn;
+                    return (
+                      <button
+                        key={a.key}
+                        type="button"
+                        title={accentLabel}
+                        aria-label={accentLabel}
+                        onClick={() => void updateConfig({ uiAccent: a.key })}
+                        className="w-6 h-6 rounded-full transition-transform hover:scale-110"
+                        style={{
+                          background: a.swatch,
+                          outline: active ? '2px solid var(--text-1)' : 'none',
+                          outlineOffset: '2px',
+                        }}
+                      />
+                    );
+                  })}
+                </div>
+              </div>
+            </>
+          )}
 
           <div
             className="flex flex-wrap items-center justify-between gap-3 pt-3.5"

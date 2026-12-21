@@ -16,15 +16,19 @@ import {
   X,
 } from 'lucide-react';
 import {
+  DEFAULT_POETIC_SKIN,
   isActive,
+  normalizePoeticSkinId,
   type AccentColor,
   type Lang,
   type Note,
+  type PoeticSkinId,
   type Project,
   type Task,
   type TaskStatus,
   type WorkspaceData,
 } from '@/domain/types';
+import { applyPoeticAppearanceToRoot } from '@/domain/poeticThemes';
 import { createEmptyWorkspace, normalizeTask } from '@/domain/merge';
 import type { DocEntry } from '@/domain/docs';
 import { todayStr } from '@/domain/date';
@@ -74,6 +78,7 @@ export function MobileApp() {
   const [authError, setAuthError] = useState<string>('');
   const [lang, setLang] = useState<Lang>(() => detectInitialMobileLang());
   const [accent, setAccent] = useState<AccentColor>('brass');
+  const [uiSkin, setUiSkin] = useState<PoeticSkinId>(DEFAULT_POETIC_SKIN);
   const [themePref, setThemePref] = useState<'system' | 'light' | 'dark'>('system');
   const [resolvedTheme, setResolvedTheme] = useState<'light' | 'dark'>(() =>
     typeof window !== 'undefined' && window.matchMedia('(prefers-color-scheme: dark)').matches
@@ -164,6 +169,9 @@ export function MobileApp() {
     if (prefs.uiAccent) {
       setAccent(prefs.uiAccent);
     }
+    if (prefs.uiSkin) {
+      setUiSkin(normalizePoeticSkinId(prefs.uiSkin));
+    }
     if (prefs.theme === 'system' || prefs.theme === 'light' || prefs.theme === 'dark') {
       if (lastDesktopThemeRef.current === null || lastDesktopThemeRef.current !== prefs.theme) {
         lastDesktopThemeRef.current = prefs.theme;
@@ -178,21 +186,24 @@ export function MobileApp() {
     toastTimerRef.current = setTimeout(() => setToast(null), 2600);
   }, []);
 
-  // Apply Light/Dark theme + Accent to root
+  // 将当前全局诗境、明暗极性、强调色与语言双属性正交挂载到移动端根节点
   useEffect(() => {
     const root = document.documentElement;
     const mq = window.matchMedia('(prefers-color-scheme: dark)');
     const apply = () => {
-      const resolved = themePref === 'system' ? (mq.matches ? 'dark' : 'light') : themePref;
+      const resolved = applyPoeticAppearanceToRoot(root, {
+        uiSkin,
+        theme: themePref,
+        uiAccent: accent,
+        lang,
+        prefersDark: mq.matches,
+      });
       setResolvedTheme(resolved);
-      root.dataset.theme = resolved;
-      root.dataset.accent = accent;
-      root.lang = lang === 'en' ? 'en' : 'zh-CN';
     };
     apply();
     mq.addEventListener('change', apply);
     return () => mq.removeEventListener('change', apply);
-  }, [themePref, accent, lang]);
+  }, [uiSkin, themePref, accent, lang]);
 
   const loadBootstrap = useCallback(async (silent = false) => {
     if (!silent) setRefreshing(true);
@@ -841,19 +852,21 @@ export function MobileApp() {
           >
             <RefreshCw className={`w-[17px] h-[17px] ${refreshing ? 'animate-spin' : ''}`} />
           </button>
-          <button
-            type="button"
-            onClick={toggleTheme}
-            className="w-10 h-10 rounded-[10px] inline-flex items-center justify-center"
-            style={{ color: 'var(--text-2)' }}
-            aria-label={zh ? '切换深浅色主题' : 'Toggle Theme'}
-          >
-            {resolvedTheme === 'dark' ? (
-              <Sun className="w-[17px] h-[17px]" />
-            ) : (
-              <Moon className="w-[17px] h-[17px]" />
-            )}
-          </button>
+          {uiSkin === 'nautical' && (
+            <button
+              type="button"
+              onClick={toggleTheme}
+              className="w-10 h-10 rounded-[10px] inline-flex items-center justify-center"
+              style={{ color: 'var(--text-2)' }}
+              aria-label={zh ? '切换深浅色主题' : 'Toggle Theme'}
+            >
+              {resolvedTheme === 'dark' ? (
+                <Sun className="w-[17px] h-[17px]" />
+              ) : (
+                <Moon className="w-[17px] h-[17px]" />
+              )}
+            </button>
+          )}
           <button
             type="button"
             onClick={() => void handleLogout()}

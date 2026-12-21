@@ -6,33 +6,100 @@ import {
   CheckCircle2,
   FolderKanban,
   Lightbulb,
+  Palette,
   Paperclip,
   Search,
   StickyNote,
 } from 'lucide-react';
 import { stripDocExtension, type DocSearchHit } from '@/domain/docs';
 import { buildRootDisplayNameMap, parseVirtualDocPath } from '@/domain/docRoots';
+import { normalizePoeticSkinId, type PoeticSkinId } from '@/domain/types';
+import { getPoeticThemeName, POETIC_THEMES } from '@/domain/poeticThemes';
 import { searchWorkspace, type SearchHit } from '@/domain/search';
 import { getDict } from '@/i18n';
 import { isTauriRuntime, storageApi } from '@/services/storage';
 import { useWorkbenchStore } from '@/store/workbenchStore';
 import { isImeComposing, useDialogA11y } from '@/hooks/useDialogA11y';
 
-type PaletteHit = SearchHit | {
-  id: string;
-  kind: 'doc';
-  view: 'knowledge';
-  entityId: string;
-  title: string;
-  subtitle: string;
-  matchedAttachment?: string;
-  /** 外部挂载根文档展示的所属根名称徽标 */
-  rootBadge?: string;
-};
+type PaletteHit =
+  | SearchHit
+  | {
+      id: string;
+      kind: 'doc';
+      view: 'knowledge';
+      entityId: string;
+      title: string;
+      subtitle: string;
+      matchedAttachment?: string;
+      /** 外部挂载根文档展示的所属根名称徽标 */
+      rootBadge?: string;
+    }
+  | {
+      id: string;
+      kind: 'theme';
+      skinId: PoeticSkinId;
+      title: string;
+      subtitle: string;
+      swatch: string;
+      isCurrent: boolean;
+      matchedAttachment?: undefined;
+    };
+
+/** 按输入词过滤匹配的全局诗境切换指令（输入「主题 / 诗境 / 换肤 / theme / skin」或诗境名即可快速检索） */
+function matchPoeticThemeHits(
+  rawQuery: string,
+  lang: 'zh' | 'en',
+  currentSkin: PoeticSkinId,
+  formatTitle: (name: string) => string,
+): Extract<PaletteHit, { kind: 'theme' }>[] {
+  const q = rawQuery.trim().toLowerCase();
+  if (!q) return [];
+  const showAll =
+    q === '主题' ||
+    q === '诗境' ||
+    q === '换肤' ||
+    q === '皮肤' ||
+    q === '配色' ||
+    q === 'theme' ||
+    q === 'skin';
+  const list: Extract<PaletteHit, { kind: 'theme' }>[] = [];
+  for (const preset of POETIC_THEMES) {
+    const haystack = [
+      preset.id,
+      preset.nameZh,
+      preset.nameEn,
+      preset.groupZh,
+      preset.groupEn,
+      preset.taglineZh,
+      preset.taglineEn,
+      '主题',
+      '诗境',
+      '换肤',
+      'theme',
+      'skin',
+    ]
+      .join(' ')
+      .toLowerCase();
+    if (!showAll && !haystack.includes(q)) continue;
+    const displayName = lang === 'en' ? preset.nameEn : preset.nameZh;
+    const subtitle = lang === 'en' ? preset.taglineEn : `${preset.groupZh} · ${preset.taglineZh}`;
+    list.push({
+      id: `theme:${preset.id}`,
+      kind: 'theme',
+      skinId: preset.id,
+      title: formatTitle(displayName),
+      subtitle,
+      swatch: preset.accent,
+      isCurrent: preset.id === currentSkin,
+    });
+  }
+  return list;
+}
 
 export function CommandPalette() {
   const {
     lang,
+    uiSkin,
     data,
     docRoots,
     commandPaletteOpen,
@@ -41,9 +108,12 @@ export function CommandPalette() {
     openDoc,
     focusNote,
     openStickyWindow,
+    updateConfig,
+    pushToast,
   } = useWorkbenchStore(
     useShallow((s) => ({
       lang: s.config.lang,
+      uiSkin: s.config.uiSkin,
       data: s.data,
       docRoots: s.docRoots,
       commandPaletteOpen: s.commandPaletteOpen,
@@ -52,9 +122,12 @@ export function CommandPalette() {
       openDoc: s.openDoc,
       focusNote: s.focusNote,
       openStickyWindow: s.openStickyWindow,
+      updateConfig: s.updateConfig,
+      pushToast: s.pushToast,
     })),
   );
   const t = getDict(lang);
+  const activeSkin = normalizePoeticSkinId(uiSkin);
   const rootDisplayNames = useMemo(() => buildRootDisplayNameMap(docRoots), [docRoots]);
 
   const [query, setQuery] = useState('');
@@ -111,6 +184,7 @@ export function CommandPalette() {
   const hits = useMemo<PaletteHit[]>(() => {
     const trimmed = query.trim();
     if (!trimmed) return [];
+    const themeHits = matchPoeticThemeHits(trimmed, lang, activeSkin, t.poeticSkinSwitchAction);
     const wsHits: PaletteHit[] = searchWorkspace(data, trimmed, 20, lang);
     const activeDocHits = docHitsState.query === trimmed ? docHitsState.items : [];
     const kbHits: PaletteHit[] = activeDocHits.slice(0, 12).map((d) => {
@@ -127,8 +201,8 @@ export function CommandPalette() {
         rootBadge,
       };
     });
-    return [...wsHits, ...kbHits].slice(0, 32);
-  }, [data, query, lang, docHitsState, rootDisplayNames]);
+    return [...themeHits, ...wsHits, ...kbHits].slice(0, 32);
+  }, [data, query, lang, activeSkin, t.poeticSkinSwitchAction, docHitsState, rootDisplayNames]);
 
   useEffect(() => {
     if (commandPaletteOpen) {
@@ -166,7 +240,10 @@ export function CommandPalette() {
   const safeCursor = hits.length > 0 ? Math.min(cursor, hits.length - 1) : 0;
 
   const activate = (hit: PaletteHit) => {
-    if (hit.kind === 'doc') {
+    if (hit.kind === 'theme') {
+      void updateConfig({ uiSkin: hit.skinId });
+      pushToast(t.poeticSkinSwitched(getPoeticThemeName(hit.skinId, lang)));
+    } else if (hit.kind === 'doc') {
       openDoc(hit.entityId);
     } else if (hit.kind === 'note') {
       focusNote(hit.entityId);
@@ -186,8 +263,14 @@ export function CommandPalette() {
     setCommandPaletteOpen(false);
   };
 
-  const kindIcon = (kind: PaletteHit['kind']) => {
-    switch (kind) {
+  const kindIcon = (hit: PaletteHit) => {
+    switch (hit.kind) {
+      case 'theme':
+        return (
+          <span className="relative inline-flex items-center justify-center w-4 h-4 shrink-0">
+            <Palette className="w-4 h-4" style={{ color: hit.swatch }} />
+          </span>
+        );
       case 'task':
         return <CheckCircle2 className="w-4 h-4 shrink-0" style={{ color: 'var(--accent)' }} />;
       case 'project':
@@ -201,8 +284,10 @@ export function CommandPalette() {
     }
   };
 
-  const kindLabel = (kind: PaletteHit['kind']) => {
-    switch (kind) {
+  const kindLabel = (hit: PaletteHit) => {
+    switch (hit.kind) {
+      case 'theme':
+        return hit.isCurrent ? t.poeticSkinCurrentTag : t.poeticSkinBadge;
       case 'task':
         return t.navTasks;
       case 'project':
@@ -288,6 +373,16 @@ export function CommandPalette() {
             <div className="space-y-0.5">
               {hits.map((hit, idx) => {
                 const active = idx === safeCursor;
+                const isActiveTheme = hit.kind === 'theme' && hit.isCurrent;
+                let badgeBg = 'var(--bg-subtle)';
+                if (isActiveTheme) {
+                  badgeBg = 'var(--accent-soft)';
+                } else if (active) {
+                  badgeBg = 'var(--bg-card)';
+                }
+                const badgeColor = isActiveTheme ? 'var(--accent)' : 'var(--text-3)';
+                const badgeLabel =
+                  hit.kind === 'doc' && hit.rootBadge ? hit.rootBadge : kindLabel(hit);
                 return (
                   <button
                     key={hit.id}
@@ -305,7 +400,7 @@ export function CommandPalette() {
                       background: active ? 'var(--sel)' : 'transparent',
                     }}
                   >
-                    {kindIcon(hit.kind)}
+                    {kindIcon(hit)}
                     <div className="flex-1 min-w-0">
                       <div
                         className="text-[13.5px] font-medium truncate"
@@ -334,12 +429,12 @@ export function CommandPalette() {
                     <span
                       className="text-[11px] font-medium px-2 py-0.5 rounded-full shrink-0 max-w-[140px] truncate ap-din"
                       style={{
-                        background: active ? 'var(--bg-card)' : 'var(--bg-subtle)',
-                        color: 'var(--text-3)',
+                        background: badgeBg,
+                        color: badgeColor,
                       }}
-                      title={hit.kind === 'doc' && hit.rootBadge ? hit.rootBadge : kindLabel(hit.kind)}
+                      title={badgeLabel}
                     >
-                      {hit.kind === 'doc' && hit.rootBadge ? hit.rootBadge : kindLabel(hit.kind)}
+                      {badgeLabel}
                     </span>
                   </button>
                 );

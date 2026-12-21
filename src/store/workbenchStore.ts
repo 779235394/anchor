@@ -855,6 +855,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
       dataDir: '',
       theme: 'system',
       uiAccent: 'brass',
+      uiSkin: 'nautical',
       lang: 'zh',
       closeToTray: true,
       quickCaptureEnabled: true,

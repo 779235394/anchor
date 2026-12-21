@@ -1,4 +1,12 @@
-import { isAccentColor, type AccentColor, type Lang, type ThemeMode } from '@/domain/types';
+import {
+  DEFAULT_POETIC_SKIN,
+  isAccentColor,
+  normalizePoeticSkinId,
+  type AccentColor,
+  type Lang,
+  type PoeticSkinId,
+  type ThemeMode,
+} from '@/domain/types';
 import { isWebsiteDemoMode } from '@/services/demoMode';
 
 /** 本地持久化外观与开场动画偏好的存储键（供 index.html 首帧同步读取防暗色闪白） */
@@ -8,6 +16,7 @@ const LEGACY_BOOT_VISUAL_STORAGE_KEY = 'anchor_boot_visual_v1';
 export interface BootVisualSnapshot {
   theme: ThemeMode;
   uiAccent: AccentColor;
+  uiSkin: PoeticSkinId;
   lang: Lang;
   startupAnimation: boolean;
 }
@@ -15,6 +24,7 @@ export interface BootVisualSnapshot {
 const DEFAULT_SNAPSHOT: BootVisualSnapshot = {
   theme: 'system',
   uiAccent: 'brass',
+  uiSkin: DEFAULT_POETIC_SKIN,
   lang: 'zh',
   startupAnimation: true,
 };
@@ -39,12 +49,13 @@ export function readBootVisualSnapshot(): BootVisualSnapshot {
     const uiAccent: AccentColor = isAccentColor(parsed.uiAccent)
       ? parsed.uiAccent
       : DEFAULT_SNAPSHOT.uiAccent;
+    const uiSkin: PoeticSkinId = normalizePoeticSkinId(parsed.uiSkin);
     const lang: Lang = parsed.lang === 'en' ? 'en' : 'zh';
     const startupAnimation =
       typeof parsed.startupAnimation === 'boolean'
         ? parsed.startupAnimation
         : DEFAULT_SNAPSHOT.startupAnimation;
-    return { theme, uiAccent, lang, startupAnimation };
+    return { theme, uiAccent, uiSkin, lang, startupAnimation };
   } catch {
     return { ...DEFAULT_SNAPSHOT };
   }

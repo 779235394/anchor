@@ -1,7 +1,10 @@
+import { DEFAULT_POETIC_SKIN, normalizePoeticSkinId, type PoeticSkinId } from '@/domain/types';
+import { getPoeticThemePreset } from '@/domain/poeticThemes';
+
 type MermaidApi = (typeof import('mermaid'))['default'];
 
 let mermaidLoader: Promise<MermaidApi> | null = null;
-let lastInitializedTheme: 'light' | 'dark' | null = null;
+let lastInitializedKey: string | null = null;
 let renderSeq = 0;
 /** 串行化全局 mermaid.initialize + render 队列，避免深色预览与浅色导出并发渲染互相污染主题 */
 let mermaidRenderQueue: Promise<unknown> = Promise.resolve();
@@ -9,25 +12,50 @@ let mermaidRenderQueue: Promise<unknown> = Promise.resolve();
 const MERMAID_CACHE_MAX = 96;
 const mermaidSvgCache = new Map<string, string>();
 
-/** 懒加载 Mermaid 图表引擎（仅在文档存在 mermaid 代码块并进入视口时触发，失败自动允许重试） */
-async function loadMermaid(theme: 'light' | 'dark'): Promise<MermaidApi> {
-  if (!mermaidLoader) {
-    mermaidLoader = import('mermaid')
-      .then((m) => m.default)
-      .catch((err) => {
-        mermaidLoader = null;
-        throw err;
-      });
+/** 为指定明暗极性与诗境构造匹配的 Mermaid 主题配置（暖纸/暗夜/省墨均融入当前纸面） */
+function buildMermaidThemeConfig(theme: 'light' | 'dark', skin: PoeticSkinId) {
+  const fontFamily =
+    '-apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", sans-serif';
+
+  if (skin === 'frost-night') {
+    return {
+      startOnLoad: false,
+      securityLevel: 'strict' as const,
+      theme: 'base' as const,
+      themeVariables: {
+        darkMode: true,
+        background: '#2E3440',
+        primaryColor: '#3B4252',
+        primaryTextColor: '#ECEFF4',
+        primaryBorderColor: '#88C0D0',
+        secondaryColor: '#252A34',
+        secondaryTextColor: '#D8DEE9',
+        secondaryBorderColor: '#4C566A',
+        tertiaryColor: '#212630',
+        tertiaryTextColor: '#C8D0DF',
+        tertiaryBorderColor: '#3D4556',
+        lineColor: '#88C0D0',
+        textColor: '#ECEFF4',
+        mainBkg: '#3B4252',
+        nodeBorder: '#88C0D0',
+        clusterBkg: '#252A34',
+        clusterBorder: '#4C566A',
+        edgeLabelBackground: '#262B36',
+        noteBkgColor: '#353C4A',
+        noteTextColor: '#ECEFF4',
+        noteBorderColor: '#88C0D0',
+      },
+      fontFamily,
+      suppressErrorRendering: true,
+    };
   }
-  const mermaid = await mermaidLoader;
-  if (lastInitializedTheme !== theme) {
-    lastInitializedTheme = theme;
-    // 暗黑模式使用午夜海图定制色板，替代 Mermaid 默认偏灰紫配色以融入磨砂纸面
+
+  if (skin === 'nautical') {
     if (theme === 'dark') {
-      mermaid.initialize({
+      return {
         startOnLoad: false,
-        securityLevel: 'strict',
-        theme: 'base',
+        securityLevel: 'strict' as const,
+        theme: 'base' as const,
         themeVariables: {
           darkMode: true,
           background: '#1F2A35',
@@ -51,20 +79,70 @@ async function loadMermaid(theme: 'light' | 'dark'): Promise<MermaidApi> {
           noteTextColor: '#EDF3F7',
           noteBorderColor: '#4A647B',
         },
-        fontFamily:
-          '-apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", sans-serif',
+        fontFamily,
         suppressErrorRendering: true,
-      });
-    } else {
-      mermaid.initialize({
-        startOnLoad: false,
-        securityLevel: 'strict',
-        theme: 'default',
-        fontFamily:
-          '-apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", sans-serif',
-        suppressErrorRendering: true,
-      });
+      };
     }
+    return {
+      startOnLoad: false,
+      securityLevel: 'strict' as const,
+      theme: 'default' as const,
+      fontFamily,
+      suppressErrorRendering: true,
+    };
+  }
+
+  const preset = getPoeticThemePreset(skin);
+  const pal = preset.exportPalette;
+  const nodeBg = skin === 'pure-print' ? '#FFFFFF' : pal.subtleBg;
+  const clusterBg = skin === 'pure-print' ? '#FFFFFF' : preset.surfaceBg;
+  return {
+    startOnLoad: false,
+    securityLevel: 'strict' as const,
+    theme: 'base' as const,
+    themeVariables: {
+      darkMode: false,
+      background: preset.surfaceBg,
+      primaryColor: nodeBg,
+      primaryTextColor: pal.text1,
+      primaryBorderColor: preset.accent,
+      secondaryColor: preset.surfaceBg,
+      secondaryTextColor: pal.text2,
+      secondaryBorderColor: pal.border,
+      tertiaryColor: clusterBg,
+      tertiaryTextColor: pal.text2,
+      tertiaryBorderColor: pal.border,
+      lineColor: pal.text2,
+      textColor: pal.text1,
+      mainBkg: nodeBg,
+      nodeBorder: preset.accent,
+      clusterBkg: clusterBg,
+      clusterBorder: pal.border,
+      edgeLabelBackground: preset.surfaceBg,
+      noteBkgColor: nodeBg,
+      noteTextColor: pal.text1,
+      noteBorderColor: preset.accent,
+    },
+    fontFamily,
+    suppressErrorRendering: true,
+  };
+}
+
+/** 懒加载 Mermaid 图表引擎（仅在文档存在 mermaid 代码块并进入视口时触发，失败自动允许重试） */
+async function loadMermaid(theme: 'light' | 'dark', skin: PoeticSkinId): Promise<MermaidApi> {
+  if (!mermaidLoader) {
+    mermaidLoader = import('mermaid')
+      .then((m) => m.default)
+      .catch((err) => {
+        mermaidLoader = null;
+        throw err;
+      });
+  }
+  const mermaid = await mermaidLoader;
+  const initKey = `${theme}:${skin}`;
+  if (lastInitializedKey !== initKey) {
+    lastInitializedKey = initKey;
+    mermaid.initialize(buildMermaidThemeConfig(theme, skin));
   }
   return mermaid;
 }
@@ -77,9 +155,22 @@ export function resolveCurrentThemeMode(): 'light' | 'dark' {
   return 'light';
 }
 
-/** 同步检查缓存中是否已有对应主题下的 Mermaid SVG 产物，避免分屏输入闪烁 */
-export function peekCachedMermaidSvg(code: string, theme: 'light' | 'dark'): string | null {
-  const key = `${theme}\u0000${(code || '').trim()}`;
+/** 获取当前文档生效的诗境主题标识（缺省为海月潮生） */
+export function resolveCurrentSkinId(): PoeticSkinId {
+  if (typeof document !== 'undefined') {
+    return normalizePoeticSkinId(document.documentElement.dataset.skin);
+  }
+  return DEFAULT_POETIC_SKIN;
+}
+
+/** 同步检查缓存中是否已有对应主题与诗境下的 Mermaid SVG 产物，避免分屏输入闪烁 */
+export function peekCachedMermaidSvg(
+  code: string,
+  theme: 'light' | 'dark',
+  skin?: PoeticSkinId,
+): string | null {
+  const effectiveSkin = normalizePoeticSkinId(skin);
+  const key = `${theme}\u0000${effectiveSkin}\u0000${(code || '').trim()}`;
   return mermaidSvgCache.get(key) ?? null;
 }
 
@@ -87,12 +178,14 @@ export function peekCachedMermaidSvg(code: string, theme: 'light' | 'dark'): str
 export async function renderMermaidToSvg(
   code: string,
   theme: 'light' | 'dark',
+  skin?: PoeticSkinId,
 ): Promise<{ svg: string; error: string | null }> {
   const src = (code || '').trim();
   if (!src) {
     return { svg: '', error: null };
   }
-  const key = `${theme}\u0000${src}`;
+  const effectiveSkin = normalizePoeticSkinId(skin);
+  const key = `${theme}\u0000${effectiveSkin}\u0000${src}`;
   const cached = mermaidSvgCache.get(key);
   if (cached !== undefined) {
     mermaidSvgCache.delete(key);
@@ -107,7 +200,7 @@ export async function renderMermaidToSvg(
       return { svg: hitAfterWait, error: null };
     }
     try {
-      const mermaid = await loadMermaid(theme);
+      const mermaid = await loadMermaid(theme, effectiveSkin);
       renderSeq += 1;
       const id = `ap-mermaid-${Date.now()}-${renderSeq}`;
       const result = await mermaid.render(id, src);
@@ -162,13 +255,15 @@ function extractSvgDimensions(svgMarkup: string): { width: number; height: numbe
 export async function renderMermaidSvgToPngBlob(
   svgMarkup: string,
   theme: 'light' | 'dark',
+  skin?: PoeticSkinId,
 ): Promise<Blob> {
   const { width, height } = extractSvgDimensions(svgMarkup);
   const pad = 20;
   const fullW = width + pad * 2;
   const fullH = height + pad * 2;
   const scale = fullW * 2 > 4096 || fullH * 2 > 4096 ? 1 : 2;
-  const bg = theme === 'dark' ? '#1F2A35' : '#FFFFFF';
+  const preset = getPoeticThemePreset(skin);
+  const bg = theme === 'dark' ? preset.surfaceBgDark : preset.surfaceBg;
 
   const normalizedSvg = svgMarkup.includes('xmlns=')
     ? svgMarkup
@@ -204,10 +299,11 @@ export async function renderMermaidSvgToPngBlob(
 export async function copyMermaidSvgAsPng(
   svgMarkup: string,
   theme: 'light' | 'dark',
+  skin?: PoeticSkinId,
 ): Promise<'png' | 'svg'> {
   if (typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
     try {
-      const pngBlob = await renderMermaidSvgToPngBlob(svgMarkup, theme);
+      const pngBlob = await renderMermaidSvgToPngBlob(svgMarkup, theme, skin);
       await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngBlob })]);
       return 'png';
     } catch {

@@ -1,5 +1,21 @@
-import { isAccentColor, type AccentColor } from './types';
+import {
+  DEFAULT_POETIC_SKIN,
+  isAccentColor,
+  normalizePoeticSkinId,
+  type AccentColor,
+  type PoeticSkinId,
+} from './types';
+import { getPoeticThemePreset } from './poeticThemes';
 import { markdownToHtml } from './markdown';
+
+/** 高清长图与预览画幅模式：桌面宽版（820px · 2×）或手机竖版（480px · 3×） */
+export type ExportPngLayout = 'desktop' | 'mobile';
+
+const EXPORT_SANS_FONT =
+  '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "SF Pro Text", "Microsoft YaHei UI", "Segoe UI Variable", sans-serif';
+const EXPORT_SERIF_FONT =
+  '"Songti SC", "STSong", "Noto Serif SC", "Source Han Serif SC", "SimSun", Georgia, "Times New Roman", serif';
+const EXPORT_MONO_FONT = '"SF Mono", Menlo, Monaco, Consolas, "Courier New", monospace';
 
 /** 导出排版使用的 5 档系统强调色精确映射（与 tokens.css 保持一致） */
 const EXPORT_ACCENT_MAP: Record<
@@ -123,47 +139,486 @@ function decodeBasicHtmlEntities(raw: string): string {
     .replace(/&amp;/g, '&');
 }
 
-/** 构建导出共享的高保真双主题排版样式表（遵循 D7：HTML/PNG 同步海图白/午夜海图 + 内凹代码卡，PDF 保持白纸深字打印规范） */
-function buildExportStyles(
+/** 解析最终生效的诗境标识与底层明暗极性（十套固定诗境始终保持固有极性，仅海月潮生响应浅/深参数） */
+export function resolveExportSkinAndPolarity(
+  uiSkin?: PoeticSkinId,
+  explicitTheme?: 'light' | 'dark',
+): { skin: PoeticSkinId; polarity: 'light' | 'dark' } {
+  const skin = normalizePoeticSkinId(uiSkin ?? DEFAULT_POETIC_SKIN);
+  const preset = getPoeticThemePreset(skin);
+  if (preset.polarity === 'dark') {
+    return { skin, polarity: 'dark' };
+  }
+  if (preset.polarity === 'light') {
+    return { skin, polarity: 'light' };
+  }
+  return { skin, polarity: explicitTheme === 'dark' ? 'dark' : 'light' };
+}
+
+/** 内部统一视觉令牌（将原生海月潮生动态浅/深与十套固定古典诗境收口为单一渲染结构） */
+interface ExportVisualTokens {
+  skin: PoeticSkinId;
+  polarity: 'light' | 'dark';
+  isDark: boolean;
+  canvasBg: string;
+  paperBg: string;
+  text1: string;
+  text2: string;
+  text3: string;
+  border: string;
+  subtleBg: string;
+  accent: string;
+  accentInk: string;
+  accentSoft: string;
+  linkColor: string;
+  markBg: string;
+  inlineCodeBg: string;
+  inlineCodeFg: string;
+  quoteBg: string;
+  quoteBar: string;
+  quoteBorder?: string;
+  thBg: string;
+  thFg: string;
+  zebraBg: string;
+  codeBg: string;
+  codeBorder: string;
+  codeFg: string;
+  codeComment: string;
+  codeKeyword: string;
+  codeString: string;
+  codeNumber: string;
+  codeFunction: string;
+  codeType: string;
+  codeVar: string;
+  bodyFont: string;
+  headingFont: string;
+  justifyBody: boolean;
+  lineHeight: number;
+  paperRadius: number;
+  h1Variant: ReturnType<typeof getPoeticThemePreset>['typography']['h1Variant'];
+  h2Variant: ReturnType<typeof getPoeticThemePreset>['typography']['h2Variant'];
+  quoteVariant: ReturnType<typeof getPoeticThemePreset>['typography']['quoteVariant'];
+  tableVariant: ReturnType<typeof getPoeticThemePreset>['typography']['tableVariant'];
+  strongHighlightBg?: string;
+  noFillPrint: boolean;
+}
+
+/** 根据目标诗境、极性与强调色解析完整导出视觉令牌 */
+function resolveExportVisualTokens(
+  uiSkin?: PoeticSkinId,
+  explicitTheme?: 'light' | 'dark',
+  uiAccent?: AccentColor,
+): ExportVisualTokens {
+  const { skin, polarity } = resolveExportSkinAndPolarity(uiSkin, explicitTheme);
+  const preset = getPoeticThemePreset(skin);
+  const isDark = polarity === 'dark';
+
+  if (skin === 'nautical') {
+    const accentMeta = EXPORT_ACCENT_MAP[resolveActiveExportAccent(uiAccent)];
+    const accent = isDark ? accentMeta.dark : accentMeta.light;
+    const accentInk = isDark ? accentMeta.inkDark : accentMeta.inkLight;
+    const accentSoft = isDark ? accentMeta.softDark : accentMeta.softLight;
+    return {
+      skin,
+      polarity,
+      isDark,
+      canvasBg: isDark ? '#151E26' : '#E9F0F1',
+      paperBg: isDark ? '#1F2A35' : '#FFFFFF',
+      text1: isDark ? '#EDF3F7' : '#0F232B',
+      text2: isDark ? '#ABBBC8' : '#4A616A',
+      text3: isDark ? '#8094A4' : '#81969E',
+      border: isDark ? '#314252' : '#D3DEE0',
+      subtleBg: isDark ? 'rgba(182,218,240,0.07)' : 'rgba(15,35,43,0.045)',
+      accent,
+      accentInk,
+      accentSoft,
+      linkColor: accent,
+      markBg: isDark ? 'rgba(214,165,90,0.28)' : 'rgba(183,121,31,0.18)',
+      inlineCodeBg: accentSoft,
+      inlineCodeFg: accent,
+      quoteBg: isDark ? 'rgba(182,218,240,0.07)' : 'rgba(15,35,43,0.045)',
+      quoteBar: accent,
+      thBg: isDark ? 'rgba(182,218,240,0.07)' : 'rgba(15,35,43,0.045)',
+      thFg: isDark ? '#ABBBC8' : '#4A616A',
+      zebraBg: isDark ? 'rgba(255,255,255,0.02)' : 'rgba(15,35,43,0.02)',
+      codeBg: isDark ? '#10171E' : '#F3F7F8',
+      codeBorder: isDark ? '#2B3A48' : '#D3DEE0',
+      codeFg: isDark ? '#E9F0F5' : '#132B35',
+      codeComment: isDark ? '#728898' : '#768B94',
+      codeKeyword: isDark ? '#E0B972' : '#9A7330',
+      codeString: isDark ? '#8AD1AA' : '#1B8754',
+      codeNumber: isDark ? '#E0B972' : '#A66D19',
+      codeFunction: isDark ? '#88C2DE' : '#236E94',
+      codeType: isDark ? '#88C2DE' : '#2B7FA8',
+      codeVar: isDark ? '#EC7872' : '#C83E3B',
+      bodyFont: EXPORT_SANS_FONT,
+      headingFont: EXPORT_SANS_FONT,
+      justifyBody: false,
+      lineHeight: preset.typography.lineHeight,
+      paperRadius: preset.typography.paperRadius,
+      h1Variant: preset.typography.h1Variant,
+      h2Variant: preset.typography.h2Variant,
+      quoteVariant: preset.typography.quoteVariant,
+      tableVariant: preset.typography.tableVariant,
+      noFillPrint: false,
+    };
+  }
+
+  const pal = preset.exportPalette;
+  const typ = preset.typography;
+  return {
+    skin,
+    polarity,
+    isDark,
+    canvasBg: isDark ? preset.canvasBgDark : preset.canvasBg,
+    paperBg: isDark ? preset.surfaceBgDark : preset.surfaceBg,
+    text1: pal.text1,
+    text2: pal.text2,
+    text3: pal.text3,
+    border: pal.border,
+    subtleBg: pal.subtleBg,
+    accent: preset.accent,
+    accentInk: preset.accentInk,
+    accentSoft: preset.accentSoft,
+    linkColor: pal.linkColor,
+    markBg: pal.markBg,
+    inlineCodeBg: pal.inlineCodeBg,
+    inlineCodeFg: pal.inlineCodeFg,
+    quoteBg: pal.quoteBg,
+    quoteBar: pal.quoteBar,
+    quoteBorder: pal.quoteBorder,
+    thBg: pal.thBg,
+    thFg: pal.thFg,
+    zebraBg: pal.zebraBg,
+    codeBg: pal.codeBg,
+    codeBorder: pal.codeBorder,
+    codeFg: pal.codeFg,
+    codeComment: pal.codeComment,
+    codeKeyword: pal.codeKeyword,
+    codeString: pal.codeString,
+    codeNumber: pal.codeNumber,
+    codeFunction: pal.codeFunction,
+    codeType: pal.codeType,
+    codeVar: pal.codeVar,
+    bodyFont: typ.bodySerif ? EXPORT_SERIF_FONT : EXPORT_SANS_FONT,
+    headingFont: typ.headingSerif ? EXPORT_SERIF_FONT : EXPORT_SANS_FONT,
+    justifyBody: Boolean(typ.justifyBody),
+    lineHeight: typ.lineHeight,
+    paperRadius: typ.paperRadius,
+    h1Variant: typ.h1Variant,
+    h2Variant: typ.h2Variant,
+    quoteVariant: typ.quoteVariant,
+    tableVariant: typ.tableVariant,
+    strongHighlightBg: typ.strongHighlightBg,
+    noFillPrint: Boolean(typ.noFillPrint),
+  };
+}
+
+/** 根据诗境的标题、引用与表格变体生成出版级结构 CSS 片段 */
+function buildPoeticVariantCss(v: ExportVisualTokens, isPrintPdf: boolean, isMobile: boolean): string {
+  const parts: string[] = [];
+  let h1Size = '30px';
+  let h2Size = '21px';
+  if (isPrintPdf) {
+    h1Size = '22px';
+    h2Size = '17px';
+  } else if (isMobile) {
+    h1Size = '23px';
+    h2Size = '18px';
+  }
+
+  // H1 变体
+  if (v.h1Variant === 'banner') {
+    parts.push(`
+  h1 {
+    font-size: ${h1Size}; font-weight: 700; margin: 0 0 18px;
+    background: ${v.accent}; color: ${v.accentInk};
+    padding: ${isMobile ? '11px 14px' : '13px 18px'}; border-radius: 7px; border-bottom: 0;
+  }`);
+  } else if (v.h1Variant === 'centered-short-bar') {
+    const barW = v.skin === 'column' ? '36px' : '52px';
+    const barH = v.skin === 'column' ? '3.5px' : '3px';
+    const titleColor = v.skin === 'lapis' ? '#26436C' : v.text1;
+    parts.push(`
+  h1 {
+    font-size: ${h1Size}; font-weight: 700; margin: 0 0 20px; text-align: center;
+    padding-bottom: 12px; border-bottom: 0; color: ${titleColor};
+  }
+  h1::after {
+    content: ""; display: block; width: ${barW}; height: ${barH};
+    margin: 10px auto 0; border-radius: 999px; background: ${v.accent};
+  }`);
+  } else if (v.h1Variant === 'centered-plain') {
+    parts.push(`
+  h1 {
+    font-size: ${h1Size}; font-weight: 700; margin: 0 0 18px; text-align: center;
+    padding-bottom: 4px; border-bottom: 0;
+  }`);
+  } else if (v.h1Variant === 'double-rule') {
+    parts.push(`
+  h1 {
+    font-size: ${h1Size}; font-weight: 700; margin: 0 0 18px;
+    padding-bottom: 10px; border-bottom: 4.5px double ${v.accent};
+  }`);
+  } else if (v.h1Variant === 'classic-frame') {
+    parts.push(`
+  h1 {
+    font-size: ${h1Size}; font-weight: 700; margin: 0 0 18px; text-align: center;
+    letter-spacing: 0.06em; padding: 10px 8px;
+    border-top: 1.5px solid #C5B397; border-bottom: 1.5px solid #C5B397;
+  }`);
+  } else {
+    parts.push(`
+  h1 {
+    font-size: ${h1Size}; font-weight: 700; margin: 0 0 16px;
+    padding-bottom: 10px; border-bottom: 1px solid ${v.border};
+  }`);
+  }
+
+  // H2 变体
+  if (v.h2Variant === 'left-fade') {
+    parts.push(`
+  h2 {
+    font-size: ${h2Size}; font-weight: 650; margin: 26px 0 10px; color: #26436C;
+    border-bottom: 0; border-left: 4px solid ${v.accent};
+    background: linear-gradient(90deg, rgba(72, 112, 172, 0.11), rgba(72, 112, 172, 0) 82%);
+    padding: 5px 12px; border-radius: 0 6px 6px 0;
+  }`);
+  } else if (v.h2Variant === 'hash-prefix') {
+    parts.push(`
+  h2 {
+    font-size: ${h2Size}; font-weight: 650; margin: 26px 0 10px;
+    padding-bottom: 6px; border-bottom: 1px solid ${v.border};
+  }
+  h2::before { content: "# "; color: ${v.accent}; font-weight: 700; margin-right: 4px; }`);
+  } else if (v.h2Variant === 'left-bar-underline') {
+    parts.push(`
+  h2 {
+    font-size: ${h2Size}; font-weight: 650; margin: 26px 0 10px; color: ${v.accent};
+    border-left: 4px solid ${v.accent}; border-bottom: 1px solid ${v.border};
+    padding: 2px 0 6px 10px;
+  }`);
+  } else if (v.h2Variant === 'inline-red-underline') {
+    parts.push(`
+  h2 {
+    display: table; font-size: ${h2Size}; font-weight: 650; margin: 26px 0 10px;
+    padding-bottom: 3px; border-bottom: 2.5px solid ${v.accent};
+  }`);
+  } else if (v.h2Variant === 'left-bar') {
+    parts.push(`
+  h2 {
+    font-size: ${h2Size}; font-weight: 650; margin: 26px 0 10px;
+    border-bottom: 0; border-left: 3.5px solid ${v.accent}; padding: 1px 0 1px 10px;
+  }`);
+  } else if (v.h2Variant === 'brackets') {
+    parts.push(`
+  h2 { font-size: ${h2Size}; font-weight: 650; margin: 26px 0 10px; border-bottom: 0; padding-bottom: 0; }
+  h2::before { content: "〔 "; color: ${v.accent}; font-weight: 700; }
+  h2::after { content: " 〕"; color: ${v.accent}; font-weight: 700; }`);
+  } else if (v.h2Variant === 'plain') {
+    parts.push(`
+  h2 { font-size: ${h2Size}; font-weight: 650; margin: 26px 0 10px; border-bottom: 0; padding-bottom: 0; }`);
+  } else {
+    parts.push(`
+  h2 {
+    font-size: ${h2Size}; font-weight: 650; margin: 26px 0 10px;
+    padding-bottom: 6px; border-bottom: 1px solid ${v.border};
+  }`);
+  }
+
+  // 正文加粗词下衬高光（红炉点雪）
+  if (v.strongHighlightBg) {
+    parts.push(`
+  strong { box-shadow: inset 0 -6px 0 ${v.strongHighlightBg}; padding: 0 1px; }`);
+  }
+
+  // 引用块变体
+  if (v.quoteVariant === 'theorem-box') {
+    parts.push(`
+  blockquote {
+    margin: 12px 0; padding: 10px 14px;
+    border: 1px solid ${v.quoteBorder || v.border}; border-left: 3.5px solid ${v.quoteBar};
+    background: ${v.quoteBg}; color: ${v.text2}; border-radius: 4px;
+    break-inside: avoid; page-break-inside: avoid;
+  }`);
+  } else if (v.quoteVariant === 'top-bottom-rule') {
+    parts.push(`
+  blockquote {
+    margin: 12px 0; padding: 10px 14px;
+    border-left: 0; border-top: 1px solid ${v.quoteBorder || v.border}; border-bottom: 1px solid ${v.quoteBorder || v.border};
+    background: ${v.quoteBg}; color: ${v.text2}; border-radius: 0;
+    break-inside: avoid; page-break-inside: avoid;
+  }`);
+  } else if (v.quoteVariant === 'plain-line') {
+    parts.push(`
+  blockquote {
+    margin: 12px 0; padding: 8px 14px;
+    border-left: 2.5px solid ${v.quoteBar}; background: transparent;
+    color: ${v.text2}; border-radius: 0;
+    break-inside: avoid; page-break-inside: avoid;
+  }`);
+  } else {
+    parts.push(`
+  blockquote {
+    margin: 12px 0; padding: 8px 14px;
+    border-left: 3px solid ${v.quoteBar}; background: ${v.quoteBg};
+    color: ${v.text2}; border-radius: 0 8px 8px 0;
+    break-inside: avoid; page-break-inside: avoid;
+  }`);
+  }
+
+  // 表格变体
+  if (v.tableVariant === 'three-line') {
+    parts.push(`
+  table { width: 100%; border-collapse: collapse; margin: 14px 0; font-size: 13px; border: 0; border-top: 1.8px solid ${v.text1}; border-bottom: 1.8px solid ${v.text1}; }
+  th, td { border: 0; padding: 7px 11px; text-align: left; vertical-align: top; }
+  th { background: transparent; font-size: 12.5px; font-weight: 650; color: ${v.thFg}; border-bottom: 1px solid ${v.text1}; }
+  tbody tr:nth-child(even) td { background: transparent; }`);
+  } else if (v.tableVariant === 'no-vertical') {
+    parts.push(`
+  table { width: 100%; border-collapse: collapse; margin: 14px 0; font-size: 13px; border: 0; border-top: 2px solid ${v.text1}; border-bottom: 2px solid ${v.text1}; }
+  th, td { border: 0; border-bottom: 0.5px solid ${v.border}; padding: 7px 11px; text-align: left; vertical-align: top; }
+  th { background: ${v.thBg}; font-size: 12.5px; font-weight: 600; color: ${v.thFg}; }
+  tbody tr:nth-child(even) td { background: ${v.zebraBg}; }`);
+  } else if (v.tableVariant === 'banner-header') {
+    parts.push(`
+  table { width: 100%; border-collapse: collapse; margin: 14px 0; font-size: 13px; border: 0.5px solid ${v.border}; }
+  th, td { border: 0.5px solid ${v.border}; padding: 7px 11px; text-align: left; vertical-align: top; }
+  th { background: ${v.thBg}; font-size: 12.5px; font-weight: 600; color: ${v.thFg}; border-color: ${v.thBg}; }
+  tbody tr:nth-child(even) td { background: ${v.zebraBg}; }`);
+  } else if (v.tableVariant === 'plain') {
+    parts.push(`
+  table { width: 100%; border-collapse: collapse; margin: 14px 0; font-size: 13px; border: 1px solid #BBBBBB; }
+  th, td { border: 1px solid #BBBBBB; padding: 7px 11px; text-align: left; vertical-align: top; background: transparent; }
+  th { font-size: 12.5px; font-weight: 650; color: ${v.thFg}; }`);
+  } else {
+    parts.push(`
+  table { width: 100%; border-collapse: collapse; margin: 14px 0; font-size: 13px; border: 0.5px solid ${v.border}; }
+  th, td { border: 0.5px solid ${v.border}; padding: 7px 11px; text-align: left; vertical-align: top; }
+  th { background: ${v.thBg}; font-size: 12.5px; font-weight: 600; color: ${v.thFg}; }
+  tbody tr:nth-child(even) td { background: ${v.zebraBg}; }`);
+  }
+
+  // 手机竖版（480px）长图窄幅收敛表格字号与单元格折行，防止多列宽表撑出右边界被裁切
+  if (isMobile) {
+    parts.push(`
+  .tableWrapper { width: 100%; overflow-x: hidden; }
+  table { table-layout: fixed; font-size: 12px; }
+  th, td { padding: 5px 7px; word-break: break-word; overflow-wrap: anywhere; }`);
+  }
+
+  return parts.join('\n');
+}
+
+/** 根据是否无底色打印与深浅极性解析提示块与语义色（避免嵌套三元表达式） */
+function pickPrintAwareTone(
+  noFillPrint: boolean,
+  isDark: boolean,
+  printColor: string,
+  darkColor: string,
+  lightColor: string,
+): string {
+  if (noFillPrint) {
+    return printColor;
+  }
+  if (isDark) {
+    return darkColor;
+  }
+  return lightColor;
+}
+
+/** 构建导出共享的高保真诗境排版样式表（覆盖全部 11 套古典诗境、A4 PDF 与桌面/手机长图画幅） */
+export function buildExportStyles(
   theme: 'light' | 'dark',
   isPrintPdf: boolean,
   uiAccent?: AccentColor,
+  uiSkin?: PoeticSkinId,
+  layout: ExportPngLayout = 'desktop',
 ): string {
-  const isDark = theme === 'dark' && !isPrintPdf;
-  const accentMeta = EXPORT_ACCENT_MAP[resolveActiveExportAccent(uiAccent)];
-  let bg = '#E9F0F1';
-  let paperBg = '#FFFFFF';
-  if (isPrintPdf) {
-    bg = '#FFFFFF';
-    paperBg = '#FFFFFF';
-  } else if (isDark) {
-    bg = '#151E26';
-    paperBg = '#1F2A35';
-  }
-  const subtleBg = isDark ? 'rgba(182,218,240,0.07)' : 'rgba(15,35,43,0.045)';
-  const text1 = isDark ? '#EDF3F7' : '#0F232B';
-  const text2 = isDark ? '#ABBBC8' : '#4A616A';
-  const text3 = isDark ? '#8094A4' : '#81969E';
-  const border = isDark ? '#314252' : '#D3DEE0';
-  const accent = isDark ? accentMeta.dark : accentMeta.light;
-  const accentInk = isDark ? accentMeta.inkDark : accentMeta.inkLight;
-  const accentSoft = isDark ? accentMeta.softDark : accentMeta.softLight;
+  const preserveSkinInPdf = Boolean(uiSkin);
+  const effectiveTheme: 'light' | 'dark' = isPrintPdf && !preserveSkinInPdf ? 'light' : theme;
+  const v = resolveExportVisualTokens(uiSkin, effectiveTheme, uiAccent);
+  const isMobile = layout === 'mobile' && !isPrintPdf;
 
-  // 代码块跟随浅/深主题纸面：浅色与 A4 打印采用海图浅雾底，深色采用内凹午夜代码卡
-  const useLightCode = isPrintPdf || !isDark;
-  const codeBg = useLightCode ? '#F3F7F8' : '#10171E';
-  const codeBorder = useLightCode ? '#D3DEE0' : '#2B3A48';
-  const codeFg = useLightCode ? '#132B35' : '#E9F0F5';
-  const codeKeyword = useLightCode ? '#9A7330' : '#E0B972';
-  const codeString = useLightCode ? '#1B8754' : '#8AD1AA';
-  const codeNumber = useLightCode ? '#A66D19' : '#E0B972';
-  const codeFunction = useLightCode ? '#236E94' : '#88C2DE';
-  const codeType = useLightCode ? '#2B7FA8' : '#88C2DE';
-  const codeVar = useLightCode ? '#C83E3B' : '#EC7872';
-  const codeComment = useLightCode ? '#768B94' : '#728898';
+  let pageOuterBg = v.canvasBg;
+  let paperBg = v.paperBg;
+  if (isPrintPdf) {
+    pageOuterBg = preserveSkinInPdf ? v.paperBg : '#FFFFFF';
+    paperBg = preserveSkinInPdf ? v.paperBg : '#FFFFFF';
+  }
+
+  let docMaxWidth = '820px';
+  let docMargin = '24px auto';
+  let docPadding = '42px 44px 56px';
+  let baseFontSize = '15.5px';
+  let h3Size = '17px';
+  if (isPrintPdf) {
+    docMaxWidth = '100%';
+    docMargin = '0 auto';
+    docPadding = '0';
+    baseFontSize = '13.5px';
+    h3Size = '14.5px';
+  } else if (isMobile) {
+    docMaxWidth = '480px';
+    docMargin = '14px auto';
+    docPadding = '26px 22px 34px';
+    baseFontSize = '15px';
+    h3Size = '16px';
+  }
+
+  const inlineCodeBorder = v.noFillPrint ? 'border: 0.5px solid #BBBBBB;' : '';
+  const markCss = v.noFillPrint
+    ? `background: transparent; color: ${v.text1}; border-bottom: 1.5px dashed #333333; padding: 0 2px; border-radius: 0;`
+    : `background: ${v.markBg}; color: ${v.text1}; padding: 0 3px; border-radius: 3px;`;
+
+  const calloutBgNote = pickPrintAwareTone(
+    v.noFillPrint,
+    v.isDark,
+    'transparent',
+    'rgba(110,184,218,0.11)',
+    'rgba(43,127,168,0.09)',
+  );
+  const calloutBgTip = pickPrintAwareTone(
+    v.noFillPrint,
+    v.isDark,
+    'transparent',
+    'rgba(80,204,145,0.11)',
+    'rgba(31,157,99,0.09)',
+  );
+  const calloutBgImp = pickPrintAwareTone(
+    v.noFillPrint,
+    v.isDark,
+    'transparent',
+    'rgba(210,170,107,0.11)',
+    'rgba(154,115,48,0.09)',
+  );
+  const calloutBgWarn = pickPrintAwareTone(
+    v.noFillPrint,
+    v.isDark,
+    'transparent',
+    'rgba(224,174,96,0.11)',
+    'rgba(183,121,31,0.09)',
+  );
+  const calloutBgCaut = pickPrintAwareTone(
+    v.noFillPrint,
+    v.isDark,
+    'transparent',
+    'rgba(236,120,114,0.11)',
+    'rgba(212,63,60,0.09)',
+  );
+  const calloutBarNote = pickPrintAwareTone(v.noFillPrint, v.isDark, '#555555', '#6EB8DA', '#2B7FA8');
+  const calloutBarTip = pickPrintAwareTone(v.noFillPrint, v.isDark, '#555555', '#50CC91', '#1F9D63');
+  const calloutBarImp = pickPrintAwareTone(v.noFillPrint, v.isDark, '#555555', '#D2AA6B', '#9A7330');
+  const calloutBarWarn = pickPrintAwareTone(v.noFillPrint, v.isDark, '#555555', '#E0AE60', '#B7791F');
+  const calloutBarCaut = pickPrintAwareTone(v.noFillPrint, v.isDark, '#555555', '#EC7872', '#D43F3C');
+  const calloutTitleNote = pickPrintAwareTone(v.noFillPrint, v.isDark, '#111111', '#6EB8DA', '#2B7FA8');
+  const calloutTitleTip = pickPrintAwareTone(v.noFillPrint, v.isDark, '#111111', '#50CC91', '#1F9D63');
+  const calloutTitleImp = pickPrintAwareTone(v.noFillPrint, v.isDark, '#111111', '#D2AA6B', '#9A7330');
+  const calloutTitleWarn = pickPrintAwareTone(v.noFillPrint, v.isDark, '#111111', '#E0AE60', '#B7791F');
+  const calloutTitleCaut = pickPrintAwareTone(v.noFillPrint, v.isDark, '#111111', '#EC7872', '#D43F3C');
 
   return `
-  ${isPrintPdf ? '@page { size: A4 portrait; margin: 16mm 15mm; }' : ''}
+  ${isPrintPdf ? `@page { size: A4 portrait; margin: 16mm 15mm; background: ${pageOuterBg}; }` : ''}
   * {
     box-sizing: border-box;
     -webkit-print-color-adjust: exact !important;
@@ -172,54 +627,47 @@ function buildExportStyles(
   html, body {
     margin: 0;
     padding: 0;
-    background: ${bg};
-    color: ${text1};
-    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB",
-      "SF Pro Text", "Microsoft YaHei UI", "Segoe UI Variable", sans-serif;
-    font-size: ${isPrintPdf ? '13.5px' : '15.5px'};
-    line-height: 1.82;
+    background: ${pageOuterBg};
+    color: ${v.text1};
+    font-family: ${v.bodyFont};
+    font-size: ${baseFontSize};
+    line-height: ${v.lineHeight};
     -webkit-font-smoothing: antialiased;
     word-wrap: break-word;
     overflow-wrap: break-word;
   }
   .doc-root {
     width: 100%;
-    max-width: ${isPrintPdf ? '100%' : '820px'};
-    margin: ${isPrintPdf ? '0 auto' : '24px auto'};
-    padding: ${isPrintPdf ? '0' : '42px 44px 56px'};
+    max-width: ${docMaxWidth};
+    margin: ${docMargin};
+    padding: ${docPadding};
     background: ${paperBg};
-    ${isPrintPdf ? '' : `border-radius: 16px; border: 1px solid ${border};`}
+    ${isPrintPdf ? '' : `border-radius: ${v.paperRadius}px; border: 1px solid ${v.border};`}
   }
   h1, h2, h3, h4, h5, h6 {
-    color: ${text1};
+    color: ${v.text1};
+    font-family: ${v.headingFont};
     line-height: 1.32;
     break-after: avoid;
     page-break-after: avoid;
   }
-  h1 {
-    font-size: ${isPrintPdf ? '22px' : '30px'};
-    font-weight: 700;
-    margin: 0 0 16px;
-    padding-bottom: 10px;
-    border-bottom: 1px solid ${border};
-  }
-  h2 { font-size: ${isPrintPdf ? '17px' : '21px'}; font-weight: 650; margin: 26px 0 10px; padding-bottom: 6px; border-bottom: 1px solid ${border}; }
-  h3 { font-size: ${isPrintPdf ? '14.5px' : '17px'}; font-weight: 600; margin: 18px 0 8px; }
+  ${buildPoeticVariantCss(v, isPrintPdf, isMobile)}
+  h3 { font-size: ${h3Size}; font-weight: 600; margin: 18px 0 8px; }
   h4 { font-size: 14.5px; font-weight: 600; margin: 14px 0 6px; }
-  h5 { font-size: 13px; font-weight: 600; margin: 12px 0 4px; color: ${text2}; }
-  h6 { font-size: 12px; font-weight: 600; margin: 10px 0 4px; color: ${text3}; }
-  p { margin: 0 0 11px; }
+  h5 { font-size: 13px; font-weight: 600; margin: 12px 0 4px; color: ${v.text2}; }
+  h6 { font-size: 12px; font-weight: 600; margin: 10px 0 4px; color: ${v.text3}; }
+  p { margin: 0 0 11px; ${v.justifyBody ? 'text-align: justify;' : ''} }
   p:empty::before { content: "\\200B"; }
-  a { color: ${accent}; text-decoration: underline; word-break: break-all; }
-  strong { font-weight: 650; color: ${text1}; }
-  mark { background: ${isDark ? 'rgba(214,165,90,0.28)' : 'rgba(183,121,31,0.18)'}; color: ${text1}; padding: 0 3px; border-radius: 3px; }
-  kbd { display: inline-block; padding: 1px 6px; font-family: "DIN Alternate", "Bahnschrift", ui-monospace, monospace; font-size: 0.84em; border: 1px solid ${border}; border-radius: 4px; background: ${subtleBg}; color: ${text2}; }
-  code { font-family: "SF Mono", Menlo, Monaco, Consolas, "Courier New", monospace; font-size: 0.88em; background: ${accentSoft}; color: ${accent}; padding: 1px 5px; border-radius: 4px; }
+  a { color: ${v.linkColor}; text-decoration: underline; word-break: break-all; }
+  strong { font-weight: 650; color: ${v.text1}; }
+  mark { ${markCss} }
+  kbd { display: inline-block; padding: 1px 6px; font-family: "DIN Alternate", "Bahnschrift", ui-monospace, monospace; font-size: 0.84em; border: 1px solid ${v.border}; border-radius: 4px; background: ${v.subtleBg}; color: ${v.text2}; }
+  code { font-family: ${EXPORT_MONO_FONT}; font-size: 0.88em; background: ${v.inlineCodeBg}; color: ${v.inlineCodeFg}; padding: 1px 5px; border-radius: 4px; ${inlineCodeBorder} }
   pre {
-    background: ${codeBg};
-    border: 1px solid ${codeBorder};
-    border-radius: 10px;
-    padding: 13px 16px;
+    background: ${v.codeBg};
+    border: 1px solid ${v.codeBorder};
+    border-radius: ${v.noFillPrint ? '4px' : '10px'};
+    padding: ${isMobile ? '11px 12px' : '13px 16px'};
     margin: 14px 0;
     white-space: pre-wrap;
     word-break: break-word;
@@ -227,49 +675,39 @@ function buildExportStyles(
     break-inside: avoid;
     page-break-inside: avoid;
   }
-  pre code { background: transparent; padding: 0; color: ${codeFg}; font-size: 12.5px; line-height: 1.65; }
-  .hljs-comment, .hljs-quote, .hljs-meta { color: ${codeComment}; font-style: italic; }
-  .hljs-keyword, .hljs-selector-tag, .hljs-subst { color: ${codeKeyword}; font-weight: 500; }
-  .hljs-string, .hljs-regexp { color: ${codeString}; }
-  .hljs-number, .hljs-literal, .hljs-attr { color: ${codeNumber}; }
-  .hljs-title, .hljs-section, .hljs-name { color: ${codeFunction}; }
-  .hljs-type, .hljs-built_in, .hljs-class { color: ${codeType}; }
-  .hljs-variable, .hljs-tag, .hljs-attribute { color: ${codeVar}; }
-  blockquote {
-    margin: 12px 0;
-    padding: 8px 14px;
-    border-left: 3px solid ${accent};
-    background: ${subtleBg};
-    color: ${text2};
-    border-radius: 0 8px 8px 0;
-    break-inside: avoid;
-    page-break-inside: avoid;
-  }
+  pre code { background: transparent; border: 0; padding: 0; color: ${v.codeFg}; font-size: ${isMobile ? '12px' : '12.5px'}; line-height: 1.65; }
+  .hljs-comment, .hljs-quote, .hljs-meta { color: ${v.codeComment}; font-style: italic; }
+  .hljs-keyword, .hljs-selector-tag, .hljs-subst { color: ${v.codeKeyword}; font-weight: 500; }
+  .hljs-string, .hljs-regexp { color: ${v.codeString}; }
+  .hljs-number, .hljs-literal, .hljs-attr { color: ${v.codeNumber}; }
+  .hljs-title, .hljs-section, .hljs-name { color: ${v.codeFunction}; }
+  .hljs-type, .hljs-built_in, .hljs-class { color: ${v.codeType}; }
+  .hljs-variable, .hljs-tag, .hljs-attribute { color: ${v.codeVar}; }
   blockquote p:last-child { margin-bottom: 0; }
-  .ap-callout { margin: 12px 0; padding: 10px 14px; border-radius: 8px; border: 1px solid ${border}; border-left-width: 3px; break-inside: avoid; page-break-inside: avoid; }
+  .ap-callout { margin: 12px 0; padding: 10px 14px; border-radius: ${v.noFillPrint ? '4px' : '8px'}; border: 1px solid ${v.border}; border-left-width: 3px; break-inside: avoid; page-break-inside: avoid; }
   .ap-callout-header { display: flex; align-items: center; gap: 6px; font-size: 12.5px; font-weight: 650; margin-bottom: 4px; }
   .ap-callout-icon { flex-shrink: 0; }
-  .ap-callout-note { background: ${isDark ? 'rgba(110,184,218,0.11)' : 'rgba(43,127,168,0.09)'}; border-left-color: ${isDark ? '#6EB8DA' : '#2B7FA8'}; }
-  .ap-callout-note .ap-callout-header { color: ${isDark ? '#6EB8DA' : '#2B7FA8'}; }
-  .ap-callout-tip { background: ${isDark ? 'rgba(80,204,145,0.11)' : 'rgba(31,157,99,0.09)'}; border-left-color: ${isDark ? '#50CC91' : '#1F9D63'}; }
-  .ap-callout-tip .ap-callout-header { color: ${isDark ? '#50CC91' : '#1F9D63'}; }
-  .ap-callout-important { background: ${isDark ? 'rgba(210,170,107,0.11)' : 'rgba(154,115,48,0.09)'}; border-left-color: ${isDark ? '#D2AA6B' : '#9A7330'}; }
-  .ap-callout-important .ap-callout-header { color: ${isDark ? '#D2AA6B' : '#9A7330'}; }
-  .ap-callout-warning { background: ${isDark ? 'rgba(224,174,96,0.11)' : 'rgba(183,121,31,0.09)'}; border-left-color: ${isDark ? '#E0AE60' : '#B7791F'}; }
-  .ap-callout-warning .ap-callout-header { color: ${isDark ? '#E0AE60' : '#B7791F'}; }
-  .ap-callout-caution { background: ${isDark ? 'rgba(236,120,114,0.11)' : 'rgba(212,63,60,0.09)'}; border-left-color: ${isDark ? '#EC7872' : '#D43F3C'}; }
-  .ap-callout-caution .ap-callout-header { color: ${isDark ? '#EC7872' : '#D43F3C'}; }
-  .ap-frontmatter-card { margin: 0 0 16px; padding: 8px 12px; border-radius: 9px; background: ${subtleBg}; border: 1px solid ${border}; }
+  .ap-callout-note { background: ${calloutBgNote}; border-left-color: ${calloutBarNote}; }
+  .ap-callout-note .ap-callout-header { color: ${calloutTitleNote}; }
+  .ap-callout-tip { background: ${calloutBgTip}; border-left-color: ${calloutBarTip}; }
+  .ap-callout-tip .ap-callout-header { color: ${calloutTitleTip}; }
+  .ap-callout-important { background: ${calloutBgImp}; border-left-color: ${calloutBarImp}; }
+  .ap-callout-important .ap-callout-header { color: ${calloutTitleImp}; }
+  .ap-callout-warning { background: ${calloutBgWarn}; border-left-color: ${calloutBarWarn}; }
+  .ap-callout-warning .ap-callout-header { color: ${calloutTitleWarn}; }
+  .ap-callout-caution { background: ${calloutBgCaut}; border-left-color: ${calloutBarCaut}; }
+  .ap-callout-caution .ap-callout-header { color: ${calloutTitleCaut}; }
+  .ap-frontmatter-card { margin: 0 0 16px; padding: 8px 12px; border-radius: ${v.noFillPrint ? '4px' : '9px'}; background: ${v.subtleBg}; border: 1px solid ${v.border}; }
   .ap-fm-list { display: flex; flex-wrap: wrap; gap: 6px 10px; }
-  .ap-fm-pill { display: inline-flex; gap: 5px; padding: 2px 8px; border-radius: 4px; background: ${paperBg}; border: 1px solid ${border}; font-size: 12px; }
-  .ap-fm-key { color: ${text3}; font-weight: 600; }
-  .ap-details-block { margin: 12px 0; padding: 8px 12px; border-radius: 8px; border: 1px solid ${border}; background: ${subtleBg}; }
+  .ap-fm-pill { display: inline-flex; gap: 5px; padding: 2px 8px; border-radius: 4px; background: ${paperBg}; border: 1px solid ${v.border}; font-size: 12px; }
+  .ap-fm-key { color: ${v.text3}; font-weight: 600; }
+  .ap-details-block { margin: 12px 0; padding: 8px 12px; border-radius: 8px; border: 1px solid ${v.border}; background: ${v.subtleBg}; }
   .ap-details-block > summary { font-weight: 600; cursor: pointer; }
-  .ap-math-block { margin: 14px 0; padding: 12px; border-radius: 8px; background: ${subtleBg}; text-align: center; overflow-x: auto; }
-  .ap-mermaid-export { margin: 14px 0; padding: 14px; border-radius: 10px; border: 1px solid ${border}; background: ${paperBg}; text-align: center; break-inside: avoid; page-break-inside: avoid; }
+  .ap-math-block { margin: 14px 0; padding: 12px; border-radius: 8px; background: ${v.subtleBg}; text-align: center; overflow-x: auto; }
+  .ap-mermaid-export { margin: 14px 0; padding: 14px; border-radius: 10px; border: 1px solid ${v.border}; background: ${paperBg}; text-align: center; break-inside: avoid; page-break-inside: avoid; }
   .ap-mermaid-export svg { max-width: 100%; height: auto; }
-  .ap-inline-toc { margin: 12px 0; padding: 10px 14px; border-radius: 8px; background: ${subtleBg}; border: 1px solid ${border}; }
-  .ap-inline-toc-title { font-size: 12px; font-weight: 600; color: ${text2}; margin-bottom: 6px; }
+  .ap-inline-toc { margin: 12px 0; padding: 10px 14px; border-radius: 8px; background: ${v.subtleBg}; border: 1px solid ${v.border}; }
+  .ap-inline-toc-title { font-size: 12px; font-weight: 600; color: ${v.text2}; margin-bottom: 6px; }
   .ap-inline-toc ul { list-style: none; padding-left: 0; margin: 4px 0 0; }
   .ap-inline-toc-item { margin: 2px 0; font-size: 13px; }
   .ap-inline-toc-l2 { padding-left: 12px; }
@@ -277,8 +715,8 @@ function buildExportStyles(
   .ap-inline-toc-l4 { padding-left: 36px; }
   .ap-inline-toc-l5 { padding-left: 48px; }
   .ap-inline-toc-l6 { padding-left: 60px; }
-  .ap-footnotes { margin-top: 24px; font-size: 12.5px; color: ${text2}; }
-  hr { border: 0; border-top: 1px solid ${border}; margin: 18px 0; }
+  .ap-footnotes { margin-top: 24px; font-size: 12.5px; color: ${v.text2}; }
+  hr { border: 0; border-top: 1px solid ${v.border}; margin: 18px 0; }
   ul, ol { margin: 6px 0 12px; padding-left: 22px; }
   li { margin: 4px 0; }
   li p { margin: 0; }
@@ -286,21 +724,17 @@ function buildExportStyles(
   ul[data-type="taskList"] li { display: flex; align-items: flex-start; gap: 8px; margin: 5px 0; }
   ul[data-type="taskList"] li > label { display: inline-flex; align-items: center; margin-top: 3px; flex-shrink: 0; }
   ul[data-type="taskList"] li > div { flex: 1; min-width: 0; }
-  ul[data-type="taskList"] li[data-checked="true"] > div { color: ${text3}; text-decoration: line-through; }
-  .pdf-cb { display: inline-flex; align-items: center; justify-content: center; width: 14px; height: 14px; border-radius: 3.5px; border: 1.5px solid ${text3}; background: ${paperBg}; color: ${accentInk}; font-size: 10px; font-weight: 700; line-height: 1; }
-  .pdf-cb-checked { background: ${accent}; border-color: ${accent}; }
-  table { width: 100%; border-collapse: collapse; margin: 14px 0; font-size: 13px; border: 0.5px solid ${border}; }
+  ul[data-type="taskList"] li[data-checked="true"] > div { color: ${v.text3}; text-decoration: line-through; }
+  .pdf-cb { display: inline-flex; align-items: center; justify-content: center; width: 14px; height: 14px; border-radius: 3.5px; border: 1.5px solid ${v.text3}; background: ${paperBg}; color: ${v.accentInk}; font-size: 10px; font-weight: 700; line-height: 1; }
+  .pdf-cb-checked { background: ${v.accent}; border-color: ${v.accent}; }
   thead { display: table-header-group; }
   tr { break-inside: avoid; page-break-inside: avoid; }
-  th, td { border: 0.5px solid ${border}; padding: 7px 11px; text-align: left; vertical-align: top; }
-  th { background: ${subtleBg}; font-size: 12.5px; font-weight: 600; color: ${text2}; }
-  tbody tr:nth-child(even) td { background: ${isDark ? 'rgba(255,255,255,0.02)' : 'rgba(15,35,43,0.02)'}; }
-  img { display: block; max-width: 100%; ${isPrintPdf ? 'max-height: 220mm;' : ''} height: auto; object-fit: contain; margin: 10px 0; border-radius: 6px; border: 1px solid ${border}; break-inside: avoid; page-break-inside: avoid; }
+  img { display: block; max-width: 100%; ${isPrintPdf ? 'max-height: 220mm;' : ''} height: auto; object-fit: contain; margin: 10px 0; border-radius: 6px; border: 1px solid ${v.border}; break-inside: avoid; page-break-inside: avoid; }
   img[data-align="center"] { margin-left: auto; margin-right: auto; }
   img[data-align="right"] { margin-left: auto; margin-right: 0; }
   .ap-img-figure { margin: 12px 0; padding: 0; break-inside: avoid; page-break-inside: avoid; }
   .ap-img-figure img { margin-bottom: 4px; }
-  .ap-img-figure figcaption { font-size: 12px; color: ${text3}; text-align: center; line-height: 1.5; }
+  .ap-img-figure figcaption { font-size: 12px; color: ${v.text3}; text-align: center; line-height: 1.5; }
   .ap-img-figure[data-align="left"] figcaption { text-align: left; }
   .ap-img-figure[data-align="right"] figcaption { text-align: right; }
   `;
@@ -341,15 +775,29 @@ export interface EnhancedExportOptions {
   markdown: string;
   imageDataMap?: Record<string, string>;
   theme?: 'light' | 'dark';
+  uiSkin?: PoeticSkinId;
+  uiAccent?: AccentColor;
+  layout?: ExportPngLayout;
   lang?: 'zh' | 'en';
   mode: 'pdf' | 'html' | 'clipboard-rich';
 }
 
-/** 为「复制带格式富文本」写入关键元素内联样式，确保粘贴至 Word / 邮件 / 飞书 / 公众号不丢排版 */
-function buildClipboardRichHtml(bodyHtml: string, extraMathCss: string): string {
+/**
+ * 为「复制带格式富文本」写入完整诗境行内样式：
+ * 将伪元素前缀/后缀（如松烟点绛 `〔 〕`、茂林修竹 `# `、雨过天青/红炉点雪居中短横条）实化为内联节点，
+ * 保障粘贴至微信公众号后台、Word、飞书与邮件客户端时样式 100% 不丢失。
+ */
+export function buildClipboardRichHtml(
+  bodyHtml: string,
+  extraMathCss: string,
+  uiSkin?: PoeticSkinId,
+  theme?: 'light' | 'dark',
+  uiAccent?: AccentColor,
+): string {
   if (typeof document === 'undefined') {
     return bodyHtml;
   }
+  const v = resolveExportVisualTokens(uiSkin, theme, uiAccent);
   const tpl = document.createElement('template');
   tpl.innerHTML = bodyHtml;
   const root = tpl.content;
@@ -359,42 +807,215 @@ function buildClipboardRichHtml(bodyHtml: string, extraMathCss: string): string 
     el.setAttribute('style', prev ? `${prev};${cssText}` : cssText);
   };
 
-  root.querySelectorAll('pre').forEach((el) => {
+  // 一级标题按诗境变体内联编译（居中短横条实化为块级 span 兼容微信）
+  root.querySelectorAll('h1').forEach((el) => {
+    const base = `font-family:${v.headingFont};font-size:24px;font-weight:700;line-height:1.35;margin:0 0 16px;`;
+    if (v.h1Variant === 'banner') {
+      appendStyle(
+        el,
+        `${base}background:${v.accent};color:${v.accentInk};padding:12px 16px;border-radius:7px`,
+      );
+    } else if (v.h1Variant === 'double-rule') {
+      appendStyle(el, `${base}color:${v.text1};padding-bottom:8px;border-bottom:4px double ${v.accent}`);
+    } else if (v.h1Variant === 'classic-frame') {
+      appendStyle(
+        el,
+        `${base}color:${v.text1};text-align:center;letter-spacing:0.06em;padding:10px 8px;border-top:1.5px solid #C5B397;border-bottom:1.5px solid #C5B397`,
+      );
+    } else if (v.h1Variant === 'centered-short-bar') {
+      const titleColor = v.skin === 'lapis' ? '#26436C' : v.text1;
+      const barW = v.skin === 'column' ? '36px' : '52px';
+      const barH = v.skin === 'column' ? '3.5px' : '3px';
+      appendStyle(el, `${base}color:${titleColor};text-align:center;padding-bottom:8px`);
+      const bar = document.createElement('span');
+      bar.setAttribute(
+        'style',
+        `display:block;width:${barW};height:${barH};background:${v.accent};border-radius:999px;margin:8px auto 0`,
+      );
+      el.appendChild(bar);
+    } else if (v.h1Variant === 'centered-plain') {
+      appendStyle(el, `${base}color:${v.text1};text-align:center`);
+    } else {
+      appendStyle(el, `${base}color:${v.text1};padding-bottom:8px;border-bottom:1px solid ${v.border}`);
+    }
+  });
+
+  // 二级标题按诗境变体内联编译，伪元素符号转实节点防公众号后台剥离
+  root.querySelectorAll('h2').forEach((el) => {
+    const base = `font-family:${v.headingFont};font-size:19px;font-weight:650;line-height:1.38;margin:22px 0 10px;`;
+    if (v.h2Variant === 'left-fade') {
+      appendStyle(
+        el,
+        `${base}color:#26436C;border-left:4px solid ${v.accent};background:#F4F7FB;padding:5px 12px;border-radius:0 6px 6px 0`,
+      );
+    } else if (v.h2Variant === 'hash-prefix') {
+      appendStyle(el, `${base}color:${v.text1};padding-bottom:5px;border-bottom:1px solid ${v.border}`);
+      const prefix = document.createElement('span');
+      prefix.setAttribute('style', `color:${v.accent};font-weight:700;margin-right:4px`);
+      prefix.textContent = '# ';
+      el.insertBefore(prefix, el.firstChild);
+    } else if (v.h2Variant === 'left-bar-underline') {
+      appendStyle(
+        el,
+        `${base}color:${v.accent};border-left:4px solid ${v.accent};border-bottom:1px solid ${v.border};padding:2px 0 6px 10px`,
+      );
+    } else if (v.h2Variant === 'inline-red-underline') {
+      appendStyle(
+        el,
+        `${base}color:${v.text1};display:inline-block;padding-bottom:3px;border-bottom:2.5px solid ${v.accent}`,
+      );
+    } else if (v.h2Variant === 'left-bar') {
+      appendStyle(el, `${base}color:${v.text1};border-left:3.5px solid ${v.accent};padding:1px 0 1px 10px`);
+    } else if (v.h2Variant === 'brackets') {
+      appendStyle(el, `${base}color:${v.text1}`);
+      const leftBracket = document.createElement('span');
+      leftBracket.setAttribute('style', `color:${v.accent};font-weight:700`);
+      leftBracket.textContent = '〔 ';
+      const rightBracket = document.createElement('span');
+      rightBracket.setAttribute('style', `color:${v.accent};font-weight:700`);
+      rightBracket.textContent = ' 〕';
+      el.insertBefore(leftBracket, el.firstChild);
+      el.appendChild(rightBracket);
+    } else if (v.h2Variant === 'plain') {
+      appendStyle(el, `${base}color:${v.text1}`);
+    } else {
+      appendStyle(el, `${base}color:${v.text1};padding-bottom:5px;border-bottom:1px solid ${v.border}`);
+    }
+  });
+
+  root.querySelectorAll('h3').forEach((el) => {
+    const color = v.skin === 'lapis' ? '#26436C' : v.text1;
     appendStyle(
       el,
-      'background:#f6f8fc;border:1px solid #e5e5ea;border-radius:8px;padding:12px 14px;margin:12px 0;font-family:Menlo,Consolas,monospace;font-size:12.5px;line-height:1.6;white-space:pre-wrap',
+      `font-family:${v.headingFont};font-size:16px;font-weight:600;line-height:1.4;margin:16px 0 8px;color:${color}`,
+    );
+  });
+
+  root.querySelectorAll('p').forEach((el) => {
+    const justify = v.justifyBody ? ';text-align:justify' : '';
+    appendStyle(el, `margin:0 0 11px;color:${v.text1};line-height:${v.lineHeight}${justify}`);
+  });
+
+  root.querySelectorAll('a').forEach((el) => {
+    appendStyle(el, `color:${v.linkColor};text-decoration:underline`);
+  });
+
+  if (v.strongHighlightBg) {
+    root.querySelectorAll('strong').forEach((el) => {
+      appendStyle(el, `font-weight:700;color:${v.text1};background:${v.strongHighlightBg};padding:0 2px`);
+    });
+  } else {
+    root.querySelectorAll('strong').forEach((el) => {
+      appendStyle(el, `font-weight:650;color:${v.text1}`);
+    });
+  }
+
+  root.querySelectorAll('pre').forEach((el) => {
+    const bgCss = v.noFillPrint ? 'transparent' : v.codeBg;
+    appendStyle(
+      el,
+      `background:${bgCss};color:${v.codeFg};border:1px solid ${v.codeBorder};border-radius:${v.noFillPrint ? '4px' : '8px'};padding:12px 14px;margin:12px 0;font-family:${EXPORT_MONO_FONT};font-size:12.5px;line-height:1.6;white-space:pre-wrap`,
     );
   });
   root.querySelectorAll('code').forEach((el) => {
     if (!el.closest('pre')) {
+      const extraBorder = v.noFillPrint ? ';border:0.5px solid #BBBBBB' : '';
       appendStyle(
         el,
-        'background:#f3f5fa;color:#0066cc;padding:1px 5px;border-radius:4px;font-family:Menlo,Consolas,monospace;font-size:0.88em',
+        `background:${v.inlineCodeBg};color:${v.inlineCodeFg};padding:1px 5px;border-radius:4px;font-family:${EXPORT_MONO_FONT};font-size:0.88em${extraBorder}`,
       );
+    } else {
+      appendStyle(el, `background:transparent;color:${v.codeFg};padding:0;font-family:${EXPORT_MONO_FONT}`);
     }
   });
   root.querySelectorAll('blockquote').forEach((el) => {
-    appendStyle(
-      el,
-      'margin:12px 0;padding:8px 14px;border-left:3px solid #0066cc;background:#f6f8fc;color:#4e5668;border-radius:0 6px 6px 0',
-    );
+    if (v.quoteVariant === 'theorem-box') {
+      appendStyle(
+        el,
+        `margin:12px 0;padding:10px 14px;border:1px solid ${v.quoteBorder || v.border};border-left:3.5px solid ${v.quoteBar};background:${v.quoteBg};color:${v.text2};border-radius:4px`,
+      );
+    } else if (v.quoteVariant === 'top-bottom-rule') {
+      appendStyle(
+        el,
+        `margin:12px 0;padding:10px 14px;border-top:1px solid ${v.quoteBorder || v.border};border-bottom:1px solid ${v.quoteBorder || v.border};background:${v.quoteBg};color:${v.text2}`,
+      );
+    } else if (v.quoteVariant === 'plain-line') {
+      appendStyle(
+        el,
+        `margin:12px 0;padding:8px 14px;border-left:2.5px solid ${v.quoteBar};background:transparent;color:${v.text2}`,
+      );
+    } else {
+      appendStyle(
+        el,
+        `margin:12px 0;padding:8px 14px;border-left:3px solid ${v.quoteBar};background:${v.quoteBg};color:${v.text2};border-radius:0 6px 6px 0`,
+      );
+    }
   });
+
+  // 表格按诗境变体内联编译（支持学术三线表、沧海反白表头与副刊无竖线表）
   root.querySelectorAll('table').forEach((el) => {
-    appendStyle(el, 'width:100%;border-collapse:collapse;margin:12px 0;font-size:13px;border:1px solid #e5e5ea');
+    if (v.tableVariant === 'three-line') {
+      appendStyle(
+        el,
+        `width:100%;border-collapse:collapse;margin:12px 0;font-size:13px;border-top:1.8px solid ${v.text1};border-bottom:1.8px solid ${v.text1}`,
+      );
+    } else if (v.tableVariant === 'no-vertical') {
+      appendStyle(
+        el,
+        `width:100%;border-collapse:collapse;margin:12px 0;font-size:13px;border-top:2px solid ${v.text1};border-bottom:2px solid ${v.text1}`,
+      );
+    } else if (v.tableVariant === 'plain') {
+      appendStyle(el, 'width:100%;border-collapse:collapse;margin:12px 0;font-size:13px;border:1px solid #BBBBBB');
+    } else {
+      appendStyle(
+        el,
+        `width:100%;border-collapse:collapse;margin:12px 0;font-size:13px;border:1px solid ${v.border}`,
+      );
+    }
   });
   root.querySelectorAll('th').forEach((el) => {
-    appendStyle(el, 'border:1px solid #e5e5ea;padding:6px 10px;background:#f6f8fc;font-weight:600');
+    if (v.tableVariant === 'three-line') {
+      appendStyle(
+        el,
+        `padding:7px 10px;background:transparent;color:${v.thFg};font-weight:650;border-bottom:1px solid ${v.text1}`,
+      );
+    } else if (v.tableVariant === 'no-vertical') {
+      appendStyle(
+        el,
+        `padding:7px 10px;background:${v.thBg};color:${v.thFg};font-weight:600;border-bottom:1px solid ${v.border}`,
+      );
+    } else if (v.tableVariant === 'plain') {
+      appendStyle(el, `border:1px solid #BBBBBB;padding:6px 10px;background:transparent;color:${v.thFg};font-weight:650`);
+    } else {
+      appendStyle(
+        el,
+        `border:1px solid ${v.tableVariant === 'banner-header' ? v.thBg : v.border};padding:7px 10px;background:${v.thBg};color:${v.thFg};font-weight:600`,
+      );
+    }
   });
   root.querySelectorAll('td').forEach((el) => {
-    appendStyle(el, 'border:1px solid #e5e5ea;padding:6px 10px;vertical-align:top');
+    if (v.tableVariant === 'three-line') {
+      appendStyle(el, `padding:6px 10px;vertical-align:top;color:${v.text1}`);
+    } else if (v.tableVariant === 'no-vertical') {
+      appendStyle(el, `padding:6px 10px;vertical-align:top;border-bottom:0.5px solid ${v.border};color:${v.text1}`);
+    } else if (v.tableVariant === 'plain') {
+      appendStyle(el, `border:1px solid #BBBBBB;padding:6px 10px;vertical-align:top;color:${v.text1}`);
+    } else {
+      appendStyle(el, `border:1px solid ${v.border};padding:6px 10px;vertical-align:top;color:${v.text1}`);
+    }
   });
+
   root.querySelectorAll('mark').forEach((el) => {
-    appendStyle(el, 'background:#fff3b0;color:#1d1d1f;padding:0 3px;border-radius:3px');
+    if (v.noFillPrint) {
+      appendStyle(el, `background:transparent;color:${v.text1};border-bottom:1.5px dashed #333333;padding:0 2px`);
+    } else {
+      appendStyle(el, `background:${v.markBg};color:${v.text1};padding:0 3px;border-radius:3px`);
+    }
   });
   root.querySelectorAll('kbd').forEach((el) => {
     appendStyle(
       el,
-      'display:inline-block;padding:1px 5px;font-size:12px;font-family:Menlo,Consolas,monospace;color:#1d1d1f;background:#f3f5fa;border:1px solid #d1d5db;border-bottom-width:2px;border-radius:4px',
+      `display:inline-block;padding:1px 5px;font-size:12px;font-family:${EXPORT_MONO_FONT};color:${v.text2};background:${v.subtleBg};border:1px solid ${v.border};border-bottom-width:2px;border-radius:4px`,
     );
   });
   root.querySelectorAll('ul[data-type="taskList"]').forEach((el) => {
@@ -408,50 +1029,49 @@ function buildClipboardRichHtml(bodyHtml: string, extraMathCss: string): string 
     if (isChecked) {
       appendStyle(
         el,
-        'display:inline-block;width:14px;height:14px;line-height:13px;text-align:center;border-radius:3px;border:1px solid #0066cc;background:#0066cc;color:#ffffff;font-size:10px;font-weight:700;vertical-align:middle;margin-right:4px',
+        `display:inline-block;width:14px;height:14px;line-height:13px;text-align:center;border-radius:3px;border:1px solid ${v.accent};background:${v.accent};color:${v.accentInk};font-size:10px;font-weight:700;vertical-align:middle;margin-right:4px`,
       );
     } else {
-      // 未勾选框同时保留方框边框与清晰符号占位，防止外部编辑器剥离空 span 边框后彻底消失
       if (!el.textContent?.trim()) {
         el.textContent = '☐';
       }
       appendStyle(
         el,
-        'display:inline-block;width:14px;height:14px;line-height:13px;text-align:center;color:#64748b;font-size:13px;vertical-align:middle;margin-right:4px',
+        `display:inline-block;width:14px;height:14px;line-height:13px;text-align:center;color:${v.text3};font-size:13px;vertical-align:middle;margin-right:4px`,
       );
     }
   });
   root.querySelectorAll('.ap-frontmatter-card').forEach((el) => {
     appendStyle(
       el,
-      'margin:0 0 14px;padding:10px 14px;border-radius:8px;background:#f6f8fc;border:1px solid #e5e5ea;font-size:12.5px',
+      `margin:0 0 14px;padding:10px 14px;border-radius:8px;background:${v.subtleBg};border:1px solid ${v.border};font-size:12.5px`,
     );
   });
   root.querySelectorAll('.ap-fm-row').forEach((el) => {
     appendStyle(el, 'display:flex;gap:8px;padding:2px 0;align-items:baseline');
   });
   root.querySelectorAll('.ap-fm-key').forEach((el) => {
-    appendStyle(el, 'min-width:72px;color:#7d8596;font-weight:600');
+    appendStyle(el, `min-width:72px;color:${v.text3};font-weight:600`);
   });
   root.querySelectorAll('.ap-fm-pill').forEach((el) => {
     appendStyle(
       el,
-      'display:inline-block;padding:1px 7px;margin:0 4px 2px 0;border-radius:999px;background:#e8f0fe;color:#0066cc;font-size:11.5px',
+      `display:inline-block;padding:1px 7px;margin:0 4px 2px 0;border-radius:999px;background:${v.accentSoft};color:${v.accent};font-size:11.5px`,
     );
   });
   root.querySelectorAll('.ap-details-block').forEach((el) => {
     appendStyle(
       el,
-      'margin:12px 0;padding:10px 14px;border-radius:8px;border:1px solid #e5e5ea;background:#fafbfe',
+      `margin:12px 0;padding:10px 14px;border-radius:8px;border:1px solid ${v.border};background:${v.subtleBg}`,
     );
   });
   root.querySelectorAll('.ap-details-block > summary').forEach((el) => {
-    appendStyle(el, 'font-weight:600;color:#1d1d1f;margin-bottom:6px');
+    appendStyle(el, `font-weight:600;color:${v.text1};margin-bottom:6px`);
   });
   root.querySelectorAll('.ap-inline-toc').forEach((el) => {
     appendStyle(
       el,
-      'margin:12px 0;padding:10px 14px;border-radius:8px;border:1px solid #e5e5ea;background:#f6f8fc;font-size:13px',
+      `margin:12px 0;padding:10px 14px;border-radius:8px;border:1px solid ${v.border};background:${v.subtleBg};font-size:13px`,
     );
   });
   root.querySelectorAll('img[data-align="center"]').forEach((el) => {
@@ -470,16 +1090,16 @@ function buildClipboardRichHtml(bodyHtml: string, extraMathCss: string): string 
     else if (align === 'right') textAlign = 'right';
     const caption = fig.querySelector('figcaption');
     if (caption) {
-      appendStyle(caption, `font-size:12px;color:#7d8596;text-align:${textAlign};margin-top:4px`);
+      appendStyle(caption, `font-size:12px;color:${v.text3};text-align:${textAlign};margin-top:4px`);
     }
   });
 
   const calloutPalettes: Record<string, { bg: string; bar: string; title: string }> = {
-    'ap-callout-note': { bg: '#f0f9ff', bar: '#0ea5e9', title: '#0ea5e9' },
-    'ap-callout-tip': { bg: '#f0fdf4', bar: '#22c55e', title: '#16a34a' },
-    'ap-callout-important': { bg: '#f5f3ff', bar: '#7c5cf0', title: '#7c5cf0' },
-    'ap-callout-warning': { bg: '#fffbeb', bar: '#f59e0b', title: '#d97706' },
-    'ap-callout-caution': { bg: '#fef2f2', bar: '#ef4444', title: '#dc2626' },
+    'ap-callout-note': { bg: '#f0f9ff', bar: '#2B7FA8', title: '#2B7FA8' },
+    'ap-callout-tip': { bg: '#f0fdf4', bar: '#1F9D63', title: '#1F9D63' },
+    'ap-callout-important': { bg: '#faf6ee', bar: '#9A7330', title: '#9A7330' },
+    'ap-callout-warning': { bg: '#fffbeb', bar: '#B7791F', title: '#B7791F' },
+    'ap-callout-caution': { bg: '#fef2f2', bar: '#D43F3C', title: '#D43F3C' },
   };
   root.querySelectorAll('.ap-callout').forEach((el) => {
     let palette = calloutPalettes['ap-callout-note'];
@@ -489,28 +1109,31 @@ function buildClipboardRichHtml(bodyHtml: string, extraMathCss: string): string 
         break;
       }
     }
+    const calloutBg = pickPrintAwareTone(v.noFillPrint, v.isDark, 'transparent', v.subtleBg, palette.bg);
+    const calloutBar = v.noFillPrint ? '#555555' : palette.bar;
+    const calloutTitle = v.noFillPrint ? v.text1 : palette.title;
     appendStyle(
       el,
-      `margin:12px 0;padding:10px 14px;border-radius:8px;background:${palette.bg};border:1px solid #e5e5ea;border-left:3.5px solid ${palette.bar}`,
+      `margin:12px 0;padding:10px 14px;border-radius:${v.noFillPrint ? '4px' : '8px'};background:${calloutBg};border:1px solid ${v.border};border-left:3.5px solid ${calloutBar}`,
     );
     const header = el.querySelector('.ap-callout-header');
     if (header) {
-      appendStyle(header, `font-size:12.5px;font-weight:700;color:${palette.title};margin-bottom:4px`);
+      appendStyle(header, `font-size:12.5px;font-weight:700;color:${calloutTitle};margin-bottom:4px`);
     }
   });
 
   const hljsColors: Record<string, string> = {
-    'hljs-comment': 'color:#7A869A;font-style:italic',
-    'hljs-quote': 'color:#7A869A;font-style:italic',
-    'hljs-keyword': 'color:#AF00DB;font-weight:500',
-    'hljs-string': 'color:#0F7B45',
-    'hljs-number': 'color:#C25E00',
-    'hljs-literal': 'color:#C25E00',
-    'hljs-title': 'color:#005CC5',
-    'hljs-type': 'color:#0D7A7A',
-    'hljs-built_in': 'color:#0D7A7A',
-    'hljs-variable': 'color:#B31D28',
-    'hljs-attr': 'color:#C25E00',
+    'hljs-comment': `color:${v.codeComment};font-style:italic`,
+    'hljs-quote': `color:${v.codeComment};font-style:italic`,
+    'hljs-keyword': `color:${v.codeKeyword};font-weight:500`,
+    'hljs-string': `color:${v.codeString}`,
+    'hljs-number': `color:${v.codeNumber}`,
+    'hljs-literal': `color:${v.codeNumber}`,
+    'hljs-title': `color:${v.codeFunction}`,
+    'hljs-type': `color:${v.codeType}`,
+    'hljs-built_in': `color:${v.codeType}`,
+    'hljs-variable': `color:${v.codeVar}`,
+    'hljs-attr': `color:${v.codeNumber}`,
   };
   root.querySelectorAll('span[class*="hljs-"]').forEach((el) => {
     for (const [cls, colorCss] of Object.entries(hljsColors)) {
@@ -524,7 +1147,9 @@ function buildClipboardRichHtml(bodyHtml: string, extraMathCss: string): string 
   const wrap = document.createElement('div');
   wrap.appendChild(root);
   const styleBlock = extraMathCss ? `<style>${extraMathCss}</style>` : '';
-  return `${styleBlock}<div style="font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Segoe UI',sans-serif;color:#1d1d1f;line-height:1.72;font-size:14.5px;">${wrap.innerHTML}</div>`;
+  const needsPaperBg = v.paperBg !== '#FFFFFF' && !v.noFillPrint;
+  const wrapperBgCss = needsPaperBg ? `background:${v.paperBg};padding:18px 20px;border-radius:${v.paperRadius}px;` : '';
+  return `${styleBlock}<section style="${wrapperBgCss}font-family:${v.bodyFont};color:${v.text1};line-height:${v.lineHeight};font-size:15px;">${wrap.innerHTML}</section>`;
 }
 
 /** 内部共享：按需预加载冷门语言、预渲染 Mermaid 与 KaTeX，产出干净的正文 HTML 与内联公式 CSS */
@@ -532,9 +1157,10 @@ async function renderEnhancedExportParts(options: {
   markdown: string;
   imageDataMap: Record<string, string>;
   theme: 'light' | 'dark';
+  uiSkin?: PoeticSkinId;
   lang?: 'zh' | 'en';
 }): Promise<{ bodyHtml: string; extraMathCss: string }> {
-  const { markdown, imageDataMap, theme, lang } = options;
+  const { markdown, imageDataMap, theme, uiSkin, lang } = options;
   const { ensureDocumentCodeLanguages, highlightCodeToHtml } = await import(
     '@/services/codeHighlight'
   );
@@ -549,7 +1175,7 @@ async function renderEnhancedExportParts(options: {
   });
   bodyHtml = applyStaticTableAlignments(renderStaticCheckboxes(bodyHtml));
 
-  // 按需预渲染 Mermaid 矢量图（忽略大小写，兼容 ```Mermaid / ```MERMAID，回调替换防 `$` 误展开）
+  // 按需预渲染 Mermaid 矢量图（按目标诗境与极性着色，回调替换防 `$` 误展开）
   if (/language-mermaid/i.test(bodyHtml)) {
     const { renderMermaidToSvg } = await import('@/services/mermaidRender');
     const matches = Array.from(
@@ -557,7 +1183,7 @@ async function renderEnhancedExportParts(options: {
     );
     for (const m of matches) {
       const src = decodeBasicHtmlEntities(m[1] || '');
-      const rendered = await renderMermaidToSvg(src, theme);
+      const rendered = await renderMermaidToSvg(src, theme, uiSkin);
       if (rendered.svg) {
         const replacement = `<div class="ap-mermaid-export">${rendered.svg}</div>`;
         bodyHtml = bodyHtml.replace(m[0], () => replacement);
@@ -601,34 +1227,39 @@ async function renderEnhancedExportParts(options: {
 
 /**
  * 异步构建全功能高保真导出 HTML：
- * - 按需预加载冷门语种并接入 lowlight 代码语法着色；
- * - 若文档含数学公式或 Mermaid 图表，异步预渲染为离线矢量 HTML / SVG 并按需内联 KaTeX woff2 字体；
- * - 富文本复制模式自动内联核心视觉样式以高保真粘贴至外部办公应用。
+ * - 支持全部 11 套古典诗境色板与出版级标题/引用/三线表结构；
+ * - 按需预加载冷门语种并接入 lowlight 代码语法着色，预渲染 Mermaid 与 KaTeX 离线字体；
+ * - 富文本复制模式自动实化伪元素并内联核心样式，高保真粘贴至公众号后台与外部办公软件。
  */
 export async function buildEnhancedDocHtml(options: EnhancedExportOptions): Promise<string> {
-  const { title, markdown, imageDataMap = {}, mode, lang } = options;
-  const theme: 'light' | 'dark' = mode === 'pdf' ? 'light' : (options.theme ?? 'light');
+  const { title, markdown, imageDataMap = {}, mode, lang, uiSkin, uiAccent, layout = 'desktop' } =
+    options;
+  const resolved = resolveExportSkinAndPolarity(uiSkin, options.theme);
+  const effectiveTheme: 'light' | 'dark' =
+    mode === 'pdf' && !uiSkin ? 'light' : resolved.polarity;
+
   const { bodyHtml, extraMathCss } = await renderEnhancedExportParts({
     markdown,
     imageDataMap,
-    theme,
+    theme: effectiveTheme,
+    uiSkin: resolved.skin,
     lang,
   });
 
   if (mode === 'clipboard-rich') {
-    return buildClipboardRichHtml(bodyHtml, extraMathCss);
+    return buildClipboardRichHtml(bodyHtml, extraMathCss, resolved.skin, effectiveTheme, uiAccent);
   }
 
   const safeTitle = escapeHtml(title || 'Document');
   const isPdf = mode === 'pdf';
   return `<!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="${lang === 'en' ? 'en' : 'zh-CN'}">
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>${safeTitle}</title>
 <style>
-${buildExportStyles(theme, isPdf)}
+${buildExportStyles(effectiveTheme, isPdf, uiAccent, uiSkin, layout)}
 ${extraMathCss}
 </style>
 </head>
@@ -654,24 +1285,38 @@ export function encodeSvgMarkupToDataUrl(svgMarkup: string): string {
 
 /**
  * 通过 Shadow DOM 隔离测量 + 原生 SVG foreignObject + 离屏 Canvas 渲染高清 PNG 长图字节流（严禁污染主窗口全局样式）。
+ * 支持全部 11 套古典诗境，以及桌面宽版（820px · 2×）与手机竖版（480px · 3×）双画幅输出。
  */
 export async function renderDocToLongPngBytes(options: {
   title: string;
   markdown: string;
   imageDataMap?: Record<string, string>;
   theme: 'light' | 'dark';
+  uiSkin?: PoeticSkinId;
+  uiAccent?: AccentColor;
+  layout?: ExportPngLayout;
   lang?: 'zh' | 'en';
 }): Promise<Uint8Array> {
-  const { markdown, imageDataMap = {}, theme, lang } = options;
+  const { markdown, imageDataMap = {}, theme, uiSkin, uiAccent, layout = 'desktop', lang } = options;
+  const resolved = resolveExportSkinAndPolarity(uiSkin, theme);
+  const v = resolveExportVisualTokens(resolved.skin, resolved.polarity, uiAccent);
+
   const { bodyHtml, extraMathCss } = await renderEnhancedExportParts({
     markdown,
     imageDataMap,
-    theme,
+    theme: resolved.polarity,
+    uiSkin: resolved.skin,
     lang,
   });
-  const cardWidth = 820;
-  const styles = `${buildExportStyles(theme, false)}\n${extraMathCss}`;
-  const bg = theme === 'dark' ? '#1F2A35' : '#E9F0F1';
+
+  const isMobile = layout === 'mobile';
+  const cardWidth = isMobile ? 480 : 820;
+  const outerPad = isMobile ? 16 : 24;
+  const totalWidth = cardWidth + outerPad * 2;
+  const styles = `${buildExportStyles(resolved.polarity, false, uiAccent, resolved.skin, layout)}\n${extraMathCss}`;
+  const outerBg = v.canvasBg;
+  const paperBg = v.paperBg;
+  const cardInnerPad = isMobile ? '26px 22px 34px' : '38px 42px 48px';
 
   // 若含内联 KaTeX 数学字体，临时在主文档 head 挂载 @font-face 触发 WKWebView 字体加载（finally 必移除防污染）
   let tempFontStyleEl: HTMLStyleElement | null = null;
@@ -687,13 +1332,13 @@ export async function renderDocToLongPngBytes(options: {
 
   // 使用 Shadow DOM 物理隔离离屏测量样式，彻底杜绝全局样式泄漏与主窗口闪屏，并在 finally 必删节点
   const probe = document.createElement('div');
-  probe.style.cssText = `position:fixed;left:-10000px;top:0;width:${cardWidth}px;pointer-events:none;z-index:-1;`;
+  probe.style.cssText = `position:fixed;left:-10000px;top:0;width:${totalWidth}px;pointer-events:none;z-index:-1;`;
   const shadow = probe.attachShadow({ mode: 'open' });
-  shadow.innerHTML = `<style>${styles}</style><div class="doc-root" style="padding:36px 40px 44px;max-width:${cardWidth}px;background:${bg};">${bodyHtml}</div>`;
+  shadow.innerHTML = `<style>${styles}</style><div class="export-stage" style="width:${totalWidth}px;padding:${outerPad}px;background:${outerBg};"><div class="doc-root" style="margin:0;padding:${cardInnerPad};max-width:${cardWidth}px;background:${paperBg};">${bodyHtml}</div></div>`;
   document.body.appendChild(probe);
 
-  let measuredHeight = 240;
-  let serializedRoot = '';
+  let measuredHeight = 260;
+  let serializedStage = '';
   try {
     // 等待主文档中临时注册的内联数学字体就绪（附 2.5s 超时保护），确保 WKWebView 测高与公式字形精准
     if (tempFontStyleEl && document.fonts?.ready) {
@@ -738,10 +1383,10 @@ export async function renderDocToLongPngBytes(options: {
       ),
     );
 
-    const rootEl = shadow.querySelector('.doc-root') as HTMLElement;
-    measuredHeight = Math.min(14000, Math.max(240, Math.ceil(rootEl.scrollHeight)));
+    const stageEl = shadow.querySelector('.export-stage') as HTMLElement;
+    measuredHeight = Math.min(14000, Math.max(260, Math.ceil(stageEl.scrollHeight)));
     // 使用 XMLSerializer 保证 foreignObject 内严格符合 XHTML 语法
-    serializedRoot = new XMLSerializer().serializeToString(rootEl);
+    serializedStage = new XMLSerializer().serializeToString(stageEl);
   } finally {
     probe.remove();
     tempFontStyleEl?.remove();
@@ -749,11 +1394,11 @@ export async function renderDocToLongPngBytes(options: {
 
   // 使用 CDATA 包裹 CSS，彻底避免 `&` / `>` 导致 SVG XML 解析失败
   const safeCssForXml = styles.replace(/\]\]>/g, ']]&gt;');
-  const svgMarkup = `<svg xmlns="http://www.w3.org/2000/svg" width="${cardWidth}" height="${measuredHeight}">
+  const svgMarkup = `<svg xmlns="http://www.w3.org/2000/svg" width="${totalWidth}" height="${measuredHeight}">
     <foreignObject width="100%" height="100%">
-      <div xmlns="http://www.w3.org/1999/xhtml" style="width:${cardWidth}px;min-height:${measuredHeight}px;background:${bg};">
+      <div xmlns="http://www.w3.org/1999/xhtml" style="width:${totalWidth}px;min-height:${measuredHeight}px;background:${outerBg};">
         <style><![CDATA[${safeCssForXml}]]></style>
-        ${serializedRoot}
+        ${serializedStage}
       </div>
     </foreignObject>
   </svg>`;
@@ -766,17 +1411,17 @@ export async function renderDocToLongPngBytes(options: {
     el.src = svgUrl;
   });
 
-  // 动态适配像素缩放倍率，确保 Canvas 像素高度不超过浏览器 15000px 安全上限防白屏
-  let scale = 2;
+  // 桌面宽版默认 2×，手机分享竖版默认 3×（约 1440px 宽）；超出 Canvas 像素上限时平滑回落
+  let scale = isMobile ? 3 : 2;
   if (measuredHeight * scale > 15000) {
     scale = Math.max(1, Number((15000 / measuredHeight).toFixed(2)));
   }
   const canvas = document.createElement('canvas');
-  canvas.width = Math.round(cardWidth * scale);
+  canvas.width = Math.round(totalWidth * scale);
   canvas.height = Math.round(measuredHeight * scale);
   const ctx = canvas.getContext('2d');
   if (!ctx) throw new Error('无法初始化离屏画布上下文');
-  ctx.fillStyle = bg;
+  ctx.fillStyle = outerBg;
   ctx.fillRect(0, 0, canvas.width, canvas.height);
   ctx.scale(scale, scale);
   ctx.drawImage(img, 0, 0);

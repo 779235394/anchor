@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, RotateCcw, ScanText, X, ZoomIn, ZoomOut } from 'lucide-react';
 import { buildHeadingAnchorLink } from '@/domain/docs';
 import { markdownToHtml, sanitizeHref } from '@/domain/markdown';
+import { normalizePoeticSkinId } from '@/domain/types';
 import { getDict } from '@/i18n';
 import {
   ensureDocumentCodeLanguages,
@@ -13,6 +14,7 @@ import {
   copyMermaidSvgAsPng,
   peekCachedMermaidSvg,
   renderMermaidToSvg,
+  resolveCurrentSkinId,
   resolveCurrentThemeMode,
 } from '@/services/mermaidRender';
 import { storageApi } from '@/services/storage';
@@ -90,6 +92,8 @@ export function DocMarkdownViewer({
 }: DocMarkdownViewerProps) {
   const lang = useWorkbenchStore((s) => s.config.lang);
   const themePref = useWorkbenchStore((s) => s.config.theme);
+  const uiSkin = useWorkbenchStore((s) => s.config.uiSkin);
+  const activeSkin = normalizePoeticSkinId(uiSkin);
   const pushToast = useWorkbenchStore((s) => s.pushToast);
   const t = getDict(lang);
   const zh = lang !== 'en';
@@ -269,7 +273,7 @@ export function DocMarkdownViewer({
     };
   }, [markdown]);
 
-  // 监听根节点 data-theme 属性真实变化再触发 Mermaid 重绘，避免子组件 useEffect 先于 App 更新 DOM 读到旧主题
+  // 监听根节点 data-theme / data-skin 属性真实变化再触发 Mermaid 重绘，避免读到旧主题
   useEffect(() => {
     if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return;
     const observer = new MutationObserver(() => {
@@ -277,19 +281,26 @@ export function DocMarkdownViewer({
     });
     observer.observe(document.documentElement, {
       attributes: true,
-      attributeFilter: ['data-theme'],
+      attributeFilter: ['data-theme', 'data-skin'],
     });
     return () => observer.disconnect();
   }, []);
 
-  // 跟随系统明暗主题切换时自动触发 Mermaid 矢量图重绘
+  // 仅在原生「海月潮生」跟随系统明暗主题时监听操作系统深浅切换，触发 Mermaid 矢量图重绘
   useEffect(() => {
-    if (themePref !== 'system' || typeof window === 'undefined' || !window.matchMedia) return;
+    if (
+      activeSkin !== 'nautical' ||
+      themePref !== 'system' ||
+      typeof window === 'undefined' ||
+      !window.matchMedia
+    ) {
+      return;
+    }
     const mq = window.matchMedia('(prefers-color-scheme: dark)');
     const onChange = () => setSystemThemeEpoch((n) => n + 1);
     mq.addEventListener('change', onChange);
     return () => mq.removeEventListener('change', onChange);
-  }, [themePref]);
+  }, [activeSkin, themePref]);
 
   // 监听 document selectionchange，确保在阅读容器外点击或拖出松手取消选区时能可靠清零选区字数
   useEffect(() => {
@@ -423,7 +434,8 @@ export function DocMarkdownViewer({
 
         // 优先同步读取 LRU 缓存，命中时直接填充 SVG 彻底消除分屏编辑闪烁
         const initialTheme = resolveCurrentThemeMode();
-        const initialCachedSvg = peekCachedMermaidSvg(rawCode, initialTheme);
+        const initialSkin = resolveCurrentSkinId();
+        const initialCachedSvg = peekCachedMermaidSvg(rawCode, initialTheme, initialSkin);
         let renderedSvg = '';
         if (initialCachedSvg !== null) {
           renderedSvg = initialCachedSvg;
@@ -472,7 +484,7 @@ export function DocMarkdownViewer({
         const onCopyPng = (ev: MouseEvent) => {
           ev.stopPropagation();
           if (!renderedSvg) return;
-          void copyMermaidSvgAsPng(renderedSvg, resolveCurrentThemeMode())
+          void copyMermaidSvgAsPng(renderedSvg, resolveCurrentThemeMode(), resolveCurrentSkinId())
             .then((kind) => {
               let msg = zh ? '已复制 SVG 源码' : 'Copied SVG markup';
               if (kind === 'png') {
@@ -503,13 +515,14 @@ export function DocMarkdownViewer({
 
         const renderNow = () => {
           const activeTheme = resolveCurrentThemeMode();
-          const cached = peekCachedMermaidSvg(rawCode, activeTheme);
+          const currentSkin = resolveCurrentSkinId();
+          const cached = peekCachedMermaidSvg(rawCode, activeTheme, currentSkin);
           if (cached !== null) {
             renderedSvg = cached;
             stage.innerHTML = cached;
             return;
           }
-          void renderMermaidToSvg(rawCode, activeTheme).then((res) => {
+          void renderMermaidToSvg(rawCode, activeTheme, currentSkin).then((res) => {
             if (cancelled) return;
             if (res.error) {
               stage.textContent = res.error;
@@ -1159,7 +1172,8 @@ export function DocMarkdownViewer({
         }}
         onMouseUp={syncViewerSelection}
         onKeyUp={syncViewerSelection}
-        className={`ap-prose ap-prose-doc ${className}`}
+        data-doc-skin={activeSkin}
+        className={`ap-prose ap-prose-doc ap-prose-published ${className}`}
         dangerouslySetInnerHTML={{ __html: html }}
       />
 

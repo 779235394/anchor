@@ -301,7 +301,7 @@ export function MobileKnowledgeTab({
   const pendingAnchorRef = useRef<string | null>(null);
   const [mobileThemeEpoch, setMobileThemeEpoch] = useState(0);
 
-  // 监听移动端根节点 data-theme 明暗切换，自动重绘 Mermaid 矢量图
+  // 监听移动端根节点 data-theme / data-skin 变化，自动重绘 Mermaid 矢量图
   useEffect(() => {
     if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return;
     const obs = new MutationObserver(() => {
@@ -309,7 +309,7 @@ export function MobileKnowledgeTab({
     });
     obs.observe(document.documentElement, {
       attributes: true,
-      attributeFilter: ['data-theme'],
+      attributeFilter: ['data-theme', 'data-skin'],
     });
     return () => obs.disconnect();
   }, []);
@@ -387,14 +387,15 @@ export function MobileKnowledgeTab({
 
     if (mermaidNodes.length > 0) {
       void import('@/services/mermaidRender').then(
-        async ({ renderMermaidToSvg, resolveCurrentThemeMode }) => {
+        async ({ renderMermaidToSvg, resolveCurrentSkinId, resolveCurrentThemeMode }) => {
           const theme = resolveCurrentThemeMode();
+          const skin = resolveCurrentSkinId();
           for (const el of mermaidNodes) {
             if (cancelled) return;
             const pre = el.parentElement;
             if (!pre || !pre.parentNode) continue;
             const raw = el.textContent || '';
-            const res = await renderMermaidToSvg(raw, theme);
+            const res = await renderMermaidToSvg(raw, theme, skin);
             if (!cancelled && res.svg && pre.parentNode) {
               const box = document.createElement('div');
               box.className = 'ap-mermaid-stage';

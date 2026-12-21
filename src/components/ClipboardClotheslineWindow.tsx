@@ -29,7 +29,15 @@ import {
   type ClipboardFilter,
   type ClipboardItem,
 } from '@/domain/clipboard';
-import type { AccentColor, Lang, ThemeMode } from '@/domain/types';
+import {
+  DEFAULT_POETIC_SKIN,
+  normalizePoeticSkinId,
+  type AccentColor,
+  type Lang,
+  type PoeticSkinId,
+  type ThemeMode,
+} from '@/domain/types';
+import { applyPoeticAppearanceToRoot } from '@/domain/poeticThemes';
 import {
   clipboardApi,
   invalidateClipboardAssetUrl,
@@ -44,16 +52,19 @@ const CARD_GAP = 22;
 const CARD_STEP = CARD_WIDTH + CARD_GAP;
 const STAGE_HEIGHT = 348;
 
-/** 将主题模式、主题色与语言同步应用到晾衣绳窗口文档根节点 */
-function applyThemeToDocument(theme: ThemeMode, accent: AccentColor, lang: Lang) {
-  const prefersDark =
-    typeof window !== 'undefined' &&
-    window.matchMedia &&
-    window.matchMedia('(prefers-color-scheme: dark)').matches;
-  const resolved = theme === 'system' ? (prefersDark ? 'dark' : 'light') : theme;
-  document.documentElement.dataset.theme = resolved;
-  document.documentElement.dataset.accent = accent;
-  document.documentElement.lang = lang === 'en' ? 'en' : 'zh-CN';
+/** 将诗境皮肤、明暗模式、主题色与语言同步应用到晾衣绳窗口文档根节点 */
+function applyThemeToDocument(
+  theme: ThemeMode,
+  accent: AccentColor,
+  uiSkin: PoeticSkinId,
+  lang: Lang,
+) {
+  const resolved = applyPoeticAppearanceToRoot(document.documentElement, {
+    uiSkin,
+    theme,
+    uiAccent: accent,
+    lang,
+  });
   document.documentElement.classList.add('ap-transparent-root');
   return resolved === 'dark';
 }
@@ -74,6 +85,7 @@ export const ClipboardClotheslineWindow: React.FC = () => {
   const [lang, setLang] = useState<Lang>('zh');
   const [themePref, setThemePref] = useState<ThemeMode>('system');
   const [accentPref, setAccentPref] = useState<AccentColor>('brass');
+  const [skinPref, setSkinPref] = useState<PoeticSkinId>(DEFAULT_POETIC_SKIN);
   const [isDark, setIsDark] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [assetUrls, setAssetUrls] = useState<Record<string, string>>({});
@@ -313,10 +325,12 @@ export const ClipboardClotheslineWindow: React.FC = () => {
 
     storageApi.getAppConfig().then((cfg) => {
       if (disposed) return;
+      const nextSkin = normalizePoeticSkinId(cfg.uiSkin);
       setLang(cfg.lang);
       setThemePref(cfg.theme);
       setAccentPref(cfg.uiAccent);
-      setIsDark(applyThemeToDocument(cfg.theme, cfg.uiAccent, cfg.lang));
+      setSkinPref(nextSkin);
+      setIsDark(applyThemeToDocument(cfg.theme, cfg.uiAccent, nextSkin, cfg.lang));
     });
 
     // 探测当前窗口初始可见性：若期间已收到 shown/hidden 事件则不再用过期探测结果覆写
@@ -459,10 +473,12 @@ export const ClipboardClotheslineWindow: React.FC = () => {
 
     clipboardApi.onPrefsChanged((prefs) => {
       if (disposed) return;
+      const nextSkin = normalizePoeticSkinId(prefs.uiSkin);
       setLang(prefs.lang);
       setThemePref(prefs.theme);
       setAccentPref(prefs.uiAccent);
-      setIsDark(applyThemeToDocument(prefs.theme, prefs.uiAccent, prefs.lang));
+      setSkinPref(nextSkin);
+      setIsDark(applyThemeToDocument(prefs.theme, prefs.uiAccent, nextSkin, prefs.lang));
     }).then((fn) => {
       if (disposed) {
         fn();
@@ -493,14 +509,14 @@ export const ClipboardClotheslineWindow: React.FC = () => {
     wakeLoop,
   ]);
 
-  // 晾衣绳浮窗在跟随系统外观时监听 OS 深浅色变化实时更新
+  // 晾衣绳浮窗仅在原生「海月潮生」跟随系统外观时监听 OS 深浅色变化实时更新
   useEffect(() => {
-    if (themePref !== 'system') return;
+    if (skinPref !== 'nautical' || themePref !== 'system') return;
     const mq = window.matchMedia('(prefers-color-scheme: dark)');
-    const onChange = () => setIsDark(applyThemeToDocument('system', accentPref, lang));
+    const onChange = () => setIsDark(applyThemeToDocument('system', accentPref, skinPref, lang));
     mq.addEventListener('change', onChange);
     return () => mq.removeEventListener('change', onChange);
-  }, [themePref, accentPref, lang]);
+  }, [skinPref, themePref, accentPref, lang]);
 
   // Suppress blur-hide using a primitive boolean so typing in `editingTitle` NEVER flaps
   // `setBlurSuppressed(false -> true)` per keystroke, with a brief grace period on release.

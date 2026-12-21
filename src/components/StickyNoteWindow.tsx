@@ -12,7 +12,14 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import { isActive, type AppConfig, type StickyColor, type StickyNote } from '@/domain/types';
+import {
+  isActive,
+  normalizePoeticSkinId,
+  type AppConfig,
+  type StickyColor,
+  type StickyNote,
+} from '@/domain/types';
+import { applyPoeticAppearanceToRoot } from '@/domain/poeticThemes';
 import {
   getStickyChecklistStats,
   isStickyEmpty,
@@ -82,13 +89,14 @@ export function StickyNoteWindow({
     };
   }, []);
 
+  /** 将全局诗境、明暗极性、强调色与语言应用至桌面便签窗口根节点 */
   const applyTheme = useCallback((cfg: AppConfig) => {
-    const root = document.documentElement;
-    const mq = window.matchMedia('(prefers-color-scheme: dark)');
-    const resolved = cfg.theme === 'system' ? (mq.matches ? 'dark' : 'light') : cfg.theme;
-    root.dataset.theme = resolved;
-    root.dataset.accent = cfg.uiAccent;
-    root.lang = cfg.lang === 'en' ? 'en' : 'zh-CN';
+    applyPoeticAppearanceToRoot(document.documentElement, {
+      uiSkin: cfg.uiSkin,
+      theme: cfg.theme,
+      uiAccent: cfg.uiAccent,
+      lang: cfg.lang,
+    });
   }, []);
 
   /** 将当前便签内存内容持久化到 `stickies.json`；使用单调编辑序号防并发误清脏标记，返回是否成功落盘 */
@@ -235,7 +243,13 @@ export function StickyNoteWindow({
         if (!active) return;
         setConfig((prev) => {
           if (!prev) return prev;
-          const next = { ...prev, theme: prefs.theme, uiAccent: prefs.uiAccent, lang: prefs.lang };
+          const next: AppConfig = {
+            ...prev,
+            theme: prefs.theme,
+            uiAccent: prefs.uiAccent,
+            uiSkin: normalizePoeticSkinId(prefs.uiSkin ?? prev.uiSkin),
+            lang: prefs.lang,
+          };
           applyTheme(next);
           return next;
         });
@@ -254,7 +268,9 @@ export function StickyNoteWindow({
 
   // Listen for OS theme changes when in system mode
   useEffect(() => {
-    if (!config || config.theme !== 'system') return;
+    if (!config || normalizePoeticSkinId(config.uiSkin) !== 'nautical' || config.theme !== 'system') {
+      return;
+    }
     const mq = window.matchMedia('(prefers-color-scheme: dark)');
     const handler = () => applyTheme(config);
     mq.addEventListener('change', handler);

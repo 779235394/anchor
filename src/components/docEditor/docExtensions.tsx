@@ -44,6 +44,7 @@ import {
   type FootnoteDef,
   type ImageAlign,
 } from '@/domain/markdown';
+import { normalizePoeticSkinId } from '@/domain/types';
 import {
   anchorLowlight,
   ensureCodeLanguageLoaded,
@@ -56,6 +57,7 @@ import {
   copyMermaidSvgAsPng,
   peekCachedMermaidSvg,
   renderMermaidToSvg,
+  resolveCurrentSkinId,
   resolveCurrentThemeMode,
 } from '@/services/mermaidRender';
 import { hasOpenDialog, isImeComposing, useDialogA11y } from '@/hooks/useDialogA11y';
@@ -274,6 +276,8 @@ function CalloutIcon({ type }: { type: CalloutType }) {
 function CodeBlockNodeView({ node, updateAttributes, editor, getPos }: NodeViewProps) {
   const lang = useWorkbenchStore((s) => s.config.lang);
   const themePref = useWorkbenchStore((s) => s.config.theme);
+  const uiSkin = useWorkbenchStore((s) => s.config.uiSkin);
+  const activeSkin = normalizePoeticSkinId(uiSkin);
   const pushToast = useWorkbenchStore((s) => s.pushToast);
   const zh = lang !== 'en';
 
@@ -298,7 +302,9 @@ function CodeBlockNodeView({ node, updateAttributes, editor, getPos }: NodeViewP
     isMermaid && !rawCode.trim() ? 'code' : 'preview',
   );
   const [mermaidSvg, setMermaidSvg] = useState<string>(() =>
-    isMermaid ? peekCachedMermaidSvg(rawCode, resolveCurrentThemeMode()) || '' : '',
+    isMermaid
+      ? peekCachedMermaidSvg(rawCode, resolveCurrentThemeMode(), resolveCurrentSkinId()) || ''
+      : '',
   );
   const [mermaidError, setMermaidError] = useState<string | null>(null);
   const [mermaidLightbox, setMermaidLightbox] = useState(false);
@@ -345,21 +351,27 @@ function CodeBlockNodeView({ node, updateAttributes, editor, getPos }: NodeViewP
     });
     observer.observe(document.documentElement, {
       attributes: true,
-      attributeFilter: ['data-theme'],
+      attributeFilter: ['data-theme', 'data-skin'],
     });
     return () => observer.disconnect();
   }, [isMermaid]);
 
-  // 当主题偏好为 system 时监听操作系统深浅色切换，自动重绘 Mermaid 矢量图
+  // 仅在原生「海月潮生」且偏好为 system 时监听操作系统深浅色切换，自动重绘 Mermaid 矢量图
   useEffect(() => {
-    if (!isMermaid || themePref !== 'system' || typeof window === 'undefined' || !window.matchMedia) {
+    if (
+      !isMermaid ||
+      activeSkin !== 'nautical' ||
+      themePref !== 'system' ||
+      typeof window === 'undefined' ||
+      !window.matchMedia
+    ) {
       return;
     }
     const mq = window.matchMedia('(prefers-color-scheme: dark)');
     const onChange = () => setSystemThemeTick((n) => n + 1);
     mq.addEventListener?.('change', onChange);
     return () => mq.removeEventListener?.('change', onChange);
-  }, [isMermaid, themePref]);
+  }, [isMermaid, activeSkin, themePref]);
 
   // 节点从普通代码块切换为 Mermaid 且尚无内容时，自动进入源码编辑态
   useEffect(() => {
@@ -474,7 +486,8 @@ function CodeBlockNodeView({ node, updateAttributes, editor, getPos }: NodeViewP
       return;
     }
     const activeTheme = resolveCurrentThemeMode();
-    const cached = peekCachedMermaidSvg(rawCode, activeTheme);
+    const activeSkin = resolveCurrentSkinId();
+    const cached = peekCachedMermaidSvg(rawCode, activeTheme, activeSkin);
     if (cached !== null) {
       setMermaidSvg(cached);
       setMermaidError(null);
@@ -482,7 +495,7 @@ function CodeBlockNodeView({ node, updateAttributes, editor, getPos }: NodeViewP
     }
     let cancelled = false;
     const timer = setTimeout(() => {
-      void renderMermaidToSvg(rawCode, activeTheme).then((res) => {
+      void renderMermaidToSvg(rawCode, activeTheme, activeSkin).then((res) => {
         if (cancelled) return;
         if (res.error) {
           setMermaidError(res.error);
@@ -584,7 +597,8 @@ function CodeBlockNodeView({ node, updateAttributes, editor, getPos }: NodeViewP
   const handleCopyMermaidPng = () => {
     if (!mermaidSvg) return;
     const activeTheme = resolveCurrentThemeMode();
-    void copyMermaidSvgAsPng(mermaidSvg, activeTheme)
+    const activeSkin = resolveCurrentSkinId();
+    void copyMermaidSvgAsPng(mermaidSvg, activeTheme, activeSkin)
       .then((format) => {
         if (format === 'png') {
           pushToast(zh ? '已复制图表高清 PNG 图片' : 'Diagram PNG copied', 'ok');

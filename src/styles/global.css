@@ -1261,6 +1261,365 @@
     flex-direction: column;
     animation: kbTocFloatIn 160ms var(--spring);
   }
+
+  /* ============================================================================
+   * 知识库阅读态 / 分屏预览出版级排版层（v1.7.0 · 严格遵循 D2）
+   * 仅挂载于 DocMarkdownViewer（.ap-prose-published[data-doc-skin]）；
+   * 可视化编辑态（.ProseMirror）与源码编辑态不挂载此类，确保高频打字零光标跳动。
+   * ============================================================================ */
+  .ap-prose-published {
+    --doc-serif: "Songti SC", "STSong", "Noto Serif SC", "Source Han Serif SC", "SimSun", Georgia,
+      "Times New Roman", serif;
+  }
+  /* 居中一级标题的悬停 `#` 锚点钮改为绝对定位，杜绝隐藏按钮占位造成大标题视觉左偏 */
+  .ap-prose-published[data-doc-skin="lapis"] h1 .ap-heading-anchor-btn,
+  .ap-prose-published[data-doc-skin="column"] h1 .ap-heading-anchor-btn,
+  .ap-prose-published[data-doc-skin="academic"] h1 .ap-heading-anchor-btn,
+  .ap-prose-published[data-doc-skin="xuan"] h1 .ap-heading-anchor-btn {
+    position: absolute;
+    right: 4px;
+    top: 50%;
+    transform: translateY(-50%);
+    margin-left: 0;
+  }
+
+  /* 2. 雨过天青（lapis）：宋体衬线标题 + 无衬线正文，一级居中短横线，二级左竖标渐变底 */
+  .ap-prose-published[data-doc-skin="lapis"] h1,
+  .ap-prose-published[data-doc-skin="lapis"] h2,
+  .ap-prose-published[data-doc-skin="lapis"] h3 {
+    font-family: var(--doc-serif);
+    color: #26436C;
+  }
+  .ap-prose-published[data-doc-skin="lapis"] h1 {
+    text-align: center;
+    border-bottom: 0;
+    padding-bottom: 14px;
+    margin-bottom: 20px;
+  }
+  .ap-prose-published[data-doc-skin="lapis"] h1::after {
+    content: "";
+    display: block;
+    width: 52px;
+    height: 3px;
+    margin: 10px auto 0;
+    border-radius: 999px;
+    background: #4870AC;
+  }
+  .ap-prose-published[data-doc-skin="lapis"] h2 {
+    border-bottom: 0;
+    border-left: 4px solid #4870AC;
+    background: linear-gradient(90deg, rgba(72, 112, 172, 0.11), rgba(72, 112, 172, 0) 82%);
+    padding: 5px 12px;
+    border-radius: 0 6px 6px 0;
+  }
+  .ap-prose-published[data-doc-skin="lapis"] blockquote {
+    background: #F4F7FB;
+    border-left-color: #4870AC;
+  }
+  .ap-prose-published[data-doc-skin="lapis"] :not(pre) > code {
+    background: #EEF3FA;
+    color: #385D96;
+  }
+  .ap-prose-published[data-doc-skin="lapis"] th {
+    background: #EDF2F9;
+    color: #344E73;
+  }
+
+  /* 3. 茂林修竹（bamboo）：翠竹 # 章节锚点、翠绿行内代码与幽石深色代码卡 */
+  .ap-prose-published[data-doc-skin="bamboo"] h1,
+  .ap-prose-published[data-doc-skin="bamboo"] h2 {
+    border-bottom: 1px solid #E2E8F0;
+  }
+  .ap-prose-published[data-doc-skin="bamboo"] h2::before {
+    content: "# ";
+    color: #2E9466;
+    font-weight: 700;
+    margin-right: 4px;
+  }
+  .ap-prose-published[data-doc-skin="bamboo"] :not(pre) > code {
+    background: #EEF6F2;
+    color: #21764F;
+  }
+  .ap-prose-published[data-doc-skin="bamboo"] blockquote {
+    background: #F3FAF6;
+    border-left-color: #2E9466;
+  }
+
+  /* 4. 云帆沧海（briefing）：沧海深蓝实心通栏大横幅 + 深蓝反白表头 */
+  .ap-prose-published[data-doc-skin="briefing"] h1 {
+    background: #1A365D;
+    color: #FFFFFF;
+    border-bottom: 0;
+    border-radius: 7px;
+    padding: 13px 18px;
+    letter-spacing: 0.01em;
+  }
+  .ap-prose-published[data-doc-skin="briefing"] h1 .ap-heading-anchor-btn {
+    color: rgba(255, 255, 255, 0.78);
+  }
+  .ap-prose-published[data-doc-skin="briefing"] h1 .ap-heading-anchor-btn:hover {
+    background: rgba(255, 255, 255, 0.16);
+    color: #FFFFFF;
+  }
+  .ap-prose-published[data-doc-skin="briefing"] h2 {
+    border-left: 4px solid #1A365D;
+    border-bottom: 1px solid #CBD5E1;
+    padding: 2px 0 6px 10px;
+    color: #1A365D;
+  }
+  .ap-prose-published[data-doc-skin="briefing"] th {
+    background: #1A365D;
+    color: #FFFFFF;
+    border-color: #1A365D;
+  }
+  .ap-prose-published[data-doc-skin="briefing"] tbody tr:nth-child(even) td {
+    background: #F8FAFC;
+  }
+  .ap-prose-published[data-doc-skin="briefing"] blockquote {
+    background: #F1F5F9;
+    border-left-color: #1A365D;
+  }
+
+  /* 5. 红炉点雪（column）：居中丹红短横条、紧凑红底二级标题与重点词淡红下衬 */
+  .ap-prose-published[data-doc-skin="column"] h1 {
+    text-align: center;
+    border-bottom: 0;
+    padding-bottom: 14px;
+    margin-bottom: 20px;
+  }
+  .ap-prose-published[data-doc-skin="column"] h1::after {
+    content: "";
+    display: block;
+    width: 36px;
+    height: 3.5px;
+    margin: 10px auto 0;
+    border-radius: 999px;
+    background: #D7191A;
+  }
+  .ap-prose-published[data-doc-skin="column"] h2 {
+    display: table;
+    border-bottom: 2.5px solid #D7191A;
+    padding-bottom: 3px;
+    padding-right: 4px;
+  }
+  .ap-prose-published[data-doc-skin="column"] h2 .ap-heading-anchor-btn {
+    position: absolute;
+    left: 100%;
+    top: 50%;
+    transform: translateY(-50%);
+    margin-left: 6px;
+  }
+  .ap-prose-published[data-doc-skin="column"] strong {
+    box-shadow: inset 0 -6px 0 rgba(215, 25, 26, 0.15);
+    padding: 0 1px;
+  }
+  .ap-prose-published[data-doc-skin="column"] :not(pre) > code {
+    background: #FFF1F1;
+    color: #C41617;
+  }
+  .ap-prose-published[data-doc-skin="column"] blockquote {
+    background: #F8F8F9;
+    border-left-color: #D7191A;
+  }
+
+  /* 6. 方塘一鉴（academic）：全篇衬线、正文两端对齐、定理细框与标准学术三线表 */
+  .ap-prose-published[data-doc-skin="academic"] {
+    font-family: var(--doc-serif);
+    line-height: 1.86;
+  }
+  .ap-prose-published[data-doc-skin="academic"] p {
+    text-align: justify;
+  }
+  .ap-prose-published[data-doc-skin="academic"] h1 {
+    text-align: center;
+    border-bottom: 0;
+    padding-bottom: 4px;
+  }
+  .ap-prose-published[data-doc-skin="academic"] h2 {
+    border-bottom: 0;
+    padding-bottom: 0;
+  }
+  .ap-prose-published[data-doc-skin="academic"] blockquote {
+    background: #F2F6FA;
+    border: 1px solid #C9D8E8;
+    border-left: 3.5px solid #1E4E8C;
+    border-radius: 4px;
+  }
+  .ap-prose-published[data-doc-skin="academic"] table {
+    border-left: 0;
+    border-right: 0;
+    border-top: 1.8px solid #141414;
+    border-bottom: 1.8px solid #141414;
+  }
+  .ap-prose-published[data-doc-skin="academic"] th {
+    background: transparent;
+    color: #111111;
+    border: 0;
+    border-bottom: 1px solid #141414;
+  }
+  .ap-prose-published[data-doc-skin="academic"] td {
+    border: 0;
+    background: transparent !important;
+  }
+
+  /* 7. 晴窗日暖（flexoki）：舒展高行距、水彩青绿链接与赤陶红墨行内代码 */
+  .ap-prose-published[data-doc-skin="flexoki"] {
+    line-height: 1.92;
+  }
+  .ap-prose-published[data-doc-skin="flexoki"] h1 {
+    border-bottom: 1px solid #E6E4D9;
+  }
+  .ap-prose-published[data-doc-skin="flexoki"] h2 {
+    border-bottom: 0;
+    margin-top: 1.55em;
+  }
+  .ap-prose-published[data-doc-skin="flexoki"] a {
+    color: #24837B;
+  }
+  .ap-prose-published[data-doc-skin="flexoki"] :not(pre) > code {
+    background: #F2F0E5;
+    color: #AF3029;
+  }
+  .ap-prose-published[data-doc-skin="flexoki"] blockquote {
+    background: #F6F4E9;
+    border-left-color: #CECDC3;
+  }
+
+  /* 8. 秋水文章（newsprint）：全篇宋体、绛红双线报头、上下细线引用与无竖线副刊表格 */
+  .ap-prose-published[data-doc-skin="newsprint"] {
+    font-family: var(--doc-serif);
+    line-height: 1.90;
+  }
+  .ap-prose-published[data-doc-skin="newsprint"] h1 {
+    border-bottom: 4.5px double #8F3529;
+    padding-bottom: 10px;
+  }
+  .ap-prose-published[data-doc-skin="newsprint"] h2 {
+    border-bottom: 0;
+    border-left: 4px solid #8F3529;
+    padding: 1px 0 1px 10px;
+  }
+  .ap-prose-published[data-doc-skin="newsprint"] blockquote {
+    background: #F1ECE2;
+    border-left: 0;
+    border-top: 1px solid #C6B8A6;
+    border-bottom: 1px solid #C6B8A6;
+    border-radius: 0;
+    padding: 10px 14px;
+  }
+  .ap-prose-published[data-doc-skin="newsprint"] table {
+    border-left: 0;
+    border-right: 0;
+    border-top: 2px solid #262320;
+    border-bottom: 2px solid #262320;
+  }
+  .ap-prose-published[data-doc-skin="newsprint"] th,
+  .ap-prose-published[data-doc-skin="newsprint"] td {
+    border-left: 0;
+    border-right: 0;
+    border-color: #D6CEBF;
+  }
+  .ap-prose-published[data-doc-skin="newsprint"] th {
+    background: #ECE6DA;
+    color: #262320;
+  }
+
+  /* 9. 松烟点绛（xuan）：全篇宋体、上下古典书栏线与二级朱砂六角括号 */
+  .ap-prose-published[data-doc-skin="xuan"] {
+    font-family: var(--doc-serif);
+    line-height: 1.94;
+  }
+  .ap-prose-published[data-doc-skin="xuan"] h1 {
+    text-align: center;
+    letter-spacing: 0.06em;
+    border-top: 1.5px solid #C5B397;
+    border-bottom: 1.5px solid #C5B397;
+    padding: 10px 8px;
+  }
+  .ap-prose-published[data-doc-skin="xuan"] h2 {
+    border-bottom: 0;
+    padding-bottom: 0;
+    padding-right: 26px;
+  }
+  .ap-prose-published[data-doc-skin="xuan"] h2::before {
+    content: "〔 ";
+    color: #B83B2E;
+    font-weight: 700;
+  }
+  .ap-prose-published[data-doc-skin="xuan"] h2::after {
+    content: " 〕";
+    color: #B83B2E;
+    font-weight: 700;
+  }
+  .ap-prose-published[data-doc-skin="xuan"] h2 .ap-heading-anchor-btn {
+    position: absolute;
+    right: 0;
+    top: 50%;
+    transform: translateY(-50%);
+    margin-left: 0;
+  }
+  .ap-prose-published[data-doc-skin="xuan"] blockquote {
+    background: #EDE2CF;
+    border-left-color: #B83B2E;
+  }
+  .ap-prose-published[data-doc-skin="xuan"] :not(pre) > code {
+    background: #E9DEC8;
+    color: #9A3328;
+  }
+
+  /* 10. 满船星河（frost-night）：星河冰青竖标、内凹暗岩引用与极夜代码卡 */
+  .ap-prose-published[data-doc-skin="frost-night"] h1 {
+    border-bottom: 1px solid #434C5E;
+  }
+  .ap-prose-published[data-doc-skin="frost-night"] h2 {
+    border-bottom: 0;
+    border-left: 3.5px solid #88C0D0;
+    padding: 1px 0 1px 10px;
+  }
+  .ap-prose-published[data-doc-skin="frost-night"] blockquote {
+    background: #252A34;
+    border-left-color: #88C0D0;
+  }
+  .ap-prose-published[data-doc-skin="frost-night"] :not(pre) > code {
+    background: #3B4252;
+    color: #8FBCBB;
+  }
+
+  /* 11. 淡墨留白（pure-print）：零底色填充纯线框，极致清雅省墨 */
+  .ap-prose-published[data-doc-skin="pure-print"] h1 {
+    border-bottom: 1px solid #CCCCCC;
+  }
+  .ap-prose-published[data-doc-skin="pure-print"] h2 {
+    border-bottom: 0;
+  }
+  .ap-prose-published[data-doc-skin="pure-print"] blockquote {
+    background: transparent;
+    border-left: 2.5px solid #888888;
+    border-radius: 0;
+  }
+  .ap-prose-published[data-doc-skin="pure-print"] :not(pre) > code {
+    background: transparent;
+    color: #000000;
+    border: 0.5px solid #BBBBBB;
+  }
+  .ap-prose-published[data-doc-skin="pure-print"] mark {
+    background: transparent;
+    border-bottom: 1.5px dashed #333333;
+    border-radius: 0;
+  }
+  .ap-prose-published[data-doc-skin="pure-print"] .ap-code-card,
+  .ap-prose-published[data-doc-skin="pure-print"] .ap-code-card-header,
+  .ap-prose-published[data-doc-skin="pure-print"] pre,
+  .ap-prose-published[data-doc-skin="pure-print"] .ap-callout,
+  .ap-prose-published[data-doc-skin="pure-print"] th,
+  .ap-prose-published[data-doc-skin="pure-print"] tbody tr:nth-child(even) td {
+    background: transparent !important;
+  }
+  .ap-prose-published[data-doc-skin="pure-print"] table,
+  .ap-prose-published[data-doc-skin="pure-print"] th,
+  .ap-prose-published[data-doc-skin="pure-print"] td {
+    border-color: #BBBBBB;
+  }
 }
 
 @keyframes kbTreeLocateFlash {
