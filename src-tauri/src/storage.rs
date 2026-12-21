@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -114,6 +114,23 @@ fn default_mobile_auto_stop_minutes() -> u32 {
     120
 }
 
+/// 默认本地智能体协议（MCP）监听端口
+pub fn default_mcp_port() -> u16 {
+    39127
+}
+
+/// 最近用于智能体沉淀文档的常用目录记录（仅存本机配置，不进 Git）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct McpRecentDir {
+    /// 目标根标识：`"workspace"` 或外部挂载根 `id`
+    pub root_id: String,
+    /// 相对根目录路径（根目录为空字符串）
+    pub rel_dir: String,
+    /// 最近使用毫秒时间戳
+    pub used_at: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
@@ -190,6 +207,21 @@ pub struct AppConfig {
     pub doc_roots: Vec<crate::doc_roots::DocRootConfig>,
     #[serde(default)]
     pub auto_move_doc_assets_on_rename: bool,
+    /// 是否启用本地智能体协议（MCP）服务（默认关闭，强绑定桌面端在线运行）
+    #[serde(default)]
+    pub mcp_enabled: bool,
+    /// 本地智能体协议（MCP）回环监听端口（默认 39127）
+    #[serde(default = "default_mcp_port")]
+    pub mcp_port: u16,
+    /// 本地智能体协议（MCP）私有鉴权令牌（64 位十六进制高熵串，仅存本机 0600 配置）
+    #[serde(default)]
+    pub mcp_token: String,
+    /// 智能体执行删除操作前是否强制二次确认（默认开启；关闭即为一键授权直接删除）
+    #[serde(default = "default_true")]
+    pub mcp_confirm_delete: bool,
+    /// 最近用于智能体沉淀文档的常用目录排行（上限 10 条，列表置顶展示前 3 条）
+    #[serde(default)]
+    pub mcp_recent_dirs: Vec<McpRecentDir>,
 }
 
 pub fn derive_sibling_dir(base: &Path, name: &str) -> PathBuf {
@@ -243,6 +275,11 @@ impl AppConfig {
             mobile_auto_stop_minutes: default_mobile_auto_stop_minutes(),
             doc_roots: Vec::new(),
             auto_move_doc_assets_on_rename: false,
+            mcp_enabled: false,
+            mcp_port: default_mcp_port(),
+            mcp_token: String::new(),
+            mcp_confirm_delete: true,
+            mcp_recent_dirs: Vec::new(),
         }
     }
 
@@ -414,23 +451,46 @@ pub struct StoredAttachmentMeta {
 #[derive(Debug, Default, Clone)]
 pub struct SelfWriteTracker {
     writes: Arc<Mutex<HashMap<PathBuf, Instant>>>,
+    /// 快速非空标志：无近期自写时跳过互斥锁与 `canonicalize` 磁盘系统调用，降低高频文件事件开销
+    has_recent: Arc<AtomicBool>,
 }
 
 impl SelfWriteTracker {
+    /// 记录一次本进程主动落盘路径，用于短暂抑制文件监听回环事件
     pub fn record(&self, path: &Path) {
         let canonical = canonical_or_owned(path);
         if let Ok(mut map) = self.writes.lock() {
             let now = Instant::now();
             map.retain(|_, ts| now.duration_since(*ts) < Duration::from_secs(10));
             map.insert(canonical, now);
+            self.has_recent.store(!map.is_empty(), Ordering::Release);
         }
     }
 
+    /// 判断目标路径是否命中近期本进程自写（绝大多数无近期自写场景零系统调用快速返回）
     pub fn is_recent_self_write(&self, path: &Path) -> bool {
+        if !self.has_recent.load(Ordering::Acquire) {
+            return false;
+        }
+        let now = Instant::now();
+        let has_live_entry = if let Ok(mut map) = self.writes.lock() {
+            map.retain(|_, ts| now.duration_since(*ts) < Duration::from_millis(1600));
+            if map.is_empty() {
+                self.has_recent.store(false, Ordering::Release);
+                false
+            } else {
+                true
+            }
+        } else {
+            return false;
+        };
+        if !has_live_entry {
+            return false;
+        }
         let canonical = canonical_or_owned(path);
         if let Ok(map) = self.writes.lock() {
             if let Some(ts) = map.get(&canonical) {
-                return Instant::now().duration_since(*ts) < Duration::from_millis(1600);
+                return now.duration_since(*ts) < Duration::from_millis(1600);
             }
         }
         false

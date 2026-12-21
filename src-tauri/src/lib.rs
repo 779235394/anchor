@@ -8,6 +8,7 @@ mod doc_roots;
 mod docs;
 mod git_sync;
 mod hotkey_diag; // [DEBUG-hk91]
+mod mcp_server;
 mod mobile_server;
 mod mobile_tunnel;
 mod ocr;
@@ -31,6 +32,7 @@ use clipboard_monitor::{
     CLIPBOARD_WINDOW_LABEL,
 };
 use clipboard_store::{ClipboardItem, ClipboardStats, MAX_CLIPBOARD_IMAGE_BYTES};
+use mcp_server::{normalize_mcp_port, McpHostHooks, McpServerState, McpServerStatus};
 use ocr::{ocr_screenshot_region_blocking, prepare_image_for_ocr, run_ocr_on_prepared, OcrResult};
 use permissions::MacosPermissionsStatus;
 use screenshot::{
@@ -267,6 +269,9 @@ pub fn request_graceful_exit(app: &AppHandle) {
     }
 
     if targets.is_empty() {
+        if let Some(mcp) = app.try_state::<McpServerState>() {
+            let _ = mcp.stop();
+        }
         if let Some(mobile) = app.try_state::<MobileServerState>() {
             let _ = mobile.stop();
         }
@@ -288,6 +293,9 @@ pub fn request_graceful_exit(app: &AppHandle) {
         }
         if let Some(sticky) = app_handle.try_state::<StickyState>() {
             sticky.flush_bounds_now();
+        }
+        if let Some(mcp) = app_handle.try_state::<McpServerState>() {
+            let _ = mcp.stop();
         }
         if let Some(mobile) = app_handle.try_state::<MobileServerState>() {
             let _ = mobile.stop();
@@ -457,8 +465,13 @@ fn save_app_config_cmd(
     config.data_dir = config.active_data_dir().to_string_lossy().to_string();
     let (prev_spec, prefs_changed) = {
         let mut guard = state.config.lock().unwrap();
-        // 严守安全边界：外部挂载根列表只能由后端挂载/移除命令变更，禁止前端经由通用保存配置注入任意路径
+        // 严守安全边界：外部挂载根列表与本地 MCP 服务配置只能由后端专用命令变更，禁止前端通用保存覆写
         config.doc_roots = guard.doc_roots.clone();
+        config.mcp_enabled = guard.mcp_enabled;
+        config.mcp_port = guard.mcp_port;
+        config.mcp_token = guard.mcp_token.clone();
+        config.mcp_confirm_delete = guard.mcp_confirm_delete;
+        config.mcp_recent_dirs = guard.mcp_recent_dirs.clone();
         save_app_config(&state.config_path, &config)?;
         let prev = read_shortcuts_spec(&guard);
         let changed = guard.theme != config.theme
@@ -3662,6 +3675,58 @@ fn revoke_mobile_session_cmd(
     mobile.revoke_session(session_id.as_deref(), revoke_all.unwrap_or(false))
 }
 
+// ================= LOCAL MCP AGENT HUB COMMANDS =================
+
+/// 获取本地智能体协议（MCP）服务运行态、端口、令牌、删除保护设置与近期操作流水
+#[tauri::command]
+fn get_mcp_server_status_cmd(mcp: State<'_, McpServerState>) -> McpServerStatus {
+    mcp.get_status()
+}
+
+/// 更新本地智能体协议（MCP）启停状态、监听端口与删除二次确认开关，并持久化本机配置
+#[tauri::command]
+fn update_mcp_settings_cmd(
+    enabled: bool,
+    port: u16,
+    confirm_delete: bool,
+    state: State<'_, AppRuntime>,
+    mcp: State<'_, McpServerState>,
+) -> Result<McpServerStatus, String> {
+    let target_port = normalize_mcp_port(port);
+    let status = mcp.apply_settings(enabled, target_port, confirm_delete)?;
+    let token_now = mcp.current_token();
+    {
+        let mut cfg = state.config.lock().unwrap();
+        cfg.mcp_enabled = status.enabled;
+        cfg.mcp_port = status.port;
+        cfg.mcp_token = token_now;
+        cfg.mcp_confirm_delete = status.confirm_delete;
+        save_app_config(&state.config_path, &cfg)?;
+    }
+    Ok(status)
+}
+
+/// 重新轮换本地智能体协议私有鉴权令牌并写入本机 0600 配置
+#[tauri::command]
+fn rotate_mcp_token_cmd(
+    state: State<'_, AppRuntime>,
+    mcp: State<'_, McpServerState>,
+) -> Result<McpServerStatus, String> {
+    let status = mcp.rotate_token();
+    {
+        let mut cfg = state.config.lock().unwrap();
+        cfg.mcp_token = status.token.clone();
+        save_app_config(&state.config_path, &cfg)?;
+    }
+    Ok(status)
+}
+
+/// 清空本机缓存中的近期智能体操作审计流水
+#[tauri::command]
+fn clear_mcp_audit_logs_cmd(mcp: State<'_, McpServerState>) -> McpServerStatus {
+    mcp.clear_audit_logs()
+}
+
 /// 生成主窗口首帧初始化脚本，在 HTML/CSS 解析前注入材质模式（native / solid）
 fn main_window_vibrancy_script(mode: &str) -> String {
     format!(
@@ -3846,6 +3911,7 @@ pub fn run() {
             let initial_doc_roots = config.doc_roots.clone();
             let initial_ui_skin = config.ui_skin.clone();
             let initial_theme = config.theme.clone();
+            let initial_mcp_cfg = config.clone();
             let runtime = AppRuntime {
                 config_path,
                 config: Mutex::new(config),
@@ -3920,6 +3986,132 @@ pub fn run() {
                 base_cache_dir.join("mobile-thumbs"),
             );
             app.manage(mobile_state);
+
+            // 初始化本地智能体协议（MCP）中枢（仅当桌面端在线且开启开关时监听 127.0.0.1）
+            let app_mcp_cfg_read = app.handle().clone();
+            let app_mcp_cfg_mut = app.handle().clone();
+            let app_mcp_shard = app.handle().clone();
+            let app_mcp_docs = app.handle().clone();
+            let app_mcp_links = app.handle().clone();
+            let app_mcp_root_rem = app.handle().clone();
+            let app_mcp_sticky = app.handle().clone();
+            let app_mcp_status = app.handle().clone();
+            let mcp_shard_lock = app.state::<AppRuntime>().shard_lock.clone();
+            let mcp_state = McpServerState::new(
+                &initial_mcp_cfg,
+                McpHostHooks {
+                    config_provider: Arc::new(move || {
+                        let rt = app_mcp_cfg_read.state::<AppRuntime>();
+                        let snap = rt.config.lock().unwrap().clone();
+                        snap
+                    }),
+                    mutate_config: Arc::new(move |mutator| {
+                        let rt = app_mcp_cfg_mut.state::<AppRuntime>();
+                        let mut cfg = rt.config.lock().unwrap();
+                        mutator(&mut cfg);
+                        save_app_config(&rt.config_path, &cfg)
+                    }),
+                    tracker: tracker.clone(),
+                    shard_lock: mcp_shard_lock,
+                    cache_dir: base_cache_dir.clone(),
+                    on_shard_update: Arc::new(move |evt| {
+                        let shard_name = evt.shard.clone();
+                        let _ = app_mcp_shard.emit_to("main", "workspace://mobile-shard-updated", evt);
+                        if let Some(mobile) = app_mcp_shard.try_state::<MobileServerState>() {
+                            if mobile.is_running() {
+                                mobile.broadcast_external_change(&shard_name);
+                            }
+                        }
+                    }),
+                    on_docs_update: Arc::new(move |root_id_opt| {
+                        if let Some(ext_id) = root_id_opt {
+                            let _ = app_mcp_docs.emit("docs://external-root-change", ext_id);
+                        } else {
+                            let _ = app_mcp_docs.emit_to("main", "workspace://docs-external-change", ());
+                            if let Some(mobile) = app_mcp_docs.try_state::<MobileServerState>() {
+                                if mobile.is_running() {
+                                    mobile.broadcast_external_change("docs");
+                                }
+                            }
+                        }
+                    }),
+                    on_docs_links_rewritten: Arc::new(move |rewritten_paths: Vec<String>| {
+                        if !rewritten_paths.is_empty() {
+                            let _ = app_mcp_links.emit("docs:links-rewritten", &rewritten_paths);
+                        }
+                    }),
+                    on_external_root_removed: Arc::new(move |removed_root| {
+                        let rt = app_mcp_root_rem.state::<AppRuntime>();
+                        cleanup_removed_external_root(&app_mcp_root_rem, &removed_root);
+                        sync_external_watcher_from_config(&app_mcp_root_rem, &rt);
+                    }),
+                    on_external_watcher_sync: Arc::new({
+                        let app_sync = app.handle().clone();
+                        move || {
+                            let rt = app_sync.state::<AppRuntime>();
+                            sync_external_watcher_from_config(&app_sync, &rt);
+                        }
+                    }),
+                    on_sticky_changed: Arc::new(move |val, open_opt| {
+                        let sticky_id = val
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string());
+                        let deleted = val.get("deletedAt").is_some_and(|v| !v.is_null());
+                        if val.get("content").is_some() || deleted {
+                            let _ = app_mcp_sticky.emit("workspace://stickies-changed", val.clone());
+                        }
+                        if let Some(sid) = sticky_id {
+                            let rt = app_mcp_sticky.state::<AppRuntime>();
+                            let dir = current_data_dir(&rt);
+                            let trk = rt.tracker.clone();
+                            if deleted || open_opt == Some(false) {
+                                let app_c = app_mcp_sticky.clone();
+                                let sid_c = sid.clone();
+                                tauri::async_runtime::spawn_blocking(move || {
+                                    let _ = close_sticky_window(&app_c, &sid_c, Some(&dir), Some(&trk));
+                                    if deleted {
+                                        if let Some(st) = app_c.try_state::<StickyState>() {
+                                            st.remove_bounds(&sid_c);
+                                        }
+                                    }
+                                });
+                            } else if open_opt == Some(true) {
+                                let pinned = val
+                                    .get("pinned")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(true);
+                                let app_c = app_mcp_sticky.clone();
+                                let sid_c = sid.clone();
+                                tauri::async_runtime::spawn_blocking(move || {
+                                    let _ = open_sticky_window(&app_c, &sid_c, pinned, None, true);
+                                });
+                            } else if let Some(pinned) = val.get("pinned").and_then(|v| v.as_bool()) {
+                                let _ = apply_sticky_pinned(&app_mcp_sticky, &sid, pinned);
+                            }
+                        }
+                    }),
+                    on_status_change: Arc::new(move |st| {
+                        let _ = app_mcp_status.emit_to("main", "mcp://status-changed", st);
+                    }),
+                },
+            );
+            // 若首次启动生成了新私有令牌，写回本机 config.json 保持重启稳定
+            if initial_mcp_cfg.mcp_token.trim().is_empty() {
+                let generated = mcp_state.current_token();
+                let rt = app.state::<AppRuntime>();
+                let mut cfg = rt.config.lock().unwrap();
+                cfg.mcp_token = generated;
+                let _ = save_app_config(&rt.config_path, &cfg);
+            }
+            if initial_mcp_cfg.mcp_enabled {
+                let _ = mcp_state.apply_settings(
+                    true,
+                    initial_mcp_cfg.mcp_port,
+                    initial_mcp_cfg.mcp_confirm_delete,
+                );
+            }
+            app.manage(mcp_state);
 
             // 所有全局 Runtime 状态注册就绪后再按平台能力动态创建主窗口并挂载原生材质与匹配极性
             create_main_window(app.handle(), &initial_ui_skin, &initial_theme)?;
@@ -4171,6 +4363,10 @@ pub fn run() {
             update_mobile_auto_stop_cmd,
             refresh_mobile_pairing_cmd,
             revoke_mobile_session_cmd,
+            get_mcp_server_status_cmd,
+            update_mcp_settings_cmd,
+            rotate_mcp_token_cmd,
+            clear_mcp_audit_logs_cmd,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Anchor")
@@ -4187,6 +4383,9 @@ pub fn run() {
                     hotkey_diag::log_event("APP_LIFECYCLE", "exit"); // [DEBUG-hk91]
                     if let Some(sticky) = app_handle.try_state::<StickyState>() {
                         sticky.flush_bounds_now();
+                    }
+                    if let Some(mcp) = app_handle.try_state::<McpServerState>() {
+                        let _ = mcp.stop();
                     }
                     if let Some(mobile) = app_handle.try_state::<MobileServerState>() {
                         let _ = mobile.stop();

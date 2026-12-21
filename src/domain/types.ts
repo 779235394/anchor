@@ -203,6 +203,32 @@ export interface MobileShardUpdateEvent {
   items: unknown[];
 }
 
+/** 本机智能体协议（MCP）单条操作审计流水 */
+export interface McpAuditEntry {
+  id: string;
+  timestamp: number;
+  clientName: string;
+  tool: string;
+  action: string;
+  summary: string;
+  targetView?: string;
+  targetRootId?: string;
+  targetPath?: string;
+}
+
+/** 本地智能体协议（MCP）服务运行态快照 */
+export interface McpServerStatus {
+  enabled: boolean;
+  running: boolean;
+  port: number;
+  endpointUrl: string;
+  sseUrl: string;
+  token: string;
+  confirmDelete: boolean;
+  lastError: string | null;
+  recentLogs: McpAuditEntry[];
+}
+
 export interface AppConfig {
   storageMode: StorageMode;
   localDataDir: string;
@@ -249,6 +275,12 @@ export interface AppConfig {
   }>;
   /** 外部文档重命名/移动时是否默认同时移动同名 `.assets/` 图片文件夹而不再弹窗询问 */
   autoMoveDocAssetsOnRename?: boolean;
+  /** 是否启用本地智能体协议（MCP）服务 */
+  mcpEnabled?: boolean;
+  /** 本地智能体协议监听端口 */
+  mcpPort?: number;
+  /** 智能体删除操作前是否强制二次确认 */
+  mcpConfirmDelete?: boolean;
 }
 
 export interface GitAuth {

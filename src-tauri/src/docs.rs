@@ -20,6 +20,8 @@ const MAX_INDEXED_DOC_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_INDEXED_WORKSPACES: usize = 32;
 /// 外部挂载目录树单次扫描条目上限，防止误选超大目录导致卡顿
 pub const MAX_EXTERNAL_TREE_ENTRIES: usize = 20_000;
+/// 外部挂载目录单次递归访问目录数上限，防止误挂载巨型纯代码树拖垮磁盘 I/O
+const MAX_EXTERNAL_SCAN_DIRS: usize = 12_000;
 
 #[derive(Debug, Clone)]
 struct CachedDocIndexEntry {
@@ -1846,26 +1848,46 @@ pub fn resolve_doc_dir_path_in_root(
     }
 }
 
-/// 递归扫描外部文件夹并自底向上剪枝不含支持文档（`.md` / `.markdown` / `.pdf`）的纯代码目录
+/// 外部目录递归扫描后的可见性状态（用于区分纯代码目录与用户新建的空文件夹）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExternalDirState {
+    /// 目录或子树内含至少一篇支持文档（`.md` / `.markdown` / `.pdf`）
+    HasSupportedDoc,
+    /// 目录内不含非支持文件或被剪枝子目录（含纯空目录及嵌套空目录）
+    TrulyEmpty,
+    /// 仅包含不支持文件、符号链接、跳过目录或被剪枝的纯代码子目录
+    UnsupportedOnly,
+}
+
+/// 递归扫描外部文件夹：保留含支持文档（`.md` / `.markdown` / `.pdf`）的目录与纯空目录，自底向上剪枝纯代码或仅含非支持文件的目录
+/// 为降低大仓库扫盘开销，目录节点免读 `metadata()`、沿递归透传相对路径，并受总目录访问数上限保护
 fn walk_external_docs_dir(
-    root: &Path,
     current: &Path,
+    parent_rel: &str,
     out: &mut Vec<DocEntry>,
+    visited_dirs: &mut usize,
     truncated: &mut bool,
-) -> Result<bool, String> {
-    if out.len() >= MAX_EXTERNAL_TREE_ENTRIES {
+) -> Result<ExternalDirState, String> {
+    if out.len() >= MAX_EXTERNAL_TREE_ENTRIES || *visited_dirs >= MAX_EXTERNAL_SCAN_DIRS {
         *truncated = true;
-        return Ok(false);
+        return Ok(ExternalDirState::UnsupportedOnly);
     }
+    *visited_dirs += 1;
     let read_dir = match fs::read_dir(current) {
         Ok(rd) => rd,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ExternalDirState::UnsupportedOnly)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Ok(ExternalDirState::UnsupportedOnly)
+        }
         Err(e) => return Err(format!("读取外部目录失败 {}: {e}", current.display())),
     };
 
-    let mut dir_items: Vec<(String, PathBuf, fs::Metadata, bool)> = Vec::new();
+    let mut subdirs: Vec<(String, PathBuf)> = Vec::new();
+    let mut doc_files: Vec<(String, u64, u64)> = Vec::new();
     let mut sibling_assets_stems: HashSet<String> = HashSet::new();
+    let mut saw_unsupported = false;
 
     for entry_res in read_dir {
         let Ok(entry) = entry_res else {
@@ -1874,94 +1896,121 @@ fn walk_external_docs_dir(
         let Ok(ft) = entry.file_type() else {
             continue;
         };
-        // 跳过符号链接防止循环目录与越界遍历
+        // 跳过符号链接防止循环目录与越界遍历，并记为非空不支持项
         if ft.is_symlink() {
+            saw_unsupported = true;
             continue;
         }
         let file_name_os = entry.file_name();
         let Some(name) = file_name_os.to_str() else {
+            saw_unsupported = true;
             continue;
         };
+        // 忽略隐藏文件（如 `.DS_Store`）与临时文件，不因系统隐藏项误将新建空文件夹判为非空
         if name.starts_with('.') || name.ends_with(".tmp") || name.ends_with(".bak") {
             continue;
         }
-        let is_dir = ft.is_dir();
-        if is_dir {
+        if ft.is_dir() {
             let lower = name.to_lowercase();
             if let Some(stem) = lower.strip_suffix(".assets") {
                 sibling_assets_stems.insert(stem.to_string());
+                saw_unsupported = true;
                 continue;
             }
             if is_skipped_import_dir(name) {
+                saw_unsupported = true;
                 continue;
             }
-        } else if !is_external_markdown_name(name) && !is_pdf_path(name) {
-            continue;
+            // 目录不触发 `metadata()` 磁盘探测，避免纯代码子目录白耗系统调用
+            subdirs.push((name.to_string(), entry.path()));
+        } else {
+            if !is_external_markdown_name(name) && !is_pdf_path(name) {
+                saw_unsupported = true;
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let updated_at = meta.modified().map(system_time_ms).unwrap_or(0);
+            doc_files.push((name.to_string(), updated_at, meta.len()));
         }
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        dir_items.push((name.to_string(), entry.path(), meta, is_dir));
     }
 
-    let mut subtree_has_supported_doc = false;
+    let mut has_supported_doc = false;
+    let mut has_kept_empty_dir = false;
+    let mut has_pruned_subdir = false;
 
-    for (name, path, meta, is_dir) in dir_items {
+    for (name, updated_at, size) in doc_files {
         if out.len() >= MAX_EXTERNAL_TREE_ENTRIES {
             *truncated = true;
             break;
         }
-        let rel = path
-            .strip_prefix(root)
-            .map_err(|e| format!("路径解析失败: {e}"))?;
-        let rel_path = rel
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy().to_string())
-            .collect::<Vec<_>>()
-            .join("/");
-        let updated_at = meta.modified().map(system_time_ms).unwrap_or(0);
-
-        if is_dir {
-            let start_idx = out.len();
-            let dir_entry = DocEntry {
-                rel_path,
-                name,
-                is_dir: true,
-                updated_at,
-                size: 0,
-                has_assets: None,
-            };
-            out.push(dir_entry);
-            let child_has_doc = walk_external_docs_dir(root, &path, out, truncated)?;
-            if child_has_doc {
-                subtree_has_supported_doc = true;
-            } else {
-                // 自底向上剪枝纯代码或无支持文档的目录
-                out.truncate(start_idx);
-            }
+        let rel_path = if parent_rel.is_empty() {
+            name.clone()
         } else {
-            let has_assets = if is_external_markdown_name(&name) {
-                let stem_lower = doc_stem_for_assets(&name).to_lowercase();
-                Some(sibling_assets_stems.contains(&stem_lower))
-            } else {
-                None
-            };
-            out.push(DocEntry {
-                rel_path,
-                name,
-                is_dir: false,
-                updated_at,
-                size: meta.len(),
-                has_assets,
-            });
-            subtree_has_supported_doc = true;
+            format!("{parent_rel}/{name}")
+        };
+        let has_assets = if is_external_markdown_name(&name) {
+            let stem_lower = doc_stem_for_assets(&name).to_lowercase();
+            Some(sibling_assets_stems.contains(&stem_lower))
+        } else {
+            None
+        };
+        out.push(DocEntry {
+            rel_path,
+            name,
+            is_dir: false,
+            updated_at,
+            size,
+            has_assets,
+        });
+        has_supported_doc = true;
+    }
+
+    for (name, path) in subdirs {
+        if out.len() >= MAX_EXTERNAL_TREE_ENTRIES || *visited_dirs >= MAX_EXTERNAL_SCAN_DIRS {
+            *truncated = true;
+            break;
+        }
+        let rel_path = if parent_rel.is_empty() {
+            name.clone()
+        } else {
+            format!("{parent_rel}/{name}")
+        };
+        let start_idx = out.len();
+        out.push(DocEntry {
+            rel_path: rel_path.clone(),
+            name,
+            is_dir: true,
+            updated_at: 0,
+            size: 0,
+            has_assets: None,
+        });
+        match walk_external_docs_dir(&path, &rel_path, out, visited_dirs, truncated)? {
+            ExternalDirState::HasSupportedDoc => {
+                has_supported_doc = true;
+            }
+            ExternalDirState::TrulyEmpty => {
+                has_kept_empty_dir = true;
+            }
+            ExternalDirState::UnsupportedOnly => {
+                // 自底向上剪枝纯代码或仅含非支持文件的目录
+                out.truncate(start_idx);
+                has_pruned_subdir = true;
+            }
         }
     }
 
-    Ok(subtree_has_supported_doc)
+    if has_supported_doc {
+        Ok(ExternalDirState::HasSupportedDoc)
+    } else if has_kept_empty_dir || (!saw_unsupported && !has_pruned_subdir) {
+        Ok(ExternalDirState::TrulyEmpty)
+    } else {
+        Ok(ExternalDirState::UnsupportedOnly)
+    }
 }
 
-/// 按指定根列出目录树（工作区保留空目录；外部文件夹剪枝纯代码目录并返回是否触发条目上限截断）
+/// 按指定根列出目录树（工作区与外部文件夹均保留纯空目录；外部文件夹自底向上剪枝纯代码目录并返回是否触发条目上限截断）
 pub fn list_docs_tree_in_root(root: &ResolvedDocRoot) -> Result<(Vec<DocEntry>, bool), String> {
     match root {
         ResolvedDocRoot::Workspace { data_dir, .. } => {
@@ -1988,13 +2037,10 @@ pub fn list_docs_tree_in_root(root: &ResolvedDocRoot) -> Result<(Vec<DocEntry>, 
         }
         ResolvedDocRoot::ExternalFolder { root_dir, .. } => {
             let mut entries = Vec::new();
+            let mut visited_dirs = 0usize;
             let mut truncated = false;
-            walk_external_docs_dir(root_dir, root_dir, &mut entries, &mut truncated)?;
-            entries.sort_by(|a, b| {
-                b.is_dir
-                    .cmp(&a.is_dir)
-                    .then_with(|| a.rel_path.to_lowercase().cmp(&b.rel_path.to_lowercase()))
-            });
+            walk_external_docs_dir(root_dir, "", &mut entries, &mut visited_dirs, &mut truncated)?;
+            entries.sort_by_cached_key(|e| (!e.is_dir, e.rel_path.to_lowercase()));
             Ok((entries, truncated))
         }
     }

@@ -25,6 +25,7 @@ import {
   Link2,
   Palette,
   Play,
+  Plug,
   RefreshCw,
   RotateCcw,
   StickyNote,
@@ -62,6 +63,7 @@ import { useWorkbenchStore } from '@/store/workbenchStore';
 import { PageHeader } from '@/components/PageHeader';
 import { SegmentedControl } from '@/components/SegmentedControl';
 import { ClipboardAndScreenshotSettingsCard } from '@/components/ClipboardAndScreenshotSettingsCard';
+import { McpAgentSettingsPanel } from '@/components/McpAgentSettingsPanel';
 import { ChoiceDialog, ConfirmDialog } from '@/components/Dialogs';
 import { RichTextView } from '@/components/RichTextView';
 import { ShortcutRecorder } from '@/components/ShortcutRecorder';
@@ -146,8 +148,15 @@ function resolveGitStatusBadge(
   };
 }
 
-/** 设置双栏左侧 6 大分类键 */
-type SettingsCategory = 'appearance' | 'shortcuts' | 'clipboard' | 'storage' | 'backup' | 'about';
+/** 设置双栏左侧 7 大分类键 */
+type SettingsCategory =
+  | 'appearance'
+  | 'shortcuts'
+  | 'clipboard'
+  | 'storage'
+  | 'backup'
+  | 'agent'
+  | 'about';
 
 export function SettingsView() {
   const {
@@ -475,6 +484,7 @@ export function SettingsView() {
     { key: 'clipboard', label: zh ? '剪贴板与截图' : 'Clipboard & Screenshot', icon: ClipboardList },
     { key: 'storage', label: zh ? '数据存储' : 'Data Storage', icon: HardDrive },
     { key: 'backup', label: zh ? '同步与备份' : 'Snapshots & Backup', icon: Archive },
+    { key: 'agent', label: zh ? '智能体接入' : 'Agent MCP', icon: Plug },
     {
       key: 'about',
       label: zh ? '更新与关于' : 'Updates & About',
@@ -488,7 +498,7 @@ export function SettingsView() {
       <PageHeader floating title={t.settingsTitle} />
 
       <div className="flex-1 min-h-0 flex overflow-hidden pt-[56px]">
-        {/* 左侧系统设置式 6 分类导航（透明叠在等深线画布上） */}
+        {/* 左侧系统设置式 7 分类导航（透明叠在等深线画布上） */}
         <aside
           className="w-[208px] shrink-0 h-full overflow-y-auto px-3 py-3 space-y-0.5 select-none"
           style={{ borderRight: '0.5px solid var(--hairline-soft)' }}
@@ -1470,6 +1480,9 @@ export function SettingsView() {
         </section>
         </div>
         )}
+
+        {/* 5.5 智能体接入（MCP） */}
+        {activeCategory === 'agent' && <McpAgentSettingsPanel />}
 
         {/* 6. 更新与关于 */}
         {activeCategory === 'about' && (

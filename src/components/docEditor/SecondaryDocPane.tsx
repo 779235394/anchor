@@ -688,14 +688,13 @@ export function SecondaryDocPane({
       data-secondary-doc-pane="1"
       className="h-full min-w-0 flex flex-col overflow-hidden"
       style={{
-        borderLeft: '1px solid var(--hairline)',
-        background: 'var(--bg-card)',
+        background: 'var(--bg-card-solid)',
       }}
     >
       <div
         className="h-[38px] px-2.5 flex items-center justify-between gap-2 shrink-0 select-none"
         style={{
-          background: 'color-mix(in srgb, var(--bg-subtle) 55%, var(--bg-card))',
+          background: 'color-mix(in srgb, var(--bg-subtle) 55%, var(--bg-card-solid))',
           borderBottom: '1px solid var(--hairline-soft)',
         }}
       >

@@ -1592,13 +1592,31 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
     },
     refreshDocRoots: async () => {
       if (!isTauriRuntime() && !isWebsiteDemoMode()) {
-        set({ docRoots: [] });
+        if (get().docRoots.length > 0) {
+          set({ docRoots: [] });
+        }
         return [];
       }
       try {
         const roots = await storageApi.listDocRoots();
-        set({ docRoots: roots });
-        return roots;
+        const prev = get().docRoots;
+        const unchanged =
+          prev.length === roots.length &&
+          prev.every((item, idx) => {
+            const next = roots[idx];
+            return (
+              item.id === next.id &&
+              item.path === next.path &&
+              item.kind === next.kind &&
+              item.available === next.available &&
+              item.name === next.name &&
+              item.fileRelPath === next.fileRelPath
+            );
+          });
+        if (!unchanged) {
+          set({ docRoots: roots });
+        }
+        return unchanged ? prev : roots;
       } catch {
         return get().docRoots;
       }

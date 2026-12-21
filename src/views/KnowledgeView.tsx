@@ -352,6 +352,73 @@ type KbModeKey = 'read' | 'edit' | 'source' | 'split';
 /** 会话级格式工具条展开记忆（D4 / D8 真机修订：默认展开，点击顶栏 Aa 可在当前会话按需收起，不落盘） */
 let kbFormatBarSessionOpen = true;
 
+/** 窗口重新聚焦触发外部目录树复查的最小冷却时长（毫秒），避免频繁切屏反复扫盘 */
+const FOCUS_TREE_REFRESH_COOLDOWN_MS = 5000;
+
+/** 比较两份目录条目数组在展示与排序维度是否完全等价，用于短路无变化的 React 重渲染 */
+function areDocEntriesEqual(a: DocEntry[], b: DocEntry[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const x = a[i];
+    const y = b[i];
+    if (
+      x.relPath !== y.relPath ||
+      x.name !== y.name ||
+      x.isDir !== y.isDir ||
+      x.updatedAt !== y.updatedAt ||
+      x.size !== y.size ||
+      x.hasAssets !== y.hasAssets
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** 局部替换目录树中单个根（工作区或指定外部根）对应的连续分区，保持其余根条目与整体顺序不变 */
+function replaceRootEntriesInList(
+  prev: DocEntry[],
+  rootId: string | null,
+  nextRootEntries: DocEntry[],
+  pendingSessionEmpty: Record<string, DocEntry>,
+): DocEntry[] {
+  const existingSet = new Set(nextRootEntries.map((e) => e.relPath));
+  const patchedRootEntries: DocEntry[] = [...nextRootEntries];
+  if (rootId) {
+    for (const [vPath, dirEntry] of Object.entries(pendingSessionEmpty)) {
+      if (getDocRootId(vPath) === rootId && !existingSet.has(vPath)) {
+        existingSet.add(vPath);
+        patchedRootEntries.push(dirEntry);
+      }
+    }
+  }
+
+  if (rootId === null) {
+    const keptExternal = prev.filter((e) => isExternalVirtualPath(e.relPath));
+    return [...patchedRootEntries, ...keptExternal];
+  }
+
+  const prefix = `${makeExternalRootVirtualPath(rootId)}/`;
+  let firstIdx = -1;
+  const result: DocEntry[] = [];
+  for (let i = 0; i < prev.length; i += 1) {
+    const item = prev[i];
+    if (item.relPath.startsWith(prefix)) {
+      if (firstIdx < 0) {
+        firstIdx = result.length;
+        result.push(...patchedRootEntries);
+      }
+      continue;
+    }
+    result.push(item);
+  }
+  if (firstIdx < 0) {
+    result.push(...patchedRootEntries);
+  }
+  return result;
+}
+
 export function KnowledgeView() {
   const {
     lang,
@@ -824,9 +891,17 @@ export function KnowledgeView() {
     return firstAny;
   }, []);
 
-  /** 并发刷新工作区知识库与全部可用外部挂载根的目录树，并保留当次会话新建的外部空文件夹 */
+  /** 目录树全量刷新单调序号，防止较慢的旧扫描结果回写覆盖最新目录树 */
+  const refreshTreeSeqRef = useRef(0);
+  /** 单根局部刷新按根隔离的单调序号，避免并发单根刷新乱序回写 */
+  const rootRefreshSeqRef = useRef<Record<string, number>>({});
+  /** 最近一次完成目录树刷新的时间戳（毫秒），供窗口回切焦点冷却节流 */
+  const lastTreeRefreshAtRef = useRef(0);
+
+  /** 并发刷新工作区知识库与全部可用外部挂载根的目录树，无实质变更时短路跳过重渲染 */
   const refreshTree = useCallback(
     async (overrideRoots?: DocRootInfo[]) => {
+      const seq = ++refreshTreeSeqRef.current;
       try {
         const roots = overrideRoots ?? docRootsRef.current;
         const canUseRoots = isTauriRuntime() || isWebsiteDemoMode();
@@ -854,17 +929,54 @@ export function KnowledgeView() {
             merged.push(dirEntry);
           }
         }
-        setEntries(merged);
+        if (seq === refreshTreeSeqRef.current) {
+          lastTreeRefreshAtRef.current = Date.now();
+          setEntries((prev) => (areDocEntriesEqual(prev, merged) ? prev : merged));
+        }
         return merged;
       } catch (err) {
-        pushToast(err instanceof Error ? err.message : String(err), 'err');
+        if (seq === refreshTreeSeqRef.current) {
+          pushToast(err instanceof Error ? err.message : String(err), 'err');
+        }
         return [];
       } finally {
-        setLoadingTree(false);
+        if (seq === refreshTreeSeqRef.current) {
+          setLoadingTree(false);
+        }
       }
     },
     [pushToast],
   );
+
+  /** 仅局部重扫单个根（工作区传 `null`，外部根传 `rootId`），原位合并并保持其余外部根零磁盘扫描 */
+  const refreshSingleRootTree = useCallback(async (rootId: string | null): Promise<DocEntry[] | null> => {
+    const rootKey = rootId ?? '__workspace__';
+    const startFullSeq = refreshTreeSeqRef.current;
+    const myRootSeq = (rootRefreshSeqRef.current[rootKey] ?? 0) + 1;
+    rootRefreshSeqRef.current[rootKey] = myRootSeq;
+
+    const rootEntries = rootId ? await storageApi.listDocsTree(rootId) : await storageApi.listDocsTree();
+    if (
+      rootRefreshSeqRef.current[rootKey] !== myRootSeq ||
+      refreshTreeSeqRef.current > startFullSeq
+    ) {
+      return null;
+    }
+    const pendingSessionEmpty = sessionEmptyDirsRef.current;
+    let latestMerged = replaceRootEntriesInList(
+      entriesRef.current,
+      rootId,
+      rootEntries,
+      pendingSessionEmpty,
+    );
+    lastTreeRefreshAtRef.current = Date.now();
+    setEntries((prev) => {
+      const next = replaceRootEntriesInList(prev, rootId, rootEntries, pendingSessionEmpty);
+      latestMerged = next;
+      return areDocEntriesEqual(prev, next) ? prev : next;
+    });
+    return latestMerged;
+  }, []);
 
   const prevWorkspaceKeyRef = useRef(workspaceSessionKey);
   const prevDocRootsSigRef = useRef(docRootsSig);
@@ -1008,24 +1120,36 @@ export function KnowledgeView() {
     });
   }, [docRoots, docRootsSig, refreshTree, workspaceSessionKey]);
 
-  // 窗口重新获得焦点时轻量化复查外部挂载根的可用性（例如外接磁盘重新接入或目录恢复）
+  // 窗口重新获得焦点时轻量化复查外部挂载根可用性并按冷却节流刷新目录树（覆盖云盘、外接磁盘与休眠唤醒场景）
   useEffect(() => {
     if (!isTauriRuntime()) return;
+    let disposed = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
     const onFocus = () => {
       if (docRootsRef.current.length === 0) return;
       if (timer) clearTimeout(timer);
       timer = setTimeout(() => {
         timer = null;
-        void refreshDocRoots();
+        if (Date.now() - lastTreeRefreshAtRef.current < FOCUS_TREE_REFRESH_COOLDOWN_MS) {
+          return;
+        }
+        if (Object.keys(sessionEmptyDirsRef.current).length > 0) {
+          updateSessionEmptyDirs({});
+        }
+        void refreshDocRoots().then((roots) => {
+          if (!disposed) {
+            void refreshTree(roots);
+          }
+        });
       }, 450);
     };
     window.addEventListener('focus', onFocus);
     return () => {
+      disposed = true;
       window.removeEventListener('focus', onFocus);
       if (timer) clearTimeout(timer);
     };
-  }, [refreshDocRoots]);
+  }, [refreshDocRoots, refreshTree, updateSessionEmptyDirs]);
 
   // 实时按工作区持久化目录展开态、根节点折叠态、上次停留文档与多标签/对照会话
   useEffect(() => {
@@ -2159,11 +2283,17 @@ export function KnowledgeView() {
 
   // Listen for external filesystem changes under <dataDir>/docs/
   useEffect(() => {
+    let disposed = false;
     let unlisten: (() => void) | null = null;
     void storageApi
       .onDocsExternalChange(() => {
+        if (disposed) return;
         clearWorkspaceImageFailedKeys();
-        void refreshTree().then(async (list) => {
+        // 仅局部重扫工作区目录树，绝不连带重扫已挂载的外部大项目文件夹
+        void refreshSingleRootTree(null)
+          .catch(() => refreshTree())
+          .then(async (list) => {
+            if (disposed || !list) return;
           // 同步裁剪已被外部程序删除的工作区目录展开态、打开标签、导航历史与右侧对照面板路径（绝不误清外部根及离线根标签）
           const validDocSet = new Set(list.filter((e) => !e.isDir).map((e) => e.relPath));
           const validDirSet = new Set(list.filter((e) => e.isDir).map((e) => e.relPath));
@@ -2271,25 +2401,78 @@ export function KnowledgeView() {
         });
       })
       .then((fn) => {
-        unlisten = fn;
+        if (disposed) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
       });
     return () => {
+      disposed = true;
       unlisten?.();
     };
-  }, [patchViewState, pickFallbackFirstDoc, refreshTree, setActiveDocPath]);
+  }, [patchViewState, pickFallbackFirstDoc, refreshSingleRootTree, refreshTree, setActiveDocPath]);
 
-  // 监听外部挂载根的文件变更与超限截断事件（按 rootId 隔离热刷新，绝不触发工作区同步）
+  // 监听外部挂载根的文件变更与超限截断事件（按 rootId 局部增量热刷新，绝不触发工作区同步与其他根扫盘）
   useEffect(() => {
     if (!isTauriRuntime()) return;
+    let disposed = false;
     let unlistenChange: (() => void) | null = null;
     let unlistenTruncated: (() => void) | null = null;
 
     void storageApi
       .onExternalRootChange((changedRootId) => {
+        if (disposed) return;
         clearWorkspaceImageFailedKeys();
-        void refreshTree().then(async (list) => {
-          const changedRoot = docRootsRef.current.find((r) => r.id === changedRootId);
-          const canPruneChangedRoot = Boolean(changedRoot?.available);
+        // 外部变更先清理该根的会话临时空目录缓存，确保以磁盘实时扫描结果为准（避免外部删空目录后残留）
+        if (Object.keys(sessionEmptyDirsRef.current).length > 0) {
+          updateSessionEmptyDirs((prev) => {
+            let changed = false;
+            const next: Record<string, DocEntry> = {};
+            for (const [k, v] of Object.entries(prev)) {
+              if (getDocRootId(k) === changedRootId) {
+                changed = true;
+              } else {
+                next[k] = v;
+              }
+            }
+            return changed ? next : prev;
+          });
+        }
+
+        const runIncrementalExternalRefresh = async (): Promise<{
+          latestRoots: DocRootInfo[];
+          list: DocEntry[] | null;
+        }> => {
+          const cachedRoot = docRootsRef.current.find((r) => r.id === changedRootId);
+          // 已挂载且在线的文件夹根走单根局部扫描，避免重扫工作区与其他外部项目
+          if (cachedRoot && cachedRoot.kind === 'folder' && cachedRoot.available) {
+            try {
+              const fastList = await refreshSingleRootTree(changedRootId);
+              return { latestRoots: docRootsRef.current, list: fastList };
+            } catch {
+              // 若该目录刚被移走或离线，回退复查全部根状态并同步刷新
+            }
+          }
+          const latestRoots = await refreshDocRoots();
+          const latestTarget = latestRoots.find((r) => r.id === changedRootId);
+          if (latestTarget && latestTarget.available) {
+            try {
+              const singleList = await refreshSingleRootTree(changedRootId);
+              return { latestRoots, list: singleList };
+            } catch {
+              // 回退全量刷新处理最新离线状态
+            }
+          }
+          const fullList = await refreshTree(latestRoots);
+          return { latestRoots, list: fullList };
+        };
+
+        void runIncrementalExternalRefresh().then(async ({ latestRoots, list }) => {
+          if (disposed || !list) return;
+          const changedRoot = latestRoots.find((r) => r.id === changedRootId);
+          // 若该外部单文件根已被移入回收站并卸载，或当前仍可用，均需裁剪其已失效标签
+          const canPruneChangedRoot = !changedRoot || Boolean(changedRoot.available);
           const validDocSet = new Set(list.filter((e) => !e.isDir).map((e) => e.relPath));
           // 仅裁剪本次变更且当前仍可用的目标外部根内已删文档，绝不误伤其他根或离线根的标签
           const keepDocForExtChange = (p: string) =>
@@ -2357,24 +2540,44 @@ export function KnowledgeView() {
         });
       })
       .then((fn) => {
-        unlistenChange = fn;
+        if (disposed) {
+          fn();
+        } else {
+          unlistenChange = fn;
+        }
       });
 
     void storageApi
       .onExternalRootTruncated((rootId) => {
+        if (disposed) return;
         const displayNames = buildRootDisplayNameMap(docRootsRef.current);
         const rootName = displayNames[rootId] ?? rootId;
         pushToast(t.kbRootTruncatedWarn(rootName), 'info');
       })
       .then((fn) => {
-        unlistenTruncated = fn;
+        if (disposed) {
+          fn();
+        } else {
+          unlistenTruncated = fn;
+        }
       });
 
     return () => {
+      disposed = true;
       unlistenChange?.();
       unlistenTruncated?.();
     };
-  }, [patchViewState, pickFallbackFirstDoc, pushToast, refreshTree, setActiveDocPath, t]);
+  }, [
+    patchViewState,
+    pickFallbackFirstDoc,
+    pushToast,
+    refreshDocRoots,
+    refreshSingleRootTree,
+    refreshTree,
+    setActiveDocPath,
+    t,
+    updateSessionEmptyDirs,
+  ]);
 
   // 切换文档或工作区时释放上一篇文档的局部图片映射并清理失败标记，防止旧图常驻内存
   useEffect(() => {
@@ -8670,11 +8873,14 @@ export function KnowledgeView() {
                   };
 
                   const mainPaneCls = 'relative min-w-0 h-full overflow-hidden flex';
-                  let previewPadCls = 'p-4';
-                  if (isThreePane) {
-                    previewPadCls = 'p-3';
-                  } else if (isPreviewMode) {
-                    previewPadCls = isPreviewSource ? 'py-3 pr-3 pl-0' : 'py-3 pr-3 pl-2';
+                  const splitPreviewInnerCls = isThreePane
+                    ? 'px-5 pt-4 pb-10 min-h-full'
+                    : 'px-7 pt-5 pb-12 min-h-full';
+                  let viewInnerCls = 'max-w-[760px] mx-auto px-8 pt-6 pb-12 min-h-full';
+                  if (isSecondaryPaneOpen) {
+                    viewInnerCls = 'max-w-none px-6 pt-5 pb-12 min-h-full';
+                  } else if (wideWidth) {
+                    viewInnerCls = 'max-w-none px-10 pt-6 pb-12 min-h-full';
                   }
                   const shouldMountSource =
                     editSourceMode || sourceMountedScopeKey === activeDocScopeKey;
@@ -8724,7 +8930,11 @@ export function KnowledgeView() {
                   }
 
                   return (
-                    <div ref={multiPaneHostRef} className={multiPaneCls}>
+                    <div
+                      ref={multiPaneHostRef}
+                      className={multiPaneCls}
+                      style={isActivePdf ? undefined : { background: 'var(--bg-card-solid)' }}
+                    >
                       {/* 栏位 1：主文档工作区（内嵌查找替换条防压盖右侧大纲与对照栏顶栏按钮） */}
                       <div className={mainPaneCls} style={mainPaneStyle}>
                         <DocFindReplaceBar
@@ -8872,11 +9082,9 @@ export function KnowledgeView() {
                                   ref={viewerScrollRef}
                                   tabIndex={-1}
                                   onScroll={handleViewerScroll}
-                                  className={`flex-1 min-h-0 overflow-y-auto outline-none ${isSecondaryPaneOpen ? 'px-4 py-4' : 'px-6 py-5'}`}
+                                  className="flex-1 min-h-0 overflow-y-auto outline-none"
                                 >
-                                  <div
-                                    className={`ap-paper-glass px-8 py-8 ${wideWidth ? 'max-w-none' : 'max-w-[760px] mx-auto'}`}
-                                  >
+                                  <div className={viewInnerCls}>
                                     <DocMarkdownViewer
                                       markdown={content}
                                       imageDataMap={imageDataMap}
@@ -8903,130 +9111,120 @@ export function KnowledgeView() {
 
                               {(displayMode === 'edit' || isPreviewMode) && (
                               <>
-                                {/* 所见即所得编辑器槽位（压在等深线上的磨砂玻璃纸 + 左缘 2px 黄铜页边线） */}
+                                {/* 所见即所得编辑器槽位（整块无缝纸面画布，版心宽窄由编辑器内部统一控制） */}
                                 <div
                                   className={
                                     editSourceMode
                                       ? 'hidden'
-                                      : `flex-1 min-w-0 h-full ${isPreviewMode ? 'py-3 pl-3 pr-2' : 'p-3.5'}`
+                                      : 'flex-1 min-w-0 h-full overflow-hidden flex flex-col'
                                   }
                                 >
-                                  <div
-                                    className={`ap-paper-glass ap-paper-editing h-full w-full overflow-hidden flex flex-col ${
-                                      wideWidth || isSecondaryPaneOpen || isPreviewMode
-                                        ? 'max-w-none'
-                                        : 'max-w-[760px] mx-auto'
-                                    }`}
-                                  >
-                                    <DocMarkdownEditor
-                                      key={activeDocScopeKey ?? activeDocPath}
-                                      docRelPath={activeDocPath}
-                                      value={content}
-                                      docEntries={entries}
-                                      recentDocPaths={openTabs}
-                                      imageDataMap={imageDataMap}
-                                      onChange={handleContentChange}
-                                      onDirty={() => {
-                                        docDirtyRef.current = true;
-                                        setSaveState('dirty');
-                                      }}
-                                      onManualSave={(latestMd) => {
-                                        if (latestMd !== undefined) {
-                                          void flushSave(activeDocPath, latestMd);
-                                        } else {
-                                          void flushSave(activeDocPath);
-                                        }
-                                      }}
-                                      onImageStored={(mdSrc, dataUrl) =>
-                                        setImageDataMap((prev) => ({ ...prev, [mdSrc]: dataUrl }))
+                                  <DocMarkdownEditor
+                                    key={activeDocScopeKey ?? activeDocPath}
+                                    docRelPath={activeDocPath}
+                                    value={content}
+                                    docEntries={entries}
+                                    recentDocPaths={openTabs}
+                                    imageDataMap={imageDataMap}
+                                    onChange={handleContentChange}
+                                    onDirty={() => {
+                                      docDirtyRef.current = true;
+                                      setSaveState('dirty');
+                                    }}
+                                    onManualSave={(latestMd) => {
+                                      if (latestMd !== undefined) {
+                                        void flushSave(activeDocPath, latestMd);
+                                      } else {
+                                        void flushSave(activeDocPath);
                                       }
-                                      onPastedPlainText={inspectPastedMarkdownForAssets}
-                                      onNavigateDocLink={(href) => void handleNavigateDocLink(href)}
-                                      onSelectionTextChange={setSelectedText}
-                                      onActiveHeadingChange={setActiveTocIndex}
-                                      onScrollProgressChange={(ratio) => {
-                                        if (isPreviewMode) {
-                                          handleSplitScrollSync('editor', ratio);
-                                        } else {
-                                          updateScrollProgress(ratio);
-                                        }
-                                        syncSecondaryScroll('primary', ratio);
-                                      }}
-                                      findQuery={editSourceMode ? null : effectiveFindQuery}
-                                      onFindMatchCountChange={
-                                        editSourceMode ? undefined : setFindMatchCount
+                                    }}
+                                    onImageStored={(mdSrc, dataUrl) =>
+                                      setImageDataMap((prev) => ({ ...prev, [mdSrc]: dataUrl }))
+                                    }
+                                    onPastedPlainText={inspectPastedMarkdownForAssets}
+                                    onNavigateDocLink={(href) => void handleNavigateDocLink(href)}
+                                    onSelectionTextChange={setSelectedText}
+                                    onActiveHeadingChange={setActiveTocIndex}
+                                    onScrollProgressChange={(ratio) => {
+                                      if (isPreviewMode) {
+                                        handleSplitScrollSync('editor', ratio);
+                                      } else {
+                                        updateScrollProgress(ratio);
                                       }
-                                      typewriterMode={typewriterMode}
-                                      focusParagraphMode={focusParagraphMode}
-                                      wideWidth={isPreviewMode ? true : wideWidth}
-                                      compactPadding={isPreviewMode || isSecondaryPaneOpen}
-                                      showFormatBar={formatBarOpen}
-                                      isVisible={!editSourceMode}
-                                      onLocalizeExternalImage={handleLocalizeExternalImage}
-                                      onOcrImage={handleOcrDocImage}
-                                      controlRef={editorControlRef}
-                                    />
-                                  </div>
+                                      syncSecondaryScroll('primary', ratio);
+                                    }}
+                                    findQuery={editSourceMode ? null : effectiveFindQuery}
+                                    onFindMatchCountChange={
+                                      editSourceMode ? undefined : setFindMatchCount
+                                    }
+                                    typewriterMode={typewriterMode}
+                                    focusParagraphMode={focusParagraphMode}
+                                    wideWidth={isPreviewMode || isSecondaryPaneOpen ? true : wideWidth}
+                                    compactPadding={isPreviewMode || isSecondaryPaneOpen}
+                                    showFormatBar={formatBarOpen}
+                                    isVisible={!editSourceMode}
+                                    onLocalizeExternalImage={handleLocalizeExternalImage}
+                                    onOcrImage={handleOcrDocImage}
+                                    controlRef={editorControlRef}
+                                  />
                                 </div>
 
-                                {/* CodeMirror 6 源码编辑器槽位（跟随当前浅/深主题磨砂玻璃纸面，按需挂载并同篇保活） */}
+                                {/* CodeMirror 6 源码编辑器槽位（整块无缝纸面画布，按需挂载并同篇保活） */}
                                 {shouldMountSource && (
                                   <div
                                     className={
                                       editSourceMode
-                                        ? `flex-1 min-w-0 h-full flex flex-col overflow-hidden ${isPreviewMode ? 'py-3 pl-3 pr-0' : 'p-3.5'}`
+                                        ? 'flex-1 min-w-0 h-full flex flex-col overflow-hidden'
                                         : 'hidden'
                                     }
                                   >
-                                    <div className="ap-paper-glass ap-paper-editing flex-1 min-h-0 flex flex-col overflow-hidden">
-                                      <Suspense
-                                        fallback={
-                                          <div
-                                            className="flex-1 flex items-center justify-center text-[12px]"
-                                            style={{ color: 'var(--text-3)' }}
-                                          >
-                                            {zh ? '加载源码编辑器…' : 'Loading source editor…'}
-                                          </div>
+                                    <Suspense
+                                      fallback={
+                                        <div
+                                          className="flex-1 flex items-center justify-center text-[12px]"
+                                          style={{ color: 'var(--text-3)' }}
+                                        >
+                                          {zh ? '加载源码编辑器…' : 'Loading source editor…'}
+                                        </div>
+                                      }
+                                    >
+                                      <LazyDocCodeMirrorEditor
+                                        key={activeDocScopeKey ?? activeDocPath}
+                                        ref={activeCmRef}
+                                        docRelPath={activeDocPath}
+                                        value={content}
+                                        docEntries={entries}
+                                        recentDocPaths={openTabs}
+                                        onChange={(next) => handleContentChange(next)}
+                                        onManualSave={() => void flushSave()}
+                                        onPastedPlainText={inspectPastedMarkdownForAssets}
+                                        onImageStored={(mdSrc, dataUrl) =>
+                                          setImageDataMap((prev) => ({ ...prev, [mdSrc]: dataUrl }))
                                         }
-                                      >
-                                        <LazyDocCodeMirrorEditor
-                                          key={activeDocScopeKey ?? activeDocPath}
-                                          ref={activeCmRef}
-                                          docRelPath={activeDocPath}
-                                          value={content}
-                                          docEntries={entries}
-                                          recentDocPaths={openTabs}
-                                          onChange={(next) => handleContentChange(next)}
-                                          onManualSave={() => void flushSave()}
-                                          onPastedPlainText={inspectPastedMarkdownForAssets}
-                                          onImageStored={(mdSrc, dataUrl) =>
-                                            setImageDataMap((prev) => ({ ...prev, [mdSrc]: dataUrl }))
+                                        onScrollSync={(ratio, topLine) => {
+                                          if (isPreviewMode) {
+                                            handleSplitScrollSync('editor', ratio, topLine);
+                                          } else {
+                                            syncTocIndexFromLine(topLine, ratio);
+                                            updateScrollProgress(ratio);
                                           }
-                                          onScrollSync={(ratio, topLine) => {
-                                            if (isPreviewMode) {
-                                              handleSplitScrollSync('editor', ratio, topLine);
-                                            } else {
-                                              syncTocIndexFromLine(topLine, ratio);
-                                              updateScrollProgress(ratio);
-                                            }
-                                            syncSecondaryScroll('primary', ratio);
-                                          }}
-                                          onSelectionTextChange={setSelectedText}
-                                          onCursorChange={setCursorPos}
-                                          onFindMatchCountChange={
-                                            editSourceMode ? setFindMatchCount : undefined
-                                          }
-                                          findQuery={editSourceMode ? effectiveFindQuery : null}
-                                          showLineNumbers={showLineNumbers}
-                                          typewriterMode={typewriterMode}
-                                          wideWidth={isPreviewMode ? true : wideWidth}
-                                          compactPadding={isPreviewMode || isSecondaryPaneOpen}
-                                          showFormatBar={formatBarOpen}
-                                          isVisible={editSourceMode}
-                                          onReady={handleSourceEditorReady}
-                                        />
-                                      </Suspense>
-                                    </div>
+                                          syncSecondaryScroll('primary', ratio);
+                                        }}
+                                        onSelectionTextChange={setSelectedText}
+                                        onCursorChange={setCursorPos}
+                                        onFindMatchCountChange={
+                                          editSourceMode ? setFindMatchCount : undefined
+                                        }
+                                        findQuery={editSourceMode ? effectiveFindQuery : null}
+                                        showLineNumbers={showLineNumbers}
+                                        typewriterMode={typewriterMode}
+                                        wideWidth={isPreviewMode || isSecondaryPaneOpen ? true : wideWidth}
+                                        compactPadding={isPreviewMode || isSecondaryPaneOpen}
+                                        showFormatBar={formatBarOpen}
+                                        isVisible={editSourceMode}
+                                        onReady={handleSourceEditorReady}
+                                      />
+                                    </Suspense>
                                   </div>
                                 )}
                               </>
@@ -9036,7 +9234,7 @@ export function KnowledgeView() {
                         })()}
                       </div>
 
-                      {/* 栏位 2：分屏右侧磨砂玻璃纸面渲染（融合黄铜航线分隔带与源码块精确高亮） */}
+                      {/* 栏位 2：分屏右侧无缝纸面渲染（融合垂直分隔带与源码块精确高亮） */}
                       {isPreviewMode && (
                         <>
                           {renderVerticalSplitter(0)}
@@ -9044,7 +9242,7 @@ export function KnowledgeView() {
                             ref={splitPreviewRef}
                             onScroll={() => handleSplitScrollSync('preview')}
                             style={previewPaneStyle}
-                            className={`min-w-0 h-full overflow-y-auto ${previewPadCls}`}
+                            className="min-w-0 h-full overflow-y-auto"
                           >
                             {contentDocKey !== activeDocScopeKey ? (
                               <div
@@ -9054,7 +9252,7 @@ export function KnowledgeView() {
                                 …
                               </div>
                             ) : (
-                              <div className="ap-paper-glass px-6 py-6 min-h-full">
+                              <div className={splitPreviewInnerCls}>
                                 <DocMarkdownViewer
                                   markdown={deferredContent}
                                   imageDataMap={imageDataMap}

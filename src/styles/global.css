@@ -295,33 +295,6 @@
     color: var(--text-4);
   }
 
-  /* 知识库海图室磨砂玻璃纸面（压在等深线画布上，编辑态左缘 2px 黄铜竖线弹簧生长） */
-  .ap-paper-glass {
-    position: relative;
-    background: var(--paper-glass);
-    -webkit-backdrop-filter: blur(18px);
-    backdrop-filter: blur(18px);
-    border: 0.5px solid var(--line);
-    border-radius: 16px;
-    box-shadow: var(--paper-shadow);
-  }
-  .ap-paper-glass::after {
-    content: "";
-    position: absolute;
-    left: 0;
-    top: 20px;
-    bottom: 20px;
-    width: 2px;
-    border-radius: 2px;
-    background: var(--accent);
-    transform: scaleY(0);
-    transform-origin: top;
-    transition: transform 380ms var(--spring);
-    pointer-events: none;
-  }
-  .ap-paper-glass.ap-paper-editing::after {
-    transform: scaleY(1);
-  }
   /* 分屏航线指向的右侧渲染块高亮 */
   .ap-split-highlight {
     background: color-mix(in srgb, var(--accent) 11%, transparent) !important;
