@@ -7,11 +7,12 @@ export const REPO_SLUG = '779235394/anchor';
 export const REPO_URL = `https://github.com/${REPO_SLUG}`;
 export const RELEASES_URL = `${REPO_URL}/releases`;
 export const CHANGELOG_URL = `${REPO_URL}/blob/main/CHANGELOG.md`;
-export const FALLBACK_VERSION = '1.6.1';
+export const FALLBACK_VERSION = '1.8.0';
 
 export interface SiteCopy {
   nav: {
     showcase: string;
+    agentMcp: string;
     principles: string;
     highlights: string;
     download: string;
@@ -131,6 +132,7 @@ export const SITE_COPY: Record<Lang, SiteCopy> = {
   zh: {
     nav: {
       showcase: '交互演示',
+      agentMcp: '智能体接入',
       principles: '核心内核',
       highlights: '细节亮点',
       download: '下载安装',
@@ -148,12 +150,12 @@ export const SITE_COPY: Record<Lang, SiteCopy> = {
     hero: {
       titleLine1: '锚定每天最重要的一件事',
       titleLine2: '本地优先的个人工作台',
-      subtext: '提供深浅双模式与多种主题配色：融合单框待办、四列看板、农历排期、本地 Markdown 与 PDF 知识库、原地直开本机多文件夹、顶部剪贴板历史、窗口截图与离线 OCR 原位翻译、多维复盘及手机扫码直连，数据以纯文本保存在你的电脑上。',
+      subtext: '内置十一套古典诗意全局主题与本地智能体接入（MCP）中枢：融合单框待办、四列看板、农历排期、无缝整面 Markdown 与 PDF 知识库、原地直开本机多文件夹、顶部剪贴板历史、窗口截图与离线 OCR 原位翻译、多维复盘及手机扫码直连，数据以纯文本保存在你的电脑上。',
       stageTodoTitle: '今天推进',
       stageTodoItems: [
         { id: 'h1', text: '评审 Q4 核心接口方案并确认边界', prio: 'P1', done: false },
-        { id: 'h2', text: '整理客户反馈存为知识库文档', prio: 'P2', done: true },
-        { id: 'h3', text: '验收 Anchor v1.6.0 多文件夹直开与多主题切换', prio: 'P1', done: false },
+        { id: 'h2', text: '通过 MCP 把修复计划沉淀到知识库', prio: 'P2', done: true },
+        { id: 'h3', text: '验收 Anchor v1.8.0 智能体接入与无缝画布体验', prio: 'P1', done: false },
       ],
       stageQuickLabel: '全局快速记录',
       stageQuickHint: '在任何全屏应用上方按快捷键即刻记下',
@@ -272,10 +274,10 @@ export const SITE_COPY: Record<Lang, SiteCopy> = {
       clotheslinePlaceholder: '试试搜索「发票」「色值」「API」…',
       screenshotTitle: '窗口截图、离线 OCR 翻译与屏幕贴图',
       screenshotDesc: '零编码冻结当前屏，自动预选窗口并提供 5 项标注；内置双端离线 OCR 划选提字、9 语种离线原位覆盖翻译及锁等比跨全屏贴图。',
-      markdownTitle: '无损 Markdown 创作与阅读内核',
-      markdownDesc: '阅读、编辑、源码、分屏四平级模式秒切；对齐 Typora 快捷键手感，支持 KaTeX 数学公式、Mermaid 图表、40 门语言高亮、单篇历史 Diff 与矢量 PDF / 2× 高清长图导出。',
-      multiFolderTitle: '直开本机任意文件夹与系统回收站保护',
-      multiFolderDesc: '像独立编辑器一样原地打开并编辑电脑上任意项目目录，外部切分支自动热刷新、同名 .assets/ 自动归档，误删统一移入系统废纸篓。',
+      markdownTitle: '无缝整面 Markdown 创作与出版级阅读',
+      markdownDesc: '阅读、编辑、源码、分屏全模式升级为整块无缝纸面画布（保留标准居中与宽版铺满切换）；配十一套古典诗意主题排版、Typora 快捷键、KaTeX 公式、Mermaid 图表、历史 Diff 与统一排版导出预览。',
+      multiFolderTitle: '直开本机任意文件夹与实时增量热刷新',
+      multiFolderDesc: '像独立编辑器一样原地打开电脑上任意项目目录，新建文档与空文件夹实时同步呈现、单根增量扫描零卡顿、同名 .assets/ 自动迁移，误删统一移入系统回收站。',
       sovereigntyTitle: '本地优先，无账号绑定',
       sovereigntyDesc: '无强制登录、无广告推荐、无示例数据。打开即是一个干净的个人工作台。',
     },
@@ -298,8 +300,8 @@ export const SITE_COPY: Record<Lang, SiteCopy> = {
       stepsTitle: '三步开始今天的工作',
       steps: [
         { title: '安装后打开即用', detail: '无需注册账号，首次打开自动创建干净的本地工作区目录。' },
-        { title: '按需开启同步', detail: '单机纯本地明文落盘；多设备办公时在设置页绑定私有 Git 仓库。' },
-        { title: '随时跨端衔接', detail: '按 ⌥ Space 在任何应用中记录，离开电脑时手机扫码继续编辑。' },
+        { title: '一步直连外部智能体', detail: '在「设置 → 智能体接入」开启本地 MCP 服务，复制配置即可接入主流智能体沉淀文档与任务。' },
+        { title: '随时跨端衔接', detail: '按 ⌥ Space 在任何应用中记录，离开电脑时手机扫码或用私有 Git 同步继续推进。' },
       ],
     },
     footer: {
@@ -314,6 +316,7 @@ export const SITE_COPY: Record<Lang, SiteCopy> = {
   en: {
     nav: {
       showcase: 'Live Demos',
+      agentMcp: 'MCP Hub',
       principles: 'Core Engine',
       highlights: 'Craft',
       download: 'Download',
@@ -332,12 +335,12 @@ export const SITE_COPY: Record<Lang, SiteCopy> = {
       titleLine1: 'Anchor what matters most',
       titleLine2: 'Local-first personal workspace',
       subtext:
-        'Multiple dark and light themes paired with a complete local-first toolkit: daily progress tasks, Kanban, lunar schedule, local Markdown & PDF knowledge base with direct multi-folder editing, clipboard history, offline OCR screenshot translation, personal reviews, and QR mobile sync.',
+        'Eleven poetic global themes paired with a built-in local MCP Agent Hub: daily progress tasks, Kanban, lunar schedule, seamless full-bleed Markdown & PDF knowledge base with direct multi-folder editing, clipboard history, offline OCR screenshot translation, personal reviews, and QR mobile sync.',
       stageTodoTitle: 'Today Focus',
       stageTodoItems: [
         { id: 'h1', text: 'Finalize Q4 API schema boundaries', prio: 'P1', done: false },
-        { id: 'h2', text: 'Save field notes as a knowledge doc', prio: 'P2', done: true },
-        { id: 'h3', text: 'Verify Anchor v1.6.0 multi-folder editing & theme sync', prio: 'P1', done: false },
+        { id: 'h2', text: 'Archive refactoring plan via local MCP hub', prio: 'P2', done: true },
+        { id: 'h3', text: 'Verify Anchor v1.8.0 Agent Hub & seamless canvas', prio: 'P1', done: false },
       ],
       stageQuickLabel: 'Quick Capture',
       stageQuickHint: 'Open above any fullscreen app via shortcut',
@@ -457,10 +460,10 @@ export const SITE_COPY: Record<Lang, SiteCopy> = {
       clotheslinePlaceholder: 'Try "Invoice", "#D69838", "API"…',
       screenshotTitle: 'Window Screenshot, Offline OCR & Screen Pins',
       screenshotDesc: 'Zero-encode screen freeze with window auto-snap, 5 annotations, native offline OCR selection, 9-language in-place translation, and fullscreen aspect-locked pins.',
-      markdownTitle: 'Lossless Markdown Writing & Reading Engine',
-      markdownDesc: 'Four peer modes (Read, Edit, Source, Split) with Typora-aligned shortcuts, KaTeX math, Mermaid diagrams, 40-language highlighting, local diff snapshots, and vector PDF / 2x PNG export.',
-      multiFolderTitle: 'Open Any Local Folder & OS Trash Safety',
-      multiFolderDesc: 'Open arbitrary local project folders in place via ⌘O / ⌘⇧O with Git branch hot-reload, sibling .assets/ migration, and unified OS Trash deletion safety.',
+      markdownTitle: 'Seamless Full-Bleed Markdown & Publishing',
+      markdownDesc: 'Read, Edit, Source, and Split modes use one seamless paper canvas with standard/wide toggles, 11 poetic themes, Typora shortcuts, KaTeX math, Mermaid diagrams, local diffs, and unified export preview.',
+      multiFolderTitle: 'Open Any Local Folder & Live Incremental Sync',
+      multiFolderDesc: 'Open local project folders in place via ⌘O / ⌘⇧O with live refresh for new files and empty folders, single-root incremental scans, sibling .assets/ migration, and OS Trash safety.',
       sovereigntyTitle: 'Local-first, zero accounts',
       sovereigntyDesc: 'No mandatory sign-in, no ads, and no sample data clutter. Just a clean personal workspace.',
     },
@@ -483,8 +486,8 @@ export const SITE_COPY: Record<Lang, SiteCopy> = {
       stepsTitle: 'Up and running in three steps',
       steps: [
         { title: 'Open and work immediately', detail: 'Zero login gates. Anchor creates a clean local folder on first launch.' },
-        { title: 'Sync on your terms', detail: 'Stay 100% offline or bind your private Git repository in Settings.' },
-        { title: 'Capture anywhere', detail: 'Hit ⌥ Space on desktop or scan the QR code from your phone.' },
+        { title: 'Connect AI agents in 1 step', detail: 'Enable MCP in Settings → Agent Hub and paste one preset into your favorite AI client.' },
+        { title: 'Capture anywhere', detail: 'Hit ⌥ Space on desktop, scan the QR code on mobile, or sync via your private Git repo.' },
       ],
     },
     footer: {

@@ -8,6 +8,7 @@ import { OpticalCausticsCanvas } from '@/components/OpticalCausticsCanvas';
 import { Navbar } from '@/components/Navbar';
 import { HeroCinema } from '@/components/HeroCinema';
 import { StickyDesktopCinema } from '@/components/StickyDesktopCinema';
+import { AgentMcpShowcase } from '@/components/AgentMcpShowcase';
 import { ExplodedGlassLayers } from '@/components/ExplodedGlassLayers';
 import { FeatureBento } from '@/components/FeatureBento';
 import { DownloadCenter } from '@/components/DownloadCenter';
@@ -66,6 +67,7 @@ export function App() {
             copy={copy}
             lang={lang}
             theme={theme}
+            version={release.version}
             primaryCtaLabel={primaryCtaLabel}
           />
           <StickyDesktopCinema
@@ -74,6 +76,7 @@ export function App() {
             accent={accent}
             onFullscreenChange={setPlaygroundFullscreen}
           />
+          <AgentMcpShowcase lang={lang} />
           <ExplodedGlassLayers copy={copy} lang={lang} />
           <FeatureBento
             copy={copy}

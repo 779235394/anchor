@@ -45,6 +45,9 @@ export function Navbar({
           <a href="#showcase" className="whitespace-nowrap transition-colors hover:text-[var(--text-1)]">
             {copy.nav.showcase}
           </a>
+          <a href="#agent-mcp" className="whitespace-nowrap transition-colors hover:text-[var(--text-1)]">
+            {copy.nav.agentMcp}
+          </a>
           <a href="#principles" className="whitespace-nowrap transition-colors hover:text-[var(--text-1)]">
             {copy.nav.principles}
           </a>

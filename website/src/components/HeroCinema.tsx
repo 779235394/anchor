@@ -22,6 +22,7 @@ interface HeroCinemaProps {
   copy: SiteCopy;
   lang: Lang;
   theme: ThemeMode;
+  version: string;
   primaryCtaLabel: string;
 }
 
@@ -29,7 +30,7 @@ interface HeroCinemaProps {
  * Panoramic 3D Tilt-to-Flat Real Desktop Showcase Hero.
  * Features scroll-scrubbed perspective unfolding + 3 Z-axis parallax floating glass satellites.
  */
-export function HeroCinema({ copy, lang, theme, primaryCtaLabel }: HeroCinemaProps) {
+export function HeroCinema({ copy, lang, theme, version, primaryCtaLabel }: HeroCinemaProps) {
   const sectionRef = useRef<HTMLElement>(null);
   const frameRef = useRef<HTMLDivElement>(null);
   const reduceMotion = useReducedMotion();
@@ -194,7 +195,7 @@ export function HeroCinema({ copy, lang, theme, primaryCtaLabel }: HeroCinemaPro
                   <span className="h-2.5 w-2.5 rounded-full bg-[#28c840]" />
                 </div>
                 <span className="min-w-0 truncate font-mono text-[11px]" style={{ color: 'var(--text-3)' }}>
-                  Anchor · v1.6.1
+                  Anchor · v{version}
                 </span>
                 <a
                   href="#showcase"
@@ -211,8 +212,8 @@ export function HeroCinema({ copy, lang, theme, primaryCtaLabel }: HeroCinemaPro
                   src={desktopFrameSrc}
                   alt={
                     lang === 'zh'
-                      ? 'Anchor v1.6 真实桌面端工作台主界面'
-                      : 'Anchor v1.6 real desktop workspace'
+                      ? 'Anchor 真实桌面端工作台主界面'
+                      : 'Anchor real desktop workspace'
                   }
                   fetchPriority="high"
                   decoding="async"
