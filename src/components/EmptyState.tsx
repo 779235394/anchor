@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import { useId, type ReactNode } from 'react';
 
 interface EmptyStateProps {
   /** 可选自定义图标（不传时展示内置等深线锚标微插画） */
@@ -12,6 +12,9 @@ interface EmptyStateProps {
  * 去除模板式灰色图标方块，改用静态等深线波纹环绕微插画，配合清晰的一句话提示与下一步动作。
  */
 export function EmptyState({ icon, title, action }: EmptyStateProps) {
+  const maskSeed = useId().replace(/:/g, '');
+  const leftMaskId = `ap-empty-left-${maskSeed}`;
+  const arcMaskId = `ap-empty-arc-${maskSeed}`;
   return (
     <div className="py-14 px-6 flex flex-col items-center justify-center text-center gap-3.5">
       <div className="relative w-[76px] h-[76px] inline-flex items-center justify-center">
@@ -38,11 +41,53 @@ export function EmptyState({ icon, title, action }: EmptyStateProps) {
           style={{ color: 'var(--text-3)' }}
         >
           {icon ?? (
-            <svg viewBox="0 0 24 24" className="w-6 h-6" fill="none" stroke="var(--accent)" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
-              <circle cx="12" cy="5" r="2.2" />
-              <line x1="12" y1="7.2" x2="12" y2="19.5" />
-              <line x1="8.5" y1="10.5" x2="15.5" y2="10.5" />
-              <path d="M5.5 14.5C5.5 18 8.4 20 12 20C15.6 20 18.5 18 18.5 14.5" />
+            <svg
+              viewBox="0 0 48 48"
+              className="w-6 h-6"
+              fill="none"
+              style={{ color: 'var(--accent)' }}
+              aria-hidden="true"
+            >
+              <defs>
+                <mask id={leftMaskId}>
+                  <rect width="48" height="48" fill="white" />
+                  <path d="M7.22 24.12 A19 19 0 0 0 40.78 24.12" stroke="black" strokeWidth={8.6} strokeLinecap="round" />
+                  <line x1="24" y1="6.8" x2="38.5" y2="40.2" stroke="black" strokeWidth={9} strokeLinecap="round" />
+                </mask>
+                <mask id={arcMaskId}>
+                  <rect width="48" height="48" fill="white" />
+                  <line x1="24" y1="6.8" x2="38.5" y2="40.2" stroke="black" strokeWidth={9} strokeLinecap="round" />
+                </mask>
+              </defs>
+              <line
+                x1="24"
+                y1="6.8"
+                x2="9.5"
+                y2="40.2"
+                stroke="currentColor"
+                strokeWidth={4.8}
+                strokeLinecap="round"
+                opacity={0.62}
+                mask={`url(#${leftMaskId})`}
+              />
+              <path
+                d="M7.22 24.12 A19 19 0 0 0 40.78 24.12"
+                stroke="currentColor"
+                strokeWidth={4.4}
+                strokeLinecap="round"
+                opacity={0.82}
+                mask={`url(#${arcMaskId})`}
+              />
+              <line
+                x1="24"
+                y1="6.8"
+                x2="38.5"
+                y2="40.2"
+                stroke="currentColor"
+                strokeWidth={4.8}
+                strokeLinecap="round"
+              />
+              <circle cx="24" cy="24.2" r="2.8" fill="currentColor" />
             </svg>
           )}
         </div>

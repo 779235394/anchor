@@ -1,18 +1,20 @@
 use crate::doc_roots::{
-    is_external_markdown_name, list_doc_roots, resolve_doc_root, unmount_doc_root, DocRootConfig,
+    allowed_bitmap_mime_from_ext, doc_stem_for_assets, is_external_markdown_name, list_doc_roots,
+    resolve_doc_root, save_external_doc_asset_bytes, unmount_doc_root, DocRootConfig,
     ResolvedDocRoot,
 };
 use crate::docs::{
     create_doc_folder_in_root, delete_doc_entry_in_root, list_docs_tree_in_root,
     migrate_doc_history_on_rename_in_root, read_doc_file_in_root,
-    record_doc_history_snapshot_in_root, rename_doc_entry_in_root, search_docs_in_root,
-    write_doc_file_in_root, DocEntry,
+    record_doc_history_snapshot_in_root, rename_doc_entry_in_root, resolve_doc_path_in_root,
+    search_docs_in_root, write_doc_file_in_root, DocEntry,
 };
 use crate::mobile_server::MobileShardUpdateEvent;
+use crate::screenshot::decode_base64;
 use crate::sticky::{generate_sticky_id, normalize_sticky_color, upsert_sticky_in_file};
 use crate::storage::{
-    atomic_write_text, default_mcp_port, ensure_daily_snapshot, load_workspace, AppConfig,
-    McpRecentDir, SelfWriteTracker,
+    atomic_write_text, default_mcp_port, ensure_daily_snapshot, infer_mime_type, load_workspace,
+    normalize_pasted_local_path, save_attachment_bytes, AppConfig, McpRecentDir, SelfWriteTracker,
 };
 use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, ORIGIN};
@@ -49,8 +51,14 @@ const MAX_PENDING_DELETE_TICKETS: usize = 64;
 const MAX_AUDIT_LOGS: usize = 50;
 /// 最近常用沉淀目录最大持久化条数（展示前 3 条）
 const MAX_RECENT_DIRS: usize = 10;
-/// 单次协议请求体上限（8 MB，足以容纳长篇 Markdown 文档）
-const MAX_MCP_BODY_BYTES: usize = 8 * 1024 * 1024;
+/// 单次协议请求体上限（24 MB，足以容纳长篇 Markdown 文档与 Base64 编码的高清图片）
+const MAX_MCP_BODY_BYTES: usize = 24 * 1024 * 1024;
+/// 单张文档位图图片字节上限（30 MB，与外部资产写入上限一致）
+const MAX_MCP_IMAGE_BYTES: usize = 30 * 1024 * 1024;
+/// 单个待办/灵感普通文件附件字节上限（50 MB，与工作区附件上限一致）
+const MAX_MCP_ATTACHMENT_BYTES: usize = 50 * 1024 * 1024;
+/// 单次批量附加图片/附件数量上限
+const MAX_MCP_MEDIA_BATCH: usize = 20;
 /// 本机审计日志文件名（存放在 `<app_cache_dir>/mcp-audit.json`，物理隔离不入 Git）
 const AUDIT_LOG_FILE_NAME: &str = "mcp-audit.json";
 
@@ -900,7 +908,7 @@ async fn dispatch_jsonrpc_message(
                     "title": "Anchor（锚点）个人知识库与工作台",
                     "version": env!("CARGO_PKG_VERSION")
                 },
-                "instructions": "Anchor（锚点）是用户的个人知识库与工作台总控台（覆盖工作区知识库、所有已关联打开的外部项目文件夹/单文件、待办看板、项目、日程排期、灵感速记、桌面便签与周期复盘）。1) 沉淀实现计划、修复计划或文档时，调用 anchor_archive_doc：同一对话会话首次沉淀若未确定目录，先不传 confirmedRootId 让锚点返回可选目录列表供用户挑选；用户选定一次后，本会话后续沉淀请持续沿用同一 confirmedRootId 与 confirmedDir，仅在用户要求切换目录时再调 anchor_list_doc_targets 重选。2) 排版与生命周期规范：沉淀实现计划或修复计划建议在顶部附带简洁的 --- 属性头（title/type/date/status），正文中善用 - [ ] 实施清单、mermaid 流程图与 > [!NOTE] / > [!WARNING] 提示块（锚点原生渲染）；实施或修复完成后优先用 anchor_edit_doc 将实际改动与验证结果回写更新到原计划文档。3) 执行删除调用 anchor_delete_items 时，若返回 confirmation_required，必须立即停止工具调用并将待删清单完整展示给用户，等待用户在下一轮明确回复同意后再携带 confirmToken 重新提交，严禁代用户自动确认。"
+                "instructions": "Anchor（锚点）是用户的个人知识库与工作台总控台（覆盖工作区知识库、所有已关联打开的外部项目文件夹/单文件、待办看板、项目、日程排期、灵感速记、桌面便签与周期复盘）。1) 沉淀实现计划、修复计划或文档时，调用 anchor_archive_doc：同一对话会话首次沉淀若未确定目录，先不传 confirmedRootId 让锚点返回可选目录列表供用户挑选；用户选定一次后，本会话后续沉淀请持续沿用同一 confirmedRootId 与 confirmedDir，仅在用户要求切换目录时再调 anchor_list_doc_targets 重选。2) 排版与生命周期规范：沉淀实现计划或修复计划建议在顶部附带简洁的 --- 属性头（title/type/date/status），正文中善用 - [ ] 实施清单、mermaid 流程图与 > [!NOTE] / > [!WARNING] 提示块（锚点原生渲染）；实施或修复完成后优先用 anchor_edit_doc 将实际改动与验证结果回写更新到原计划文档。3) 执行删除调用 anchor_delete_items 时，若返回 confirmation_required，必须立即停止工具调用并将待删清单完整展示给用户，等待用户在下一轮明确回复同意后再携带 confirmToken 重新提交，严禁代用户自动确认。4) 图片与附件入库规范：当用户发送图片并希望添加到待办、灵感或文档时，新建/更新待办或灵感可直接通过 anchor_upsert_tasks / anchor_notes 的 attachments 参数传入（优先传本机绝对路径 filePath 避免占用上下文，无本地路径时再传 dataBase64；网页链接附件传 url）；向知识库文档插图或给已有待办/灵感补图请调用 anchor_add_media（文档目标会自动按工作区 ../attachments/ 或外部文档同名 .assets/ 规则安全落盘，可选 insertMode=append 自动追加到文末或指定章节，或 insertMode=none 仅入库后配合 anchor_edit_doc 精准插入），严禁在文档正文直接写本机绝对路径。"
             });
             (Some(jsonrpc_ok(id, result)), Some(new_sid))
         }
@@ -948,8 +956,20 @@ async fn dispatch_jsonrpc_message(
     }
 }
 
-/// 返回 15 个高内聚 Anchor 领域 MCP 工具定义清单
+/// 返回 16 个高内聚 Anchor 领域 MCP 工具定义清单
 fn mcp_tool_definitions() -> Vec<Value> {
+    let attachment_item_schema = json!({
+        "type": "object",
+        "properties": {
+            "filePath": { "type": "string", "description": "优先使用：本机图片或文件绝对路径（兼容 file:// 与 ~/），零上下文开销" },
+            "dataBase64": { "type": "string", "description": "当无本地路径时传入：纯 Base64 或 data:<mime>;base64,... 数据" },
+            "fileName": { "type": "string", "description": "可选：显示文件名（省略时自动从路径或二进制文件头推断）" },
+            "mimeType": { "type": "string", "description": "可选：MIME 类型（省略时自动识别 PNG/JPG/GIF/WebP/BMP/AVIF 等）" },
+            "url": { "type": "string", "description": "仅待办/灵感链接附件：http:// 或 https:// 网页链接" },
+            "name": { "type": "string", "description": "可选：链接或附件展示名称" },
+            "alt": { "type": "string", "description": "可选：仅文档插图时作为 Markdown 图片替代文字" }
+        }
+    });
     vec![
         json!({
             "name": "anchor_overview",
@@ -1106,7 +1126,7 @@ fn mcp_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "anchor_upsert_tasks",
-            "description": "单条或批量新建/更新 Anchor 待办任务与日程排期（支持统一 Markdown 正文含 - [ ] 子清单、首行自动派生标题、四态流转 todo/doing/confirm/done、1~4 级优先级、项目匹配及起止日期与具体 HH:MM 时间段）。",
+            "description": "单条或批量新建/更新 Anchor 待办任务与日程排期（支持统一 Markdown 正文含 - [ ] 子清单、首行自动派生标题、四态流转 todo/doing/confirm/done、1~4 级优先级、项目匹配、起止日期与具体 HH:MM 时间段，以及直接附加图片、本地文件或网页链接 attachments）。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1128,7 +1148,18 @@ fn mcp_tool_definitions() -> Vec<Value> {
                                 "startTime": { "type": "string", "description": "时段开始 HH:MM" },
                                 "endTime": { "type": "string", "description": "时段结束 HH:MM（须晚于 startTime）" },
                                 "projectId": { "type": "string" },
-                                "projectName": { "type": "string", "description": "可选：按项目名自动匹配已有项目 ID" }
+                                "projectName": { "type": "string", "description": "可选：按项目名自动匹配已有项目 ID" },
+                                "attachments": {
+                                    "type": "array",
+                                    "maxItems": 20,
+                                    "description": "可选：附加图片、本地文件或网页链接列表（更新已有任务时默认安全追加）",
+                                    "items": attachment_item_schema.clone()
+                                },
+                                "attachmentMode": {
+                                    "type": "string",
+                                    "enum": ["append", "replace"],
+                                    "description": "可选：仅更新已有任务时生效，默认 append（追加保留原附件）；传 replace 替换为新附件列表"
+                                }
                             }
                         }
                     }
@@ -1157,7 +1188,7 @@ fn mcp_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "anchor_notes",
-            "description": "管理 Anchor 灵感速记：查询灵感（支持标签/关键词过滤）、新建灵感、更新灵感、或将指定灵感一键转为今日待办。",
+            "description": "管理 Anchor 灵感速记：查询灵感（支持标签/关键词过滤）、新建灵感、更新灵感（支持附带图片、本地文件或链接附件 attachments）、或将指定灵感一键转为今日待办。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1165,6 +1196,17 @@ fn mcp_tool_definitions() -> Vec<Value> {
                     "id": { "type": "string", "description": "update 或 convert_to_task 时的灵感 ID" },
                     "text": { "type": "string", "description": "灵感 Markdown 正文" },
                     "tags": { "type": "array", "items": { "type": "string" }, "description": "最多 6 个标签" },
+                    "attachments": {
+                        "type": "array",
+                        "maxItems": 20,
+                        "description": "可选：create/update 时附加的图片、本地文件或网页链接列表",
+                        "items": attachment_item_schema.clone()
+                    },
+                    "attachmentMode": {
+                        "type": "string",
+                        "enum": ["append", "replace"],
+                        "description": "可选：仅 update 生效，默认 append 安全追加"
+                    },
                     "query": { "type": "string", "description": "list 模式关键词过滤" },
                     "tag": { "type": "string", "description": "list 模式按标签过滤" },
                     "due": { "type": "string", "description": "convert_to_task 时的截止日期，默认今日" },
@@ -1208,6 +1250,45 @@ fn mcp_tool_definitions() -> Vec<Value> {
                 "required": ["range"]
             },
             "annotations": { "readOnlyHint": true }
+        }),
+        json!({
+            "name": "anchor_add_media",
+            "description": "向 Anchor 知识库文档插图，或向已有待办/灵感追加图片、本地文件或网页链接附件。文档目标专注常见位图图片（PNG/JPG/GIF/WebP/BMP/AVIF），自动按工作区 attachments/（按文档深度算 ../attachments/...）或外部文档同名 .assets/ 规则落盘；支持 insertMode=append（自动追加到文末或指定 heading 章节并留存历史快照）与 insertMode=none（仅入库返回可直接写入正文的相对路径与 Markdown 片段）。优先传本机绝对路径 filePath，无本地路径时再传 dataBase64。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "enum": ["doc", "task", "note"],
+                        "description": "目标对象：doc 知识库文档 / task 待办任务 / note 灵感速记"
+                    },
+                    "id": { "type": "string", "description": "target=task 或 note 时的记录 ID" },
+                    "rootId": { "type": "string", "description": "target=doc 时的知识库根标识，默认 workspace" },
+                    "relPath": { "type": "string", "description": "target=doc 时的文档相对路径（外部单文件根可省略）" },
+                    "insertMode": {
+                        "type": "string",
+                        "enum": ["append", "none"],
+                        "description": "仅 target=doc 生效，默认 append（自动插入文档并留快照）；传 none 仅落盘返回相对路径与 Markdown 片段"
+                    },
+                    "heading": { "type": "string", "description": "可选：target=doc 且 insertMode=append 时定位到指定章节标题末尾插入" },
+                    "items": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 20,
+                        "description": "批量媒体/附件列表（未传 items 时可直接用顶层 filePath / dataBase64 / url 单项快捷字段）",
+                        "items": attachment_item_schema
+                    },
+                    "filePath": { "type": "string", "description": "单项快捷参数：本机图片或文件绝对路径（兼容 file:// 与 ~/）" },
+                    "dataBase64": { "type": "string", "description": "单项快捷参数：纯 Base64 或 data:<mime>;base64,... 数据" },
+                    "fileName": { "type": "string", "description": "单项快捷参数：可选显示文件名" },
+                    "mimeType": { "type": "string", "description": "单项快捷参数：可选 MIME 类型" },
+                    "alt": { "type": "string", "description": "单项快捷参数：文档插图时的替代文字" },
+                    "url": { "type": "string", "description": "单项快捷参数：仅 task/note 链接附件 http(s) URL" },
+                    "name": { "type": "string", "description": "单项快捷参数：链接或附件展示名称" }
+                },
+                "required": ["target"]
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false }
         }),
         json!({
             "name": "anchor_delete_items",
@@ -1259,6 +1340,7 @@ fn execute_mcp_tool(ctx: &McpHttpContext, client_name: &str, tool_name: &str, ar
         "anchor_notes" => handle_notes(ctx, client_name, args),
         "anchor_stickies" => handle_stickies(ctx, client_name, args),
         "anchor_review_summary" => handle_review_summary(ctx, args),
+        "anchor_add_media" => handle_add_media(ctx, client_name, args),
         "anchor_delete_items" => handle_delete_items(ctx, client_name, args),
         _ => tool_err(format!("未知的 Anchor 工具: {tool_name}")),
     }
@@ -2864,6 +2946,450 @@ fn handle_list_tasks(ctx: &McpHttpContext, args: Value) -> Value {
     }))
 }
 
+/// 预校验完成的待写入媒体/附件项（全部校验通过后再统一落盘，避免中途报错遗留孤儿文件）
+enum PreparedMedia {
+    Link {
+        name: String,
+        url: String,
+    },
+    Binary {
+        source_path: Option<PathBuf>,
+        file_name: String,
+        mime_type: String,
+        is_bitmap: bool,
+        alt: String,
+        bytes: Vec<u8>,
+    },
+}
+
+/// 根据二进制文件头魔数识别受允许的位图格式（PNG/JPEG/GIF/WebP/BMP/AVIF），严格排除 SVG
+fn detect_bitmap_magic(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
+    if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+        return Some(("png", "image/png"));
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return Some(("jpg", "image/jpeg"));
+    }
+    if bytes.len() >= 6 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
+        return Some(("gif", "image/gif"));
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some(("webp", "image/webp"));
+    }
+    if bytes.len() >= 2 && &bytes[0..2] == b"BM" {
+        return Some(("bmp", "image/bmp"));
+    }
+    if bytes.len() >= 12
+        && &bytes[4..8] == b"ftyp"
+        && (&bytes[8..12] == b"avif" || &bytes[8..12] == b"avis")
+    {
+        return Some(("avif", "image/avif"));
+    }
+    None
+}
+
+/// 将受允许的位图 MIME 映射为标准扩展名与规范 MIME
+fn bitmap_ext_from_mime(mime: &str) -> Option<(&'static str, &'static str)> {
+    match mime.trim().to_ascii_lowercase().as_str() {
+        "image/png" => Some(("png", "image/png")),
+        "image/jpeg" | "image/jpg" => Some(("jpg", "image/jpeg")),
+        "image/gif" => Some(("gif", "image/gif")),
+        "image/webp" => Some(("webp", "image/webp")),
+        "image/bmp" | "image/x-ms-bmp" => Some(("bmp", "image/bmp")),
+        "image/avif" => Some(("avif", "image/avif")),
+        _ => None,
+    }
+}
+
+/// 解析纯 Base64 字符串或 `data:<mime>;base64,...` 编码数据
+fn decode_base64_or_data_url(raw: &str) -> Result<(Vec<u8>, Option<String>), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("dataBase64 内容不能为空".to_string());
+    }
+    let (header_mime, b64_part) = if let Some(rest) = trimmed.strip_prefix("data:") {
+        let Some((meta, payload)) = rest.split_once(',') else {
+            return Err("无效的 data URL 格式，缺少逗号分隔符".to_string());
+        };
+        let meta_lower = meta.to_ascii_lowercase();
+        if !meta_lower.contains(";base64") {
+            return Err("data URL 必须使用 base64 编码".to_string());
+        }
+        let mime = meta
+            .split(';')
+            .next()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        (mime, payload)
+    } else {
+        (None, trimmed)
+    };
+    let compact: String = b64_part
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    if compact.is_empty() {
+        return Err("Base64 载荷不能为空".to_string());
+    }
+    let bytes = decode_base64(&compact).map_err(|_| "无效的 Base64 编码数据".to_string())?;
+    if bytes.is_empty() {
+        return Err("解码后的文件字节为空".to_string());
+    }
+    Ok((bytes, header_mime))
+}
+
+/// 确保文件名具备非空主干与目标扩展名（位图模式下强制修正缺失或非位图扩展名如 .tmp，防外部根读取裂图）
+fn ensure_filename_ext(raw_name: &str, target_ext: &str, force_bitmap_ext: bool) -> String {
+    let clean_base = raw_name
+        .trim()
+        .replace('\\', "/")
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let default_stem = if target_ext == "bin" { "file" } else { "image" };
+    if clean_base.is_empty() {
+        return format!("{default_stem}.{target_ext}");
+    }
+    if let Some((stem, ext)) = clean_base.rsplit_once('.') {
+        if !stem.is_empty() && !ext.is_empty() {
+            if !force_bitmap_ext || allowed_bitmap_mime_from_ext(ext).is_some() {
+                return clean_base;
+            }
+            return format!("{stem}.{target_ext}");
+        }
+    }
+    format!("{clean_base}.{target_ext}")
+}
+
+/// 判断字节前缀是否疑似 SVG/XML 矢量脚本，防止伪装成位图绕过安全红线
+fn looks_like_svg_payload(bytes: &[u8]) -> bool {
+    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(256)]).to_ascii_lowercase();
+    head.contains("<svg")
+}
+
+/// 校验并预读取单条媒体/附件规格（支持本机路径 filePath、Base64 数据 dataBase64 与网页链接 url）
+fn prepare_media_item(raw: &Value, image_only: bool) -> Result<PreparedMedia, String> {
+    let Some(spec) = raw.as_object() else {
+        return Err("媒体/附件列表中每一项必须为对象".to_string());
+    };
+    let file_path_raw = spec
+        .get("filePath")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    let base64_raw = spec
+        .get("dataBase64")
+        .or_else(|| spec.get("dataUrl"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    let url_raw = spec
+        .get("url")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+
+    let source_count =
+        usize::from(file_path_raw.is_some()) + usize::from(base64_raw.is_some()) + usize::from(url_raw.is_some());
+    if source_count == 0 {
+        return Err(if image_only {
+            "每张图片必须提供 filePath 或 dataBase64 之一".to_string()
+        } else {
+            "每项附件必须提供 filePath、dataBase64 或 url 之一".to_string()
+        });
+    }
+    if source_count > 1 {
+        return Err("单项附件不可同时传入多个来源（filePath / dataBase64 / url 请仅选其一）".to_string());
+    }
+
+    let explicit_name = spec
+        .get("fileName")
+        .or_else(|| spec.get("name"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    let explicit_mime = spec
+        .get("mimeType")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    let explicit_alt = spec
+        .get("alt")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+
+    if let Some(link_url) = url_raw {
+        if image_only {
+            return Err("知识库文档插图仅支持本机路径 filePath 或 dataBase64，不支持 url 链接附件".to_string());
+        }
+        let lower = link_url.to_ascii_lowercase();
+        if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+            return Err("链接附件 url 必须以 http:// 或 https:// 开头".to_string());
+        }
+        let display_name = explicit_name.unwrap_or(link_url).to_string();
+        return Ok(PreparedMedia::Link {
+            name: display_name,
+            url: link_url.to_string(),
+        });
+    }
+
+    let max_bytes = if image_only {
+        MAX_MCP_IMAGE_BYTES
+    } else {
+        MAX_MCP_ATTACHMENT_BYTES
+    };
+
+    let (source_path, raw_name_candidate, bytes, header_mime) = if let Some(fp) = file_path_raw {
+        let Some(norm_path) = normalize_pasted_local_path(fp) else {
+            return Err(format!("filePath 必须为本机绝对路径或 ~/ 路径：{fp}"));
+        };
+        let canon = fs::canonicalize(&norm_path)
+            .map_err(|_| format!("本地文件不存在或无法访问：{}", norm_path.display()))?;
+        let meta = fs::metadata(&canon)
+            .map_err(|e| format!("无法读取文件元数据：{} ({e})", canon.display()))?;
+        if !meta.is_file() {
+            return Err(format!("指定路径不是普通文件：{}", canon.display()));
+        }
+        if meta.len() == 0 {
+            return Err(format!("文件内容为空：{}", canon.display()));
+        }
+        if meta.len() as usize > max_bytes {
+            let limit_mb = max_bytes / (1024 * 1024);
+            return Err(format!("文件大小超过 {limit_mb} MB 限制：{}", canon.display()));
+        }
+        let bytes = fs::read(&canon)
+            .map_err(|e| format!("读取本地文件失败：{} ({e})", canon.display()))?;
+        let orig_name = canon
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+        (Some(canon), explicit_name.unwrap_or(&orig_name).to_string(), bytes, None)
+    } else {
+        let b64 = base64_raw.unwrap();
+        let (bytes, hdr_mime) = decode_base64_or_data_url(b64)?;
+        if bytes.len() > max_bytes {
+            let limit_mb = max_bytes / (1024 * 1024);
+            return Err(format!("解码后的文件大小超过 {limit_mb} MB 限制"));
+        }
+        (None, explicit_name.unwrap_or("").to_string(), bytes, hdr_mime)
+    };
+
+    // 1. 优先通过二进制文件头魔数识别位图格式（兼顾无后缀临时文件与裸 Base64）
+    let magic_bitmap = detect_bitmap_magic(&bytes);
+    let raw_ext = Path::new(&raw_name_candidate)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_svg = raw_ext == "svg"
+        || header_mime
+            .as_deref()
+            .map(|m| m.eq_ignore_ascii_case("image/svg+xml"))
+            .unwrap_or(false)
+        || explicit_mime
+            .map(|m| m.eq_ignore_ascii_case("image/svg+xml"))
+            .unwrap_or(false)
+        || looks_like_svg_payload(&bytes);
+
+    let bitmap_info = if is_svg {
+        None
+    } else if let Some(pair) = magic_bitmap {
+        Some(pair)
+    } else if let Some(pair) = header_mime.as_deref().and_then(bitmap_ext_from_mime) {
+        Some(pair)
+    } else if let Some(pair) = explicit_mime.and_then(bitmap_ext_from_mime) {
+        Some(pair)
+    } else if let Some(mime) = allowed_bitmap_mime_from_ext(&raw_ext) {
+        let ext_norm = if raw_ext == "jpeg" { "jpg" } else { "png" };
+        let canonical_ext = match mime {
+            "image/png" => "png",
+            "image/jpeg" => "jpg",
+            "image/gif" => "gif",
+            "image/webp" => "webp",
+            "image/bmp" => "bmp",
+            "image/avif" => "avif",
+            _ => ext_norm,
+        };
+        Some((canonical_ext, mime))
+    } else {
+        None
+    };
+
+    if image_only && bitmap_info.is_none() {
+        return Err(
+            "知识库文档插图仅支持 PNG/JPG/GIF/WebP/BMP/AVIF 位图图片，不支持 SVG 或非图片文件"
+                .to_string(),
+        );
+    }
+
+    let (is_bitmap, resolved_ext, resolved_mime) = if let Some((ext, mime)) = bitmap_info {
+        (true, ext.to_string(), mime.to_string())
+    } else {
+        let ext = if !raw_ext.is_empty() {
+            raw_ext.clone()
+        } else if header_mime
+            .as_deref()
+            .or(explicit_mime)
+            .map(|m| m.eq_ignore_ascii_case("application/pdf"))
+            .unwrap_or(false)
+        {
+            "pdf".to_string()
+        } else {
+            "bin".to_string()
+        };
+        let mime = header_mime
+            .or_else(|| explicit_mime.map(|s| s.to_string()))
+            .filter(|m| !m.eq_ignore_ascii_case("application/octet-stream"))
+            .unwrap_or_else(|| infer_mime_type(&ext));
+        (false, ext, mime)
+    };
+
+    let final_name = ensure_filename_ext(&raw_name_candidate, &resolved_ext, is_bitmap);
+    let default_alt = Path::new(&final_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("图片")
+        .to_string();
+    let alt = explicit_alt.unwrap_or(&default_alt).to_string();
+
+    Ok(PreparedMedia::Binary {
+        source_path,
+        file_name: final_name,
+        mime_type: resolved_mime,
+        is_bitmap,
+        alt,
+        bytes,
+    })
+}
+
+/// 批量预校验媒体/附件数组（限制 1 ~ 20 项）
+fn prepare_media_list(raw_items: &[Value], image_only: bool) -> Result<Vec<PreparedMedia>, String> {
+    if raw_items.len() > MAX_MCP_MEDIA_BATCH {
+        return Err(format!("单次最多附加 {MAX_MCP_MEDIA_BATCH} 项图片或附件"));
+    }
+    let mut out = Vec::with_capacity(raw_items.len());
+    for item in raw_items {
+        out.push(prepare_media_item(item, image_only)?);
+    }
+    Ok(out)
+}
+
+/// 将已预校验的媒体项写入 `<dataDir>/attachments/` 并构造与前端 `Attachment` 同构的 JSON 对象
+fn persist_prepared_as_record_attachment(
+    data_dir: &Path,
+    item: &PreparedMedia,
+    now: u64,
+) -> Result<Value, String> {
+    match item {
+        PreparedMedia::Link { name, url } => Ok(json!({
+            "id": format!("att-{}", generate_mcp_hex(8)),
+            "kind": "link",
+            "name": name,
+            "url": url,
+            "createdAt": now,
+        })),
+        PreparedMedia::Binary {
+            file_name,
+            mime_type,
+            is_bitmap,
+            bytes,
+            ..
+        } => {
+            let meta = save_attachment_bytes(data_dir, file_name, mime_type, bytes)?;
+            Ok(json!({
+                "id": meta.id,
+                "kind": if *is_bitmap { "image" } else { "file" },
+                "name": meta.name,
+                "relPath": meta.rel_path,
+                "mimeType": meta.mime_type,
+                "size": meta.size,
+                "createdAt": now,
+            }))
+        }
+    }
+}
+
+/// 解析附件合并模式（默认 append 安全追加，显式 replace 替换）
+fn parse_attachment_mode(raw: Option<&str>) -> Result<&'static str, String> {
+    match raw.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        None | Some("append") => Ok("append"),
+        Some("replace") => Ok("replace"),
+        Some(other) => Err(format!("无效的 attachmentMode：{other}（仅支持 append 或 replace）")),
+    }
+}
+
+/// 按指定模式将新增附件合并到待办或灵感记录的 `attachments` 字段
+fn merge_record_attachments(
+    obj: &mut serde_json::Map<String, Value>,
+    added: Vec<Value>,
+    mode: &str,
+) {
+    if mode == "replace" {
+        obj.insert("attachments".into(), Value::Array(added));
+        return;
+    }
+    let mut cur = obj
+        .get("attachments")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    cur.extend(added);
+    obj.insert("attachments".into(), Value::Array(cur));
+}
+
+/// 计算工作区文档 `<dataDir>/docs/<docRelPath>` 指向 `<dataDir>/<attRelPath>` 的便携相对路径
+fn compute_workspace_doc_attachment_rel_path(doc_rel_path: &str, att_rel_path: &str) -> String {
+    let norm_doc = doc_rel_path.replace('\\', "/");
+    let norm_att = att_rel_path.replace('\\', "/").trim_start_matches('/').to_string();
+    let depth = norm_doc
+        .split('/')
+        .filter(|seg| !seg.trim().is_empty())
+        .count()
+        .max(1);
+    format!("{}{}", "../".repeat(depth), norm_att)
+}
+
+/// 构造规范的 Markdown 图片语法片段（路径含空格或括号时自动使用尖括号包裹）
+fn format_markdown_image(alt: &str, rel_path: &str) -> String {
+    let clean_alt = alt
+        .replace(['\r', '\n'], " ")
+        .replace(']', "\\]")
+        .trim()
+        .to_string();
+    let needs_angles = rel_path.contains(' ') || rel_path.contains('(') || rel_path.contains(')');
+    if needs_angles {
+        format!("![{clean_alt}](<{rel_path}>)")
+    } else {
+        format!("![{clean_alt}]({rel_path})")
+    }
+}
+
+/// 若外部文档源图片已直接位于本文档同名 `.assets/` 目录内，返回其相对路径避免重复拷贝
+fn reuse_if_inside_external_assets(
+    source_path: &Path,
+    doc_full: &Path,
+    assets_folder_name: &str,
+) -> Option<String> {
+    let doc_dir = doc_full.parent()?;
+    let assets_dir = fs::canonicalize(doc_dir.join(assets_folder_name)).ok()?;
+    let canon_src = fs::canonicalize(source_path).ok()?;
+    let rel = canon_src.strip_prefix(&assets_dir).ok()?;
+    let mut comps = rel.components();
+    let first = comps.next()?;
+    if comps.next().is_some() {
+        return None;
+    }
+    let file_name = first.as_os_str().to_str()?;
+    if file_name.is_empty() {
+        return None;
+    }
+    Some(format!("{assets_folder_name}/{file_name}"))
+}
+
 /// 10. `anchor_upsert_tasks`
 fn handle_upsert_tasks(ctx: &McpHttpContext, client_name: &str, args: Value) -> Value {
     let Some(req_tasks) = args.get("tasks").and_then(|v| v.as_array()) else {
@@ -2873,9 +3399,37 @@ fn handle_upsert_tasks(ctx: &McpHttpContext, client_name: &str, args: Value) -> 
         return tool_err("单次最多批量处理 1 ~ 50 条待办任务");
     }
 
+    // 第一阶段：先完成全部任务附件的预校验与预读取，确保任意一项失败时不向磁盘残留孤儿文件
+    let mut prepared_task_attachments: Vec<(Option<Vec<PreparedMedia>>, &'static str)> =
+        Vec::with_capacity(req_tasks.len());
+    for raw in req_tasks {
+        let Some(spec) = raw.as_object() else {
+            return tool_err("tasks 数组中每一项必须为对象");
+        };
+        let mode = match parse_attachment_mode(spec.get("attachmentMode").and_then(|v| v.as_str()))
+        {
+            Ok(m) => m,
+            Err(e) => return tool_err(e),
+        };
+        let prepared = match spec.get("attachments") {
+            None => None,
+            Some(v) => {
+                let Some(arr) = v.as_array() else {
+                    return tool_err("attachments 必须为数组");
+                };
+                match prepare_media_list(arr, false) {
+                    Ok(list) => Some(list),
+                    Err(e) => return tool_err(e),
+                }
+            }
+        };
+        prepared_task_attachments.push((prepared, mode));
+    }
+
     let cfg = (ctx.hooks.config_provider)();
     let data_dir = cfg.active_data_dir();
     let now = now_ms();
+    let mut total_added_attachments: usize = 0;
 
     let updated_items = {
         let _guard = ctx.hooks.shard_lock.lock().unwrap();
@@ -2884,6 +3438,65 @@ fn handle_upsert_tasks(ctx: &McpHttpContext, client_name: &str, args: Value) -> 
             Err(e) => return tool_err(e),
         };
         let projects = read_shard_array(&data_dir, "projects.json").unwrap_or_default();
+
+        // 预检全部任务字段合法性与待更新 ID 存在性，确保任意一项失败时不落盘孤儿附件
+        for raw in req_tasks {
+            let Some(spec) = raw.as_object() else {
+                return tool_err("tasks 数组中每一项必须为对象");
+            };
+            if let Some(st) = spec.get("status").and_then(|v| v.as_str()) {
+                if valid_task_status(st).is_none() {
+                    return tool_err(format!("无效的看板状态: {st}"));
+                }
+            }
+            if let Some(due_val) = spec.get("due").and_then(|v| v.as_str()) {
+                if let Err(e) = validate_date_str(due_val.trim()) {
+                    return tool_err(e);
+                }
+            }
+            if let Some(sd_val) = spec.get("startDate").and_then(|v| v.as_str()) {
+                if let Err(e) = validate_date_str(sd_val.trim()) {
+                    return tool_err(e);
+                }
+            }
+            let existing_id = spec
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty());
+            if let Some(target_id) = existing_id {
+                let exists = items.iter().any(|t| {
+                    is_record_active(t) && t.get("id").and_then(|v| v.as_str()) == Some(target_id)
+                });
+                if !exists {
+                    return tool_err(format!("未找到活跃待办任务 ID: {target_id}"));
+                }
+            } else {
+                let raw_note = spec.get("note").and_then(|v| v.as_str()).unwrap_or("");
+                let explicit_title = spec
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let derived = derive_task_title(raw_note);
+                if explicit_title.is_empty() && derived.is_empty() && raw_note.trim().is_empty() {
+                    return tool_err("新建待办时 note 或 title 不能为空");
+                }
+                let st_opt = spec
+                    .get("startTime")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty());
+                let et_opt = spec
+                    .get("endTime")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty());
+                if let Err(e) = validate_time_range(st_opt, et_opt) {
+                    return tool_err(e);
+                }
+            }
+        }
 
         let resolve_project_id = |pid: Option<&str>, pname: Option<&str>| -> String {
             if let Some(id) = pid.map(|s| s.trim()).filter(|s| !s.is_empty()) {
@@ -2919,7 +3532,7 @@ fn handle_upsert_tasks(ctx: &McpHttpContext, client_name: &str, args: Value) -> 
         };
 
         let mut changed: Vec<Value> = Vec::with_capacity(req_tasks.len());
-        for raw in req_tasks {
+        for (idx, raw) in req_tasks.iter().enumerate() {
             let Some(spec) = raw.as_object() else {
                 return tool_err("tasks 数组中每一项必须为对象");
             };
@@ -3046,6 +3659,20 @@ fn handle_upsert_tasks(ctx: &McpHttpContext, client_name: &str, args: Value) -> 
                     );
                     obj.insert("projectId".into(), json!(pid));
                 }
+
+                let (ref prepared_opt, att_mode) = prepared_task_attachments[idx];
+                if let Some(prepared_list) = prepared_opt {
+                    let mut saved_atts = Vec::with_capacity(prepared_list.len());
+                    for media in prepared_list {
+                        match persist_prepared_as_record_attachment(&data_dir, media, now) {
+                            Ok(att) => saved_atts.push(att),
+                            Err(e) => return tool_err(e),
+                        }
+                    }
+                    total_added_attachments += saved_atts.len();
+                    merge_record_attachments(obj, saved_atts, att_mode);
+                }
+
                 obj.insert("updatedAt".into(), json!(now));
                 items[pos] = cur.clone();
                 changed.push(cur);
@@ -3127,6 +3754,18 @@ fn handle_upsert_tasks(ctx: &McpHttpContext, client_name: &str, args: Value) -> 
                     spec.get("projectId").and_then(|v| v.as_str()),
                     spec.get("projectName").and_then(|v| v.as_str()),
                 );
+
+                let mut saved_atts: Vec<Value> = Vec::new();
+                if let Some(ref prepared_list) = prepared_task_attachments[idx].0 {
+                    for media in prepared_list {
+                        match persist_prepared_as_record_attachment(&data_dir, media, now) {
+                            Ok(att) => saved_atts.push(att),
+                            Err(e) => return tool_err(e),
+                        }
+                    }
+                    total_added_attachments += saved_atts.len();
+                }
+
                 let new_id = format!("a-{}", generate_mcp_hex(8));
                 let mut obj = serde_json::Map::new();
                 obj.insert("id".into(), json!(new_id));
@@ -3149,7 +3788,7 @@ fn handle_upsert_tasks(ctx: &McpHttpContext, client_name: &str, args: Value) -> 
                 obj.insert("projectId".into(), json!(pid));
                 obj.insert("rolls".into(), json!(0));
                 obj.insert("carriedDate".into(), Value::Null);
-                obj.insert("attachments".into(), json!([]));
+                obj.insert("attachments".into(), Value::Array(saved_atts));
                 obj.insert("createdAt".into(), json!(now));
                 obj.insert("updatedAt".into(), json!(now));
                 let created = Value::Object(obj);
@@ -3173,10 +3812,18 @@ fn handle_upsert_tasks(ctx: &McpHttpContext, client_name: &str, args: Value) -> 
         .and_then(|v| v.get("title"))
         .and_then(|v| v.as_str())
         .unwrap_or("待办");
-    let summary = if updated_items.len() == 1 {
-        format!("写入待办：{first_title}")
+    let att_suffix = if total_added_attachments > 0 {
+        format!("（附 {total_added_attachments} 项附件）")
     } else {
-        format!("批量写入 {} 条待办（含「{first_title}」等）", updated_items.len())
+        String::new()
+    };
+    let summary = if updated_items.len() == 1 {
+        format!("写入待办：{first_title}{att_suffix}")
+    } else {
+        format!(
+            "批量写入 {} 条待办（含「{first_title}」等）{att_suffix}",
+            updated_items.len()
+        )
     };
     record_audit(
         ctx,
@@ -3192,6 +3839,7 @@ fn handle_upsert_tasks(ctx: &McpHttpContext, client_name: &str, args: Value) -> 
     tool_ok(json!({
         "status": "ok",
         "count": updated_items.len(),
+        "addedAttachments": total_added_attachments,
         "tasks": updated_items,
     }))
 }
@@ -3347,8 +3995,20 @@ fn handle_notes(ctx: &McpHttpContext, client_name: &str, args: Value) -> Value {
                 .unwrap_or("")
                 .trim()
                 .to_string();
-            if text.is_empty() {
-                return tool_err("灵感正文 text 不能为空");
+            let prepared_atts = match args.get("attachments") {
+                None => Vec::new(),
+                Some(v) => {
+                    let Some(arr) = v.as_array() else {
+                        return tool_err("attachments 必须为数组");
+                    };
+                    match prepare_media_list(arr, false) {
+                        Ok(list) => list,
+                        Err(e) => return tool_err(e),
+                    }
+                }
+            };
+            if text.is_empty() && prepared_atts.is_empty() {
+                return tool_err("灵感正文 text 与 attachments 不能同时为空");
             }
             let raw_tags: Vec<String> = args
                 .get("tags")
@@ -3360,31 +4020,43 @@ fn handle_notes(ctx: &McpHttpContext, client_name: &str, args: Value) -> Value {
                 })
                 .unwrap_or_default();
             let tags = normalize_note_tags(raw_tags);
-            let created = json!({
-                "id": format!("n-{}", generate_mcp_hex(8)),
-                "text": text,
-                "tags": tags,
-                "attachments": [],
-                "createdAt": now,
-                "updatedAt": now,
-            });
-            {
+            let created = {
                 let _guard = ctx.hooks.shard_lock.lock().unwrap();
                 let mut items = match read_shard_array(&data_dir, "notes.json") {
                     Ok(v) => v,
                     Err(e) => return tool_err(e),
                 };
-                items.insert(0, created.clone());
+                let mut saved_atts = Vec::with_capacity(prepared_atts.len());
+                for media in &prepared_atts {
+                    match persist_prepared_as_record_attachment(&data_dir, media, now) {
+                        Ok(att) => saved_atts.push(att),
+                        Err(e) => return tool_err(e),
+                    }
+                }
+                let item = json!({
+                    "id": format!("n-{}", generate_mcp_hex(8)),
+                    "text": text,
+                    "tags": tags,
+                    "attachments": saved_atts,
+                    "createdAt": now,
+                    "updatedAt": now,
+                });
+                items.insert(0, item.clone());
                 if let Err(e) = write_shard_array(&data_dir, "notes.json", &items, &ctx.hooks.tracker)
                 {
                     return tool_err(e);
                 }
-            }
+                item
+            };
             (ctx.hooks.on_shard_update)(MobileShardUpdateEvent {
                 shard: "notes".to_string(),
                 items: vec![created.clone()],
             });
-            let preview: String = text.chars().take(36).collect();
+            let preview: String = if text.is_empty() {
+                format!("图片/附件灵感（{} 项）", prepared_atts.len())
+            } else {
+                text.chars().take(36).collect()
+            };
             record_audit(
                 ctx,
                 client_name,
@@ -3405,6 +4077,24 @@ fn handle_notes(ctx: &McpHttpContext, client_name: &str, args: Value) -> Value {
                 .filter(|s| !s.is_empty())
             else {
                 return tool_err("update 必须提供灵感 id");
+            };
+            let att_mode = match parse_attachment_mode(
+                args.get("attachmentMode").and_then(|v| v.as_str()),
+            ) {
+                Ok(m) => m,
+                Err(e) => return tool_err(e),
+            };
+            let prepared_atts = match args.get("attachments") {
+                None => None,
+                Some(v) => {
+                    let Some(arr) = v.as_array() else {
+                        return tool_err("attachments 必须为数组");
+                    };
+                    match prepare_media_list(arr, false) {
+                        Ok(list) => Some(list),
+                        Err(e) => return tool_err(e),
+                    }
+                }
             };
             let updated = {
                 let _guard = ctx.hooks.shard_lock.lock().unwrap();
@@ -3429,6 +4119,16 @@ fn handle_notes(ctx: &McpHttpContext, client_name: &str, args: Value) -> Value {
                                 .collect(),
                         );
                         obj.insert("tags".into(), json!(tags));
+                    }
+                    if let Some(ref media_list) = prepared_atts {
+                        let mut saved_atts = Vec::with_capacity(media_list.len());
+                        for media in media_list {
+                            match persist_prepared_as_record_attachment(&data_dir, media, now) {
+                                Ok(att) => saved_atts.push(att),
+                                Err(e) => return tool_err(e),
+                            }
+                        }
+                        merge_record_attachments(obj, saved_atts, att_mode);
                     }
                     obj.insert("updatedAt".into(), json!(now));
                 }
@@ -3906,6 +4606,309 @@ fn handle_review_summary(ctx: &McpHttpContext, args: Value) -> Value {
         "notes": notes_in_range,
         "docsUpdated": docs_in_range,
     }))
+}
+
+/// 15. `anchor_add_media`（统一处理知识库文档插图与已有待办/灵感追加图片、文件或链接附件）
+fn handle_add_media(ctx: &McpHttpContext, client_name: &str, args: Value) -> Value {
+    let target = args
+        .get("target")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if !matches!(target, "doc" | "task" | "note") {
+        return tool_err("target 必须为 doc、task 或 note");
+    }
+
+    // 兼容批量 items 数组与顶层单项快捷参数
+    let raw_items: Vec<Value> = if let Some(arr) = args.get("items").and_then(|v| v.as_array()) {
+        if arr.is_empty() {
+            return tool_err("items 不能为空数组");
+        }
+        arr.clone()
+    } else if args.get("filePath").is_some()
+        || args.get("dataBase64").is_some()
+        || args.get("dataUrl").is_some()
+        || args.get("url").is_some()
+    {
+        vec![args.clone()]
+    } else {
+        return tool_err("必须提供 items 数组或顶层 filePath / dataBase64 / url 参数");
+    };
+
+    let image_only = target == "doc";
+    let prepared = match prepare_media_list(&raw_items, image_only) {
+        Ok(list) => list,
+        Err(e) => return tool_err(e),
+    };
+
+    let cfg = (ctx.hooks.config_provider)();
+    let data_dir = cfg.active_data_dir();
+    let now = now_ms();
+
+    if target == "doc" {
+        let insert_mode = args
+            .get("insertMode")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("append");
+        if !matches!(insert_mode, "append" | "none") {
+            return tool_err("insertMode 必须为 append 或 none");
+        }
+        let heading = args.get("heading").and_then(|v| v.as_str());
+
+        let (resolved, canonical_root_id, root_name) =
+            match resolve_named_doc_root(&cfg, args.get("rootId").and_then(|v| v.as_str())) {
+                Ok(v) => v,
+                Err(e) => return tool_err(e),
+            };
+        let rel_path = match resolve_doc_rel_path_arg(
+            &resolved,
+            args.get("relPath").and_then(|v| v.as_str()),
+        ) {
+            Ok(p) => p,
+            Err(e) => return tool_err(e),
+        };
+        if !is_external_markdown_name(&rel_path) {
+            return tool_err("仅支持向 .md 或 .markdown 文档插入图片");
+        }
+
+        let is_external = resolved.is_external();
+        let (final_rel_path, saved_images, updated_at, snapshot_saved) = {
+            let _guard = ctx.hooks.shard_lock.lock().unwrap();
+            let existing = match read_doc_file_in_root(&resolved, &rel_path) {
+                Ok(d) => d,
+                Err(e) => return tool_err(e),
+            };
+            // 若需自动定位章节插入，先验证章节存在性，避免图片已落盘而正文写入失败
+            if insert_mode == "append" {
+                if let Err(e) = append_under_heading(&existing.content, heading, "") {
+                    return tool_err(e);
+                }
+            }
+
+            let doc_full_opt = if is_external {
+                match resolve_doc_path_in_root(&resolved, &existing.rel_path) {
+                    Ok((_, full)) => Some(full),
+                    Err(e) => return tool_err(e),
+                }
+            } else {
+                None
+            };
+            let ext_assets_folder = doc_full_opt
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .map(|n| format!("{}.assets", doc_stem_for_assets(n)));
+
+            let mut results: Vec<Value> = Vec::with_capacity(prepared.len());
+            let mut md_lines: Vec<String> = Vec::with_capacity(prepared.len());
+
+            for media in &prepared {
+                let PreparedMedia::Binary {
+                    source_path,
+                    file_name,
+                    mime_type,
+                    alt,
+                    bytes,
+                    ..
+                } = media
+                else {
+                    return tool_err("文档插图不支持非位图类型");
+                };
+
+                let (md_rel_path, stored_rel_path) = if is_external {
+                    let reused = source_path
+                        .as_deref()
+                        .zip(doc_full_opt.as_deref())
+                        .zip(ext_assets_folder.as_deref())
+                        .and_then(|((sp, df), folder)| {
+                            reuse_if_inside_external_assets(sp, df, folder)
+                        });
+                    let rel = match reused {
+                        Some(r) => r,
+                        None => match save_external_doc_asset_bytes(
+                            &resolved,
+                            &existing.rel_path,
+                            file_name,
+                            bytes,
+                            &ctx.hooks.tracker,
+                        ) {
+                            Ok(r) => r,
+                            Err(e) => return tool_err(e),
+                        },
+                    };
+                    (rel.clone(), rel)
+                } else {
+                    let meta = match save_attachment_bytes(&data_dir, file_name, mime_type, bytes) {
+                        Ok(m) => m,
+                        Err(e) => return tool_err(e),
+                    };
+                    let portable_rel =
+                        compute_workspace_doc_attachment_rel_path(&existing.rel_path, &meta.rel_path);
+                    (portable_rel, meta.rel_path)
+                };
+
+                let markdown_snippet = format_markdown_image(alt, &md_rel_path);
+                md_lines.push(markdown_snippet.clone());
+                results.push(json!({
+                    "fileName": file_name,
+                    "alt": alt,
+                    "relPath": md_rel_path,
+                    "storedPath": stored_rel_path,
+                    "markdown": markdown_snippet,
+                    "mimeType": mime_type,
+                    "size": bytes.len(),
+                }));
+            }
+
+            if insert_mode == "append" {
+                let md_block = md_lines.join("\n\n");
+                let next_content =
+                    match append_under_heading(&existing.content, heading, &md_block) {
+                        Ok(s) => s,
+                        Err(e) => return tool_err(e),
+                    };
+                record_doc_history_snapshot_in_root(
+                    &ctx.hooks.cache_dir,
+                    &resolved,
+                    &existing.rel_path,
+                    &existing.content,
+                    true,
+                );
+                let written = match write_doc_file_in_root(
+                    &resolved,
+                    &existing.rel_path,
+                    &next_content,
+                    &ctx.hooks.tracker,
+                ) {
+                    Ok(doc) => doc,
+                    Err(e) => return tool_err(e),
+                };
+                (written.rel_path, results, Some(written.updated_at), true)
+            } else {
+                (existing.rel_path, results, None, false)
+            }
+        };
+
+        if insert_mode == "append" {
+            (ctx.hooks.on_docs_update)(if is_external {
+                Some(canonical_root_id.clone())
+            } else {
+                None
+            });
+        }
+
+        let display_path = format!("{root_name} / {final_rel_path}");
+        let action_label = if insert_mode == "append" {
+            "插入图片"
+        } else {
+            "入库图片"
+        };
+        record_audit(
+            ctx,
+            client_name,
+            "anchor_add_media",
+            insert_mode,
+            format!("文档{action_label}（{} 张）：{display_path}", saved_images.len()),
+            Some("knowledge"),
+            Some(canonical_root_id.clone()),
+            Some(final_rel_path.clone()),
+        );
+
+        return tool_ok(json!({
+            "status": "ok",
+            "target": "doc",
+            "rootId": canonical_root_id,
+            "rootName": root_name,
+            "relPath": final_rel_path,
+            "insertMode": insert_mode,
+            "insertedCount": saved_images.len(),
+            "historySnapshotSaved": snapshot_saved,
+            "updatedAt": updated_at,
+            "images": saved_images,
+        }));
+    }
+
+    // target == "task" | "note"：向已有待办或灵感安全追加图片/文件/链接附件
+    let Some(record_id) = args
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    else {
+        return tool_err(format!("target={target} 时必须提供目标记录 id"));
+    };
+
+    let (shard_file, shard_name, view_name, label_zh) = if target == "task" {
+        ("tasks.json", "tasks", "tasks", "待办")
+    } else {
+        ("notes.json", "notes", "notes", "灵感")
+    };
+
+    let (updated_record, added_attachments) = {
+        let _guard = ctx.hooks.shard_lock.lock().unwrap();
+        let mut records = match read_shard_array(&data_dir, shard_file) {
+            Ok(v) => v,
+            Err(e) => return tool_err(e),
+        };
+        let Some(pos) = records.iter().position(|item| {
+            is_record_active(item) && item.get("id").and_then(|v| v.as_str()) == Some(record_id)
+        }) else {
+            return tool_err(format!("未找到活跃{label_zh} ID: {record_id}"));
+        };
+        let mut cur = records[pos].clone();
+        let Some(obj) = cur.as_object_mut() else {
+            return tool_err(format!("{label_zh}记录格式异常"));
+        };
+        let mut saved_atts = Vec::with_capacity(prepared.len());
+        for media in &prepared {
+            match persist_prepared_as_record_attachment(&data_dir, media, now) {
+                Ok(att) => saved_atts.push(att),
+                Err(e) => return tool_err(e),
+            }
+        }
+        merge_record_attachments(obj, saved_atts.clone(), "append");
+        obj.insert("updatedAt".into(), json!(now));
+        records[pos] = cur.clone();
+        if let Err(e) = write_shard_array(&data_dir, shard_file, &records, &ctx.hooks.tracker) {
+            return tool_err(e);
+        }
+        (cur, saved_atts)
+    };
+
+    (ctx.hooks.on_shard_update)(MobileShardUpdateEvent {
+        shard: shard_name.to_string(),
+        items: vec![updated_record.clone()],
+    });
+    let summary_title = updated_record
+        .get("title")
+        .or_else(|| updated_record.get("text"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.chars().take(32).collect::<String>())
+        .unwrap_or_else(|| record_id.to_string());
+    record_audit(
+        ctx,
+        client_name,
+        "anchor_add_media",
+        target,
+        format!("为{label_zh}追加 {} 项附件：{summary_title}", added_attachments.len()),
+        Some(view_name),
+        None,
+        None,
+    );
+
+    let mut payload = json!({
+        "status": "ok",
+        "target": target,
+        "id": record_id,
+        "addedCount": added_attachments.len(),
+        "attachments": added_attachments,
+    });
+    if let Some(map) = payload.as_object_mut() {
+        map.insert(target.to_string(), updated_record);
+    }
+    tool_ok(payload)
 }
 
 /// 待删除规范化目标（用于第一阶段预检、指纹签名与第二阶段精确执行）
@@ -4819,7 +5822,7 @@ mod tests {
         let notif_resp = app.clone().oneshot(notif_req).await.unwrap();
         assert_eq!(notif_resp.status(), StatusCode::ACCEPTED);
 
-        // 2. tools/list 应精确暴露 15 个工具，严禁包含剪贴板或截图工具
+        // 2. tools/list 应精确暴露 16 个工具，严禁包含剪贴板或截图工具
         let list_req = Request::builder()
             .method("POST")
             .uri("/mcp")
@@ -4834,7 +5837,7 @@ mod tests {
             .unwrap();
         let list_json: Value = serde_json::from_slice(&list_bytes).unwrap();
         let tools = list_json["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 15);
+        assert_eq!(tools.len(), 16);
         for t in tools {
             let name = t["name"].as_str().unwrap();
             assert!(!name.contains("clipboard"));

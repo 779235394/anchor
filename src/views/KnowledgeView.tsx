@@ -540,8 +540,6 @@ export function KnowledgeView() {
   /** 右侧双文档对照面板是否处于打开状态（含 `''` 待选文档空态与已加载文档态） */
   const isSecondaryPaneOpen = secondaryDocPath !== null;
   const [lastClosedSecondaryPath, setLastClosedSecondaryPath] = useState<string | null>(null);
-  const typewriterMode = knowledgeViewState.typewriterMode;
-  const focusParagraphMode = knowledgeViewState.focusParagraphMode;
   const wideWidth = knowledgeViewState.wideWidth;
   const showLineNumbers = knowledgeViewState.showLineNumbers;
   const tabsHidden = knowledgeViewState.tabsHidden;
@@ -5497,26 +5495,6 @@ export function KnowledgeView() {
         return;
       }
       const physicalCode = normalizePhysicalCode(e);
-      // Typora 原生：F8 切换专注模式（段落聚光）、F9 切换打字机居中模式
-      if (!mod && !e.altKey && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
-        if (physicalCode === 'F8' || physicalCode === 'F9') {
-          if (hasOpenDialog()) return;
-          const targetEl = e.target as HTMLElement | null;
-          const inInput =
-            targetEl &&
-            (targetEl.tagName === 'INPUT' || targetEl.tagName === 'TEXTAREA') &&
-            !targetEl.closest('.ProseMirror, .cm-editor');
-          if (inInput) return;
-          e.preventDefault();
-          const curKb = useWorkbenchStore.getState().viewState.knowledge;
-          if (physicalCode === 'F8') {
-            patchViewState('knowledge', { focusParagraphMode: !curKb.focusParagraphMode });
-          } else {
-            patchViewState('knowledge', { typewriterMode: !curKb.typewriterMode });
-          }
-          return;
-        }
-      }
       // macOS Typora 原生：⌥⌘F 打开文内查找与替换
       if (isMac && mod && e.altKey && !e.shiftKey && physicalCode === 'KeyF') {
         if (hasOpenDialog() || isPdfDocPath(activePathRef.current)) return;
@@ -6436,26 +6414,6 @@ export function KnowledgeView() {
         run: () => setShowToc((v) => !v),
       },
       {
-        id: 'toggle-typewriter',
-        category: 'view',
-        label: zh ? '打字机居中模式' : 'Typewriter Mode',
-        shortcut: 'F9',
-        keywords: ['typewriter', 'center', 'f9', 'dzj', '打字机', '居中'],
-        icon: <SlidersHorizontal className="w-3.5 h-3.5" />,
-        active: typewriterMode,
-        run: () => patchViewState('knowledge', { typewriterMode: !typewriterMode }),
-      },
-      {
-        id: 'toggle-focus-paragraph',
-        category: 'view',
-        label: zh ? '段落聚光专注模式' : 'Paragraph Focus Mode',
-        shortcut: 'F8',
-        keywords: ['focus', 'dim', 'f8', 'zz', 'zhuanzhu', '专注', '聚光'],
-        icon: <SlidersHorizontal className="w-3.5 h-3.5" />,
-        active: focusParagraphMode,
-        run: () => patchViewState('knowledge', { focusParagraphMode: !focusParagraphMode }),
-      },
-      {
         id: 'toggle-wide-width',
         category: 'view',
         label: zh ? '宽幅写作画布' : 'Wide Canvas Width',
@@ -6742,7 +6700,6 @@ export function KnowledgeView() {
     exportingPdf,
     flushSave,
     focusMode,
-    focusParagraphMode,
     formatSpaceCjkLatin,
     handleCloseSecondaryPane,
     handleCopyRichText,
@@ -6773,7 +6730,6 @@ export function KnowledgeView() {
     t,
     tabsHidden,
     togglePinDoc,
-    typewriterMode,
     wideWidth,
     zh,
   ]);
@@ -8360,12 +8316,12 @@ export function KnowledgeView() {
                   <Search className="w-4 h-4" />
                 </button>
 
-                {/* 专注写作视图偏好弹窗（经 Portal 挂载防毛玻璃层叠遮挡） */}
+                {/* 写作视图偏好弹窗（经 Portal 挂载防毛玻璃层叠遮挡） */}
                 <button
                   ref={prefsBtnRef}
                   data-kb-popover-trigger="1"
                   type="button"
-                  title={zh ? '写作视图设置（打字机 / 聚焦 / 版心 / 行号）' : 'Writing view preferences'}
+                  title={zh ? '写作视图设置（版心 / 行号 / 标签栏）' : 'Writing view preferences'}
                   onClick={(e) => {
                     e.stopPropagation();
                     const next = !editorPrefsOpen;
@@ -8374,14 +8330,8 @@ export function KnowledgeView() {
                   }}
                   className="w-7 h-7 rounded-[8px] inline-flex items-center justify-center hover:bg-[var(--bg-subtle-hover)]"
                   style={{
-                    background:
-                      editorPrefsOpen || typewriterMode || focusParagraphMode || wideWidth
-                        ? 'var(--accent-soft)'
-                        : 'transparent',
-                    color:
-                      editorPrefsOpen || typewriterMode || focusParagraphMode || wideWidth
-                        ? 'var(--accent)'
-                        : 'var(--text-3)',
+                    background: editorPrefsOpen || wideWidth ? 'var(--accent-soft)' : 'transparent',
+                    color: editorPrefsOpen || wideWidth ? 'var(--accent)' : 'var(--text-3)',
                   }}
                 >
                   <SlidersHorizontal className="w-4 h-4" />
@@ -8392,28 +8342,6 @@ export function KnowledgeView() {
                   width={208}
                   className="w-52 py-1.5 px-1.5 rounded-[11px] space-y-0.5 ap-glass-float"
                 >
-                  <button
-                    type="button"
-                    onClick={() =>
-                      patchViewState('knowledge', { typewriterMode: !typewriterMode })
-                    }
-                    className="w-full px-2.5 py-1.5 rounded-[7px] text-left text-[12px] hover:bg-[var(--bg-subtle)] flex items-center justify-between"
-                  >
-                    <span>{zh ? '打字机居中模式' : 'Typewriter scroll'}</span>
-                    {typewriterMode && <Check className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      patchViewState('knowledge', { focusParagraphMode: !focusParagraphMode })
-                    }
-                    className="w-full px-2.5 py-1.5 rounded-[7px] text-left text-[12px] hover:bg-[var(--bg-subtle)] flex items-center justify-between"
-                  >
-                    <span>{zh ? '当前段落聚焦' : 'Paragraph focus'}</span>
-                    {focusParagraphMode && (
-                      <Check className="w-3.5 h-3.5" style={{ color: 'var(--accent)' }} />
-                    )}
-                  </button>
                   <button
                     type="button"
                     onClick={() => patchViewState('knowledge', { wideWidth: !wideWidth })}
@@ -9157,8 +9085,6 @@ export function KnowledgeView() {
                                     onFindMatchCountChange={
                                       editSourceMode ? undefined : setFindMatchCount
                                     }
-                                    typewriterMode={typewriterMode}
-                                    focusParagraphMode={focusParagraphMode}
                                     wideWidth={isPreviewMode || isSecondaryPaneOpen ? true : wideWidth}
                                     compactPadding={isPreviewMode || isSecondaryPaneOpen}
                                     showFormatBar={formatBarOpen}
@@ -9217,7 +9143,6 @@ export function KnowledgeView() {
                                         }
                                         findQuery={editSourceMode ? effectiveFindQuery : null}
                                         showLineNumbers={showLineNumbers}
-                                        typewriterMode={typewriterMode}
                                         wideWidth={isPreviewMode || isSecondaryPaneOpen ? true : wideWidth}
                                         compactPadding={isPreviewMode || isSecondaryPaneOpen}
                                         showFormatBar={formatBarOpen}

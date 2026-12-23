@@ -232,10 +232,6 @@ interface DocMarkdownEditorProps {
   /** 查找替换查询参数 */
   findQuery?: PmFindQuery | null;
   onFindMatchCountChange?: (count: number) => void;
-  /** 打字机居中滚动模式 */
-  typewriterMode?: boolean;
-  /** 当前段落聚焦模式 */
-  focusParagraphMode?: boolean;
   /** 宽屏铺满版心模式 */
   wideWidth?: boolean;
   /** 紧凑左右内边距（用于双栏/三栏并排对照时释放更多正文有效宽度） */
@@ -270,8 +266,6 @@ export function DocMarkdownEditor({
   onScrollProgressChange,
   findQuery,
   onFindMatchCountChange,
-  typewriterMode = false,
-  focusParagraphMode = false,
   wideWidth = false,
   compactPadding = false,
   showFormatBar = true,
@@ -299,8 +293,6 @@ export function DocMarkdownEditor({
   const onScrollProgressChangeRef = useRef(onScrollProgressChange);
   const onFindMatchCountChangeRef = useRef(onFindMatchCountChange);
   const isVisibleRef = useRef(isVisible);
-  const typewriterRef = useRef(typewriterMode);
-  const focusParagraphRef = useRef(focusParagraphMode);
   const docRelPathRef = useRef(docRelPath);
   const imageDataMapRef = useRef(imageDataMap);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -331,8 +323,6 @@ export function DocMarkdownEditor({
   onScrollProgressChangeRef.current = onScrollProgressChange;
   onFindMatchCountChangeRef.current = onFindMatchCountChange;
   isVisibleRef.current = isVisible;
-  typewriterRef.current = typewriterMode;
-  focusParagraphRef.current = focusParagraphMode;
   docRelPathRef.current = docRelPath;
   imageDataMapRef.current = imageDataMap;
 
@@ -896,37 +886,6 @@ export function DocMarkdownEditor({
     }
   };
 
-  /** 刷新段落聚焦模式下的当前激活顶层块类名，并在打字机模式下平滑居中光标行 */
-  const syncFocusAndTypewriter = (ed: NonNullable<ReturnType<typeof useEditor>>) => {
-    const container = canvasScrollRef.current;
-    if (!container) return;
-
-    if (focusParagraphRef.current) {
-      const topChildren = Array.from(ed.view.dom.children) as HTMLElement[];
-      const activeIdx = ed.state.selection.$from.index(0);
-      topChildren.forEach((child, idx) => {
-        if (idx === activeIdx) child.classList.add('ap-active-block');
-        else child.classList.remove('ap-active-block');
-      });
-    }
-
-    if (typewriterRef.current && ed.isFocused) {
-      try {
-        const coords = ed.view.coordsAtPos(ed.state.selection.head);
-        const cRect = container.getBoundingClientRect();
-        const offsetFromMid = coords.top - (cRect.top + cRect.height * 0.44);
-        if (Math.abs(offsetFromMid) > 28) {
-          container.scrollTo({
-            top: Math.max(0, container.scrollTop + offsetFromMid),
-            behavior: 'smooth',
-          });
-        }
-      } catch {
-        // 忽略未挂载节点坐标异常
-      }
-    }
-  };
-
   /** 检测当前光标处是否处于 `/` 斜杠快捷指令触发态 */
   const detectSlashTrigger = (ed: NonNullable<ReturnType<typeof useEditor>>) => {
     const { selection } = ed.state;
@@ -1029,9 +988,6 @@ export function DocMarkdownEditor({
       toolbarRafRef.current = null;
       const ed = editorRef.current;
       computeFloatingOverlays(ed);
-      if (ed && !ed.isDestroyed) {
-        syncFocusAndTypewriter(ed);
-      }
       setToolbarTick((n) => (n + 1) % 100000);
     });
   };
@@ -2168,17 +2124,6 @@ export function DocMarkdownEditor({
     findQuery?.regex,
     findQuery?.activeIndex,
   ]);
-
-  // 切换段落聚焦模式时立即同步激活块样式
-  useEffect(() => {
-    if (!editor || editor.isDestroyed) return;
-    if (focusParagraphMode) {
-      syncFocusAndTypewriter(editor);
-    } else {
-      const topChildren = Array.from(editor.view.dom.children) as HTMLElement[];
-      topChildren.forEach((child) => child.classList.remove('ap-active-block'));
-    }
-  }, [editor, focusParagraphMode]);
 
   // Wrap ProseMirror dispatchTransaction 防止 WebKit 大范围变更撕裂卡顿
   useEffect(() => {
@@ -3993,7 +3938,7 @@ export function DocMarkdownEditor({
           }
           editor.commands.focus('end');
         }}
-        className={`relative flex-1 min-h-0 overflow-y-auto ${compactPadding ? 'pl-10 pr-4 py-4' : 'pl-11 pr-10 py-6'}${focusParagraphMode ? ' ap-focus-paragraph-mode' : ''}`}
+        className={`relative flex-1 min-h-0 overflow-y-auto ${compactPadding ? 'pl-10 pr-4 py-4' : 'pl-11 pr-10 py-6'}`}
         style={{
           outline: nativeImgDropHover ? '2px dashed var(--accent)' : 'none',
           outlineOffset: '-4px',
@@ -4271,7 +4216,7 @@ export function DocMarkdownEditor({
           </>
         )}
 
-        <div className={maxWidthClass} style={{ paddingBottom: typewriterMode ? '42vh' : '64px' }}>
+        <div className={maxWidthClass} style={{ paddingBottom: '64px' }}>
           <EditorContent
             editor={editor}
             className={`ap-prose ap-prose-doc min-h-[420px]${virtualAllSelected ? ' ap-doc-all-selected' : ''}`}

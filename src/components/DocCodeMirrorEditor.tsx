@@ -187,7 +187,6 @@ interface DocCodeMirrorEditorProps {
   onFindMatchCountChange?: (count: number) => void;
   findQuery?: CodeMirrorFindQuery | null;
   showLineNumbers?: boolean;
-  typewriterMode?: boolean;
   wideWidth?: boolean;
   compactPadding?: boolean;
   /** 是否展开源码快捷格式工具栏（由顶栏 Aa 按钮会话态联动控制，默认展开） */
@@ -344,7 +343,6 @@ const DocCodeMirrorEditor = forwardRef<DocCodeMirrorHandle, DocCodeMirrorEditorP
       onFindMatchCountChange,
       findQuery,
       showLineNumbers = true,
-      typewriterMode = false,
       wideWidth = false,
       compactPadding = false,
       showFormatBar = true,
@@ -520,7 +518,6 @@ const DocCodeMirrorEditor = forwardRef<DocCodeMirrorHandle, DocCodeMirrorEditorP
     const onCursorChangeRef = useRef(onCursorChange);
     const onFindMatchCountChangeRef = useRef(onFindMatchCountChange);
     const onReadyRef = useRef(onReady);
-    const typewriterRef = useRef(typewriterMode);
     const pasteTimerRef = useRef<number | null>(null);
     const matchesRef = useRef<MatchRange[]>([]);
     const activeMatchIdxRef = useRef(0);
@@ -542,13 +539,11 @@ const DocCodeMirrorEditor = forwardRef<DocCodeMirrorHandle, DocCodeMirrorEditorP
     onCursorChangeRef.current = onCursorChange;
     onFindMatchCountChangeRef.current = onFindMatchCountChange;
     onReadyRef.current = onReady;
-    typewriterRef.current = typewriterMode;
 
-    /** 根据版心宽度、分屏紧凑度与打字机模式构建 CodeMirror 内边距主题（打字机模式补齐 44vh 底部留白） */
+    /** 根据版心宽度与分屏紧凑度构建 CodeMirror 内边距主题 */
     const buildPaddingTheme = (
       isWide: boolean,
       isCompact: boolean,
-      isTypewriter: boolean,
     ): Extension => {
       let horiz = 'max(28px, calc((100% - 780px) / 2))';
       if (isCompact) {
@@ -556,10 +551,7 @@ const DocCodeMirrorEditor = forwardRef<DocCodeMirrorHandle, DocCodeMirrorEditorP
       } else if (isWide) {
         horiz = '28px';
       }
-      let bottomPad = isCompact ? '48px' : '120px';
-      if (isTypewriter) {
-        bottomPad = '44vh';
-      }
+      const bottomPad = isCompact ? '48px' : '120px';
       return EditorView.theme({
         '.cm-content': {
           paddingTop: isCompact ? '18px' : '24px',
@@ -686,7 +678,7 @@ const DocCodeMirrorEditor = forwardRef<DocCodeMirrorHandle, DocCodeMirrorEditorP
           baseTheme,
           EditorState.allowMultipleSelections.of(true),
           EditorView.clickAddsSelectionRange.of((ev) => ev.altKey),
-          paddingCompartment.of(buildPaddingTheme(wideWidth, compactPadding, typewriterMode)),
+          paddingCompartment.of(buildPaddingTheme(wideWidth, compactPadding)),
           lineNumCompartment.of(showLineNumbers ? [lineNumbers(), foldGutter()] : [foldGutter()]),
           history(),
           drawSelection(),
@@ -782,16 +774,6 @@ const DocCodeMirrorEditor = forwardRef<DocCodeMirrorHandle, DocCodeMirrorEditorP
               onSelectionTextChangeRef.current?.(selected);
               if (!update.docChanged) {
                 detectCmWikilinkRef.current(update.view);
-              }
-              if (typewriterRef.current && update.view.hasFocus) {
-                const coords = update.view.coordsAtPos(sel.head);
-                if (coords) {
-                  const scroller = update.view.scrollDOM;
-                  const rect = scroller.getBoundingClientRect();
-                  const targetTop =
-                    scroller.scrollTop + (coords.top - rect.top) - rect.height * 0.45;
-                  scroller.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' });
-                }
               }
             }
           }),
@@ -1091,7 +1073,7 @@ const DocCodeMirrorEditor = forwardRef<DocCodeMirrorHandle, DocCodeMirrorEditorP
       };
     }, [value, isVisible]);
 
-    // 动态切换行号、版心宽度与打字机底部留白配置
+    // 动态切换行号与版心宽度配置
     useEffect(() => {
       const view = viewRef.current;
       if (!view) return;
@@ -1101,7 +1083,7 @@ const DocCodeMirrorEditor = forwardRef<DocCodeMirrorHandle, DocCodeMirrorEditorP
             showLineNumbers ? [lineNumbers(), foldGutter()] : [foldGutter()],
           ),
           paddingCompartment.reconfigure(
-            buildPaddingTheme(wideWidth, compactPadding, typewriterMode),
+            buildPaddingTheme(wideWidth, compactPadding),
           ),
         ],
       });
@@ -1109,7 +1091,6 @@ const DocCodeMirrorEditor = forwardRef<DocCodeMirrorHandle, DocCodeMirrorEditorP
       showLineNumbers,
       wideWidth,
       compactPadding,
-      typewriterMode,
       lineNumCompartment,
       paddingCompartment,
     ]);

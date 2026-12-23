@@ -401,7 +401,8 @@ function buildPoeticVariantCss(v: ExportVisualTokens, isPrintPdf: boolean, isMob
   } else if (v.h2Variant === 'inline-red-underline') {
     parts.push(`
   h2 {
-    display: table; font-size: ${h2Size}; font-weight: 650; margin: 26px 0 10px;
+    display: table; max-width: 100%; table-layout: fixed; overflow-wrap: anywhere;
+    font-size: ${h2Size}; font-weight: 650; margin: 26px 0 10px;
     padding-bottom: 3px; border-bottom: 2.5px solid ${v.accent};
   }`);
   } else if (v.h2Variant === 'left-bar') {
@@ -499,12 +500,17 @@ function buildPoeticVariantCss(v: ExportVisualTokens, isPrintPdf: boolean, isMob
   tbody tr:nth-child(even) td { background: ${v.zebraBg}; }`);
   }
 
-  // 手机竖版（480px）长图窄幅收敛表格字号与单元格折行，防止多列宽表撑出右边界被裁切
+  // 全画幅统一约束表格容器与单元格折行，防止多列宽表撑出卡片或长图右边界
+  parts.push(`
+  .tableWrapper { width: 100%; max-width: 100%; overflow-x: hidden; }
+  table { width: 100%; table-layout: fixed; }
+  th, td { word-break: break-word; overflow-wrap: anywhere; }`);
+
+  // 手机竖版（480px）长图窄幅进一步收敛表格字号与单元格内边距
   if (isMobile) {
     parts.push(`
-  .tableWrapper { width: 100%; overflow-x: hidden; }
-  table { table-layout: fixed; font-size: 12px; }
-  th, td { padding: 5px 7px; word-break: break-word; overflow-wrap: anywhere; }`);
+  table { font-size: 12px; }
+  th, td { padding: 5px 7px; }`);
   }
 
   return parts.join('\n');
@@ -628,6 +634,8 @@ export function buildExportStyles(
     margin: 0;
     padding: 0;
     background: ${pageOuterBg};
+  }
+  html, body, .export-stage, .doc-root {
     color: ${v.text1};
     font-family: ${v.bodyFont};
     font-size: ${baseFontSize};
@@ -636,13 +644,16 @@ export function buildExportStyles(
     word-wrap: break-word;
     overflow-wrap: break-word;
   }
+  .export-stage {
+    overflow-x: hidden;
+  }
   .doc-root {
     width: 100%;
     max-width: ${docMaxWidth};
     margin: ${docMargin};
     padding: ${docPadding};
     background: ${paperBg};
-    ${isPrintPdf ? '' : `border-radius: ${v.paperRadius}px; border: 1px solid ${v.border};`}
+    ${isPrintPdf ? '' : `border-radius: ${v.paperRadius}px; border: 1px solid ${v.border}; overflow-x: hidden;`}
   }
   h1, h2, h3, h4, h5, h6 {
     color: ${v.text1};
@@ -662,7 +673,7 @@ export function buildExportStyles(
   strong { font-weight: 650; color: ${v.text1}; }
   mark { ${markCss} }
   kbd { display: inline-block; padding: 1px 6px; font-family: "DIN Alternate", "Bahnschrift", ui-monospace, monospace; font-size: 0.84em; border: 1px solid ${v.border}; border-radius: 4px; background: ${v.subtleBg}; color: ${v.text2}; }
-  code { font-family: ${EXPORT_MONO_FONT}; font-size: 0.88em; background: ${v.inlineCodeBg}; color: ${v.inlineCodeFg}; padding: 1px 5px; border-radius: 4px; ${inlineCodeBorder} }
+  code { font-family: ${EXPORT_MONO_FONT}; font-size: 0.88em; background: ${v.inlineCodeBg}; color: ${v.inlineCodeFg}; padding: 1px 5px; border-radius: 4px; overflow-wrap: anywhere; word-break: break-word; ${inlineCodeBorder} }
   pre {
     background: ${v.codeBg};
     border: 1px solid ${v.codeBorder};
@@ -704,7 +715,7 @@ export function buildExportStyles(
   .ap-details-block { margin: 12px 0; padding: 8px 12px; border-radius: 8px; border: 1px solid ${v.border}; background: ${v.subtleBg}; }
   .ap-details-block > summary { font-weight: 600; cursor: pointer; }
   .ap-math-block { margin: 14px 0; padding: 12px; border-radius: 8px; background: ${v.subtleBg}; text-align: center; overflow-x: auto; }
-  .ap-mermaid-export { margin: 14px 0; padding: 14px; border-radius: 10px; border: 1px solid ${v.border}; background: ${paperBg}; text-align: center; break-inside: avoid; page-break-inside: avoid; }
+  .ap-mermaid-export { margin: 14px 0; padding: 14px; border-radius: 10px; border: 1px solid ${v.border}; background: ${paperBg}; text-align: center; max-width: 100%; overflow: hidden; break-inside: avoid; page-break-inside: avoid; }
   .ap-mermaid-export svg { max-width: 100%; height: auto; }
   .ap-inline-toc { margin: 12px 0; padding: 10px 14px; border-radius: 8px; background: ${v.subtleBg}; border: 1px solid ${v.border}; }
   .ap-inline-toc-title { font-size: 12px; font-weight: 600; color: ${v.text2}; margin-bottom: 6px; }
@@ -1284,6 +1295,38 @@ export function encodeSvgMarkupToDataUrl(svgMarkup: string): string {
 }
 
 /**
+ * 将离屏测量容器内超宽的块级数学公式按可用内容宽度等比缩小，避免静态长图出现横向滚动条或右侧裁切。
+ */
+function fitOversizedMathBlocks(root: ParentNode): void {
+  const mathBlocks = Array.from(root.querySelectorAll('.ap-math-block')) as HTMLElement[];
+  for (const blockEl of mathBlocks) {
+    const cs = getComputedStyle(blockEl);
+    const padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+    const availW = blockEl.clientWidth - padX;
+    const displayEl = blockEl.querySelector('.katex-display') as HTMLElement | null;
+    if (!displayEl || availW <= 0) continue;
+
+    const contentW = Math.ceil(displayEl.scrollWidth);
+    if (contentW <= availW + 1) continue;
+
+    const rawH = Math.ceil(displayEl.getBoundingClientRect().height || displayEl.scrollHeight);
+    const ratio = Math.max(0.35, Number((availW / contentW).toFixed(4)));
+    const scaledW = Math.ceil(contentW * ratio);
+    const scaledH = Math.ceil(rawH * ratio);
+
+    blockEl.style.overflow = 'hidden';
+    blockEl.style.textAlign = 'left';
+    displayEl.style.display = 'inline-block';
+    displayEl.style.margin = '0';
+    displayEl.style.width = `${contentW}px`;
+    displayEl.style.transformOrigin = 'left top';
+    displayEl.style.transform = `scale(${ratio})`;
+    displayEl.style.marginRight = `-${Math.max(0, contentW - scaledW)}px`;
+    displayEl.style.marginBottom = `-${Math.max(0, rawH - scaledH)}px`;
+  }
+}
+
+/**
  * 通过 Shadow DOM 隔离测量 + 原生 SVG foreignObject + 离屏 Canvas 渲染高清 PNG 长图字节流（严禁污染主窗口全局样式）。
  * 支持全部 11 套古典诗境，以及桌面宽版（820px · 2×）与手机竖版（480px · 3×）双画幅输出。
  */
@@ -1315,8 +1358,6 @@ export async function renderDocToLongPngBytes(options: {
   const totalWidth = cardWidth + outerPad * 2;
   const styles = `${buildExportStyles(resolved.polarity, false, uiAccent, resolved.skin, layout)}\n${extraMathCss}`;
   const outerBg = v.canvasBg;
-  const paperBg = v.paperBg;
-  const cardInnerPad = isMobile ? '26px 22px 34px' : '38px 42px 48px';
 
   // 若含内联 KaTeX 数学字体，临时在主文档 head 挂载 @font-face 触发 WKWebView 字体加载（finally 必移除防污染）
   let tempFontStyleEl: HTMLStyleElement | null = null;
@@ -1334,7 +1375,7 @@ export async function renderDocToLongPngBytes(options: {
   const probe = document.createElement('div');
   probe.style.cssText = `position:fixed;left:-10000px;top:0;width:${totalWidth}px;pointer-events:none;z-index:-1;`;
   const shadow = probe.attachShadow({ mode: 'open' });
-  shadow.innerHTML = `<style>${styles}</style><div class="export-stage" style="width:${totalWidth}px;padding:${outerPad}px;background:${outerBg};"><div class="doc-root" style="margin:0;padding:${cardInnerPad};max-width:${cardWidth}px;background:${paperBg};">${bodyHtml}</div></div>`;
+  shadow.innerHTML = `<style>${styles}</style><div class="export-stage" style="width:${totalWidth}px;padding:${outerPad}px;background:${outerBg};"><div class="doc-root" style="margin:0;">${bodyHtml}</div></div>`;
   document.body.appendChild(probe);
 
   let measuredHeight = 260;
@@ -1383,8 +1424,12 @@ export async function renderDocToLongPngBytes(options: {
       ),
     );
 
+    fitOversizedMathBlocks(shadow);
+
     const stageEl = shadow.querySelector('.export-stage') as HTMLElement;
-    measuredHeight = Math.min(14000, Math.max(260, Math.ceil(stageEl.scrollHeight)));
+    const stageBoxHeight = Math.max(stageEl.scrollHeight, stageEl.getBoundingClientRect().height);
+    // 取消 14000px 硬截断上限，并预留 2px 亚像素余量防止卡片底边框或末行被裁切
+    measuredHeight = Math.max(260, Math.ceil(stageBoxHeight) + 2);
     // 使用 XMLSerializer 保证 foreignObject 内严格符合 XHTML 语法
     serializedStage = new XMLSerializer().serializeToString(stageEl);
   } finally {
@@ -1411,10 +1456,11 @@ export async function renderDocToLongPngBytes(options: {
     el.src = svgUrl;
   });
 
-  // 桌面宽版默认 2×，手机分享竖版默认 3×（约 1440px 宽）；超出 Canvas 像素上限时平滑回落
+  // 桌面宽版默认 2×，手机分享竖版默认 3×（约 1440px 宽）；超长文档平滑降倍率以保内容完整且不突破画布高度上限
   let scale = isMobile ? 3 : 2;
-  if (measuredHeight * scale > 15000) {
-    scale = Math.max(1, Number((15000 / measuredHeight).toFixed(2)));
+  const maxCanvasHeight = 15000;
+  if (measuredHeight * scale > maxCanvasHeight) {
+    scale = Math.max(0.25, Number((maxCanvasHeight / measuredHeight).toFixed(4)));
   }
   const canvas = document.createElement('canvas');
   canvas.width = Math.round(totalWidth * scale);
@@ -1424,7 +1470,7 @@ export async function renderDocToLongPngBytes(options: {
   ctx.fillStyle = outerBg;
   ctx.fillRect(0, 0, canvas.width, canvas.height);
   ctx.scale(scale, scale);
-  ctx.drawImage(img, 0, 0);
+  ctx.drawImage(img, 0, 0, totalWidth, measuredHeight);
 
   const pngBlob = await new Promise<Blob>((resolve, reject) => {
     canvas.toBlob((blob) => {

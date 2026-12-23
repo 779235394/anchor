@@ -120,7 +120,7 @@ pub fn setup_tray(app: &AppHandle<tauri::Wry>) -> Result<TrayState, Box<dyn std:
         ],
     )?;
 
-    // Use crisp full-color Anchor product icon consistently across macOS menu bar & Windows tray.
+    // macOS 菜单栏采用 44x44 (@2x) 单色高对比「折带 · 棱镜 A」模板图标自适应系统浅/深状态栏；Windows 系统托盘继续使用 64x64 彩色高清图标
     #[cfg(target_os = "macos")]
     let icon_bytes: &[u8] = include_bytes!("../icons/tray-icon.png");
     #[cfg(not(target_os = "macos"))]
@@ -208,7 +208,7 @@ pub fn setup_tray(app: &AppHandle<tauri::Wry>) -> Result<TrayState, Box<dyn std:
     });
 
     #[cfg(target_os = "macos")]
-    let builder = builder.icon_as_template(false);
+    let builder = builder.icon_as_template(true);
 
     builder.build(app)?;
 

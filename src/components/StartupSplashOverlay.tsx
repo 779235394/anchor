@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import {
   isWorkbenchReady,
   subscribeWorkbenchReady,
@@ -22,6 +22,9 @@ const FADE_OUT_MS = 280;
  */
 export function StartupSplashOverlay({ isReplay = false, onDone }: StartupSplashOverlayProps) {
   const [fadingOut, setFadingOut] = useState(false);
+  const maskSeed = useId().replace(/:/g, '');
+  const leftMaskId = `ap-splash-left-${maskSeed}`;
+  const arcMaskId = `ap-splash-arc-${maskSeed}`;
   const doneRef = useRef(false);
   const onDoneRef = useRef(onDone);
   onDoneRef.current = onDone;
@@ -115,22 +118,53 @@ export function StartupSplashOverlay({ isReplay = false, onDone }: StartupSplash
           <span aria-hidden="true" className="ap-drop-wave ap-drop-wave-2" />
           <span aria-hidden="true" className="ap-drop-wave ap-drop-wave-3" />
 
+          {/* 同源「折带 · 棱镜 A」三层空间穿插品牌矢量徽标（利用透明遮罩切缝适配任意古典诗境底色） */}
           <svg
             aria-hidden="true"
             viewBox="0 0 48 48"
             className="ap-drop-anchor-mark"
             fill="none"
-            stroke="currentColor"
-            strokeWidth={2.2}
-            strokeLinecap="round"
-            strokeLinejoin="round"
           >
-            <circle cx="24" cy="11" r="4.5" />
-            <line x1="24" y1="15.5" x2="24" y2="38" />
-            <line x1="16" y1="21" x2="32" y2="21" />
-            <path d="M10.5 29 C11.5 36.5 17 40.5 24 40.5 C31 40.5 36.5 36.5 37.5 29" />
-            <polyline points="8.5 31 10.5 28.5 13 30.5" />
-            <polyline points="39.5 31 37.5 28.5 35 30.5" />
+            <defs>
+              <mask id={leftMaskId}>
+                <rect width="48" height="48" fill="white" />
+                <path d="M7.22 24.12 A19 19 0 0 0 40.78 24.12" stroke="black" strokeWidth={8.4} strokeLinecap="round" />
+                <line x1="24" y1="6.8" x2="38.5" y2="40.2" stroke="black" strokeWidth={8.8} strokeLinecap="round" />
+              </mask>
+              <mask id={arcMaskId}>
+                <rect width="48" height="48" fill="white" />
+                <line x1="24" y1="6.8" x2="38.5" y2="40.2" stroke="black" strokeWidth={8.8} strokeLinecap="round" />
+              </mask>
+            </defs>
+            <line
+              x1="24"
+              y1="6.8"
+              x2="9.5"
+              y2="40.2"
+              stroke="currentColor"
+              strokeWidth={4.8}
+              strokeLinecap="round"
+              opacity={0.62}
+              mask={`url(#${leftMaskId})`}
+            />
+            <path
+              d="M7.22 24.12 A19 19 0 0 0 40.78 24.12"
+              stroke="currentColor"
+              strokeWidth={4.4}
+              strokeLinecap="round"
+              opacity={0.82}
+              mask={`url(#${arcMaskId})`}
+            />
+            <line
+              x1="24"
+              y1="6.8"
+              x2="38.5"
+              y2="40.2"
+              stroke="currentColor"
+              strokeWidth={4.8}
+              strokeLinecap="round"
+            />
+            <circle cx="24" cy="24.2" r="2.7" fill="currentColor" />
           </svg>
         </div>
 

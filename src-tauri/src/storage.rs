@@ -18,6 +18,9 @@ const TOMBSTONE_TTL_MS: i64 = 3 * 24 * 60 * 60 * 1000;
 /// 进程级临时文件递增序号，防止同进程多线程并发原子写盘相互踩踏临时文件
 static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// 进程级附件编号递增序号，防止同毫秒批量写入多张图片或附件时发生 ID 碰撞
+static ATT_ID_SEQ: AtomicU64 = AtomicU64::new(1);
+
 /// 获取当前 Unix 毫秒时间戳
 fn unix_millis() -> i64 {
     SystemTime::now()
@@ -1361,7 +1364,8 @@ fn generate_attachment_id() -> String {
         .unwrap_or_default()
         .as_nanos();
     let pid = std::process::id();
-    format!("att-{nanos:x}-{pid:x}")
+    let seq = ATT_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("att-{nanos:x}-{pid:x}-{seq:x}")
 }
 
 /// Strictly resolves `attachments/<safe-filename>` inside `data_dir`, blocking any traversal.
@@ -1526,6 +1530,8 @@ pub fn save_attachment_bytes(
         "image/jpeg" => "jpg",
         "image/webp" => "webp",
         "image/gif" => "gif",
+        "image/bmp" => "bmp",
+        "image/avif" => "avif",
         "application/pdf" => "pdf",
         _ => "bin",
     };

@@ -135,8 +135,6 @@ export interface ViewStateSlice {
     openTabs: string[];
     pinnedTabs: string[];
     secondaryDocPath: string | null;
-    typewriterMode: boolean;
-    focusParagraphMode: boolean;
     wideWidth: boolean;
     showLineNumbers: boolean;
     tabsHidden: boolean;
@@ -174,8 +172,6 @@ function readSavedProjectViewMode(): ProjectViewModeKey {
 /** 持久化至本机的知识库写作视图偏好集合 */
 interface SavedKnowledgePrefs {
   tocFloating: boolean;
-  typewriterMode: boolean;
-  focusParagraphMode: boolean;
   wideWidth: boolean;
   showLineNumbers: boolean;
   tabsHidden: boolean;
@@ -190,8 +186,6 @@ const LEGACY_KB_PREFS_STORAGE_KEY = 'anchor_kb_prefs_v1';
 function readSavedKnowledgePrefs(): SavedKnowledgePrefs {
   const defaults: SavedKnowledgePrefs = {
     tocFloating: false,
-    typewriterMode: false,
-    focusParagraphMode: false,
     wideWidth: false,
     showLineNumbers: true,
     tabsHidden: false,
@@ -207,12 +201,6 @@ function readSavedKnowledgePrefs(): SavedKnowledgePrefs {
     const parsed = JSON.parse(raw) as Partial<SavedKnowledgePrefs>;
     return {
       tocFloating: typeof parsed.tocFloating === 'boolean' ? parsed.tocFloating : defaults.tocFloating,
-      typewriterMode:
-        typeof parsed.typewriterMode === 'boolean' ? parsed.typewriterMode : defaults.typewriterMode,
-      focusParagraphMode:
-        typeof parsed.focusParagraphMode === 'boolean'
-          ? parsed.focusParagraphMode
-          : defaults.focusParagraphMode,
       wideWidth: typeof parsed.wideWidth === 'boolean' ? parsed.wideWidth : defaults.wideWidth,
       showLineNumbers:
         typeof parsed.showLineNumbers === 'boolean'
@@ -382,8 +370,6 @@ function createDefaultViewState(today: string): ViewStateSlice {
         openTabs: [],
         pinnedTabs: [],
         secondaryDocPath: null,
-        typewriterMode: savedKb.typewriterMode,
-        focusParagraphMode: savedKb.focusParagraphMode,
         wideWidth: savedKb.wideWidth,
         showLineNumbers: savedKb.showLineNumbers,
         tabsHidden: savedKb.tabsHidden,
@@ -994,8 +980,6 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
           const p = patch as Partial<ViewStateSlice['knowledge']>;
           if (
             typeof p.tocFloating === 'boolean' ||
-            typeof p.typewriterMode === 'boolean' ||
-            typeof p.focusParagraphMode === 'boolean' ||
             typeof p.wideWidth === 'boolean' ||
             typeof p.showLineNumbers === 'boolean' ||
             typeof p.tabsHidden === 'boolean' ||
@@ -1004,8 +988,6 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
           ) {
             writeSavedKnowledgePrefs({
               tocFloating: kb.tocFloating,
-              typewriterMode: kb.typewriterMode,
-              focusParagraphMode: kb.focusParagraphMode,
               wideWidth: kb.wideWidth,
               showLineNumbers: kb.showLineNumbers,
               tabsHidden: kb.tabsHidden,
