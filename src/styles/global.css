@@ -158,7 +158,7 @@
     font-weight: 650;
   }
   .ap-prose mark {
-    background: color-mix(in srgb, #f59e0b 26%, transparent);
+    background: var(--md-mark-bg);
     color: inherit;
     padding: 0.05em 0.26em;
     border-radius: 4px;
@@ -168,8 +168,13 @@
     font-size: 0.88em;
     padding: 0.12em 0.38em;
     border-radius: 4px;
-    background: color-mix(in srgb, var(--accent) 13%, transparent);
-    color: var(--accent);
+    /* 行内代码统一中性墨色：强调色只留给链接等可交互元素，密集技术文档不再成为色块拼贴 */
+    background: color-mix(in srgb, var(--text-1) 6.5%, transparent);
+    color: var(--text-1);
+  }
+  /* 深色背景下提高行内代码底色对比度，避免近乎透明 */
+  :root[data-theme="dark"] .ap-prose :not(pre) > code {
+    background: color-mix(in srgb, var(--text-1) 11%, transparent);
   }
   .ap-prose pre {
     margin: 0.45em 0;
@@ -265,7 +270,7 @@
     top: 1.5px;
     width: 4.5px;
     height: 8px;
-    border: solid #ffffff;
+    border: solid var(--accent-ink);
     border-width: 0 1.8px 1.8px 0;
     transform: rotate(42deg);
   }
@@ -335,7 +340,7 @@
     scroll-margin-top: 16px;
   }
   .ap-prose-doc h1 {
-    font-size: 32px;
+    font-size: 30px;
     font-weight: 700;
     line-height: 1.25;
     letter-spacing: -0.025em;
@@ -347,16 +352,74 @@
     margin-top: 0;
   }
   .ap-prose-doc h2 {
-    font-size: 21px;
+    font-size: 23px;
     font-weight: 650;
     margin: 1.35em 0 0.5em;
     padding-bottom: 0.22em;
     border-bottom: 0.5px solid var(--line);
   }
   .ap-prose-doc h3 {
-    font-size: 17px;
+    font-size: 19px;
     font-weight: 600;
     margin: 1.1em 0 0.4em;
+  }
+  /* H4~H6 不低于正文字号（约 1.2 倍阶梯），避免层级倒挂 */
+  .ap-prose-doc h4 {
+    font-size: 17px;
+    font-weight: 600;
+    margin: 1em 0 0.35em;
+  }
+  .ap-prose-doc h5 {
+    font-size: 16px;
+    font-weight: 600;
+    margin: 0.9em 0 0.3em;
+    color: var(--text-2);
+  }
+  .ap-prose-doc h6 {
+    font-size: 15px;
+    font-weight: 600;
+    margin: 0.9em 0 0.3em;
+    color: var(--text-2);
+    letter-spacing: 0.04em;
+  }
+  /* 加粗：700 字重 + 诗境深墨色（宋体粗细差小，需墨色辅助辨识） */
+  .ap-prose-doc strong {
+    font-weight: 700;
+    color: var(--md-strong);
+  }
+  /* 中文强调用着重号代替机器斜体
+     shortcut: em 内的英文同样加着重号，若需中英分治再按字符脚本拆分 */
+  .ap-prose-doc em {
+    font-style: normal;
+    -webkit-text-emphasis: filled dot;
+    text-emphasis: filled dot;
+    -webkit-text-emphasis-position: under;
+    text-emphasis-position: under right;
+  }
+  /* 长链接与长标识符允许任意处断行，避免两端对齐时前一行被拉散 */
+  .ap-prose-doc a,
+  .ap-prose-doc :not(pre) > code {
+    overflow-wrap: anywhere;
+  }
+  /* 列表符号按层级区分（实心圆 → 空心圆 → 方块）并染主题色 */
+  .ap-prose-doc ul:not([data-type="taskList"]) ul:not([data-type="taskList"]) {
+    list-style: circle;
+  }
+  .ap-prose-doc ul:not([data-type="taskList"]) ul:not([data-type="taskList"]) ul:not([data-type="taskList"]) {
+    list-style: square;
+  }
+  .ap-prose-doc li::marker {
+    color: color-mix(in srgb, var(--accent) 65%, var(--text-3));
+  }
+  /* 嵌套引用只保留细竖线，不再框中套框（含阅读层诗境变体） */
+  .ap-prose-doc blockquote blockquote,
+  .ap-prose-doc[data-doc-skin] blockquote blockquote {
+    margin: 0.5em 0;
+    padding: 2px 0 2px 12px;
+    background: transparent;
+    border: 0;
+    border-left: 2px solid color-mix(in srgb, var(--accent) 45%, transparent);
+    border-radius: 0;
   }
   .ap-prose-doc hr {
     border: 0;
@@ -389,7 +452,8 @@
     width: 100%;
     border-collapse: collapse;
     margin: 0;
-    font-size: 13.5px;
+    font-size: 14.5px;
+    font-variant-numeric: tabular-nums lining-nums;
     border: 0.5px solid var(--line);
   }
   .ap-prose-doc th,
@@ -401,11 +465,18 @@
     vertical-align: top;
     min-width: 80px;
   }
+  /* 首列多为短标签，给足最小宽度防止单字掉行 */
+  .ap-prose-doc th:first-child,
+  .ap-prose-doc td:first-child {
+    min-width: 6.5em;
+  }
   .ap-prose-doc th {
     background: var(--hover);
-    font-size: 12.5px;
+    font-size: 13.5px;
     font-weight: 600;
     color: var(--text-2);
+    word-break: keep-all;
+    overflow-wrap: break-word;
   }
   .ap-prose-doc tbody tr:nth-child(even) td {
     background: color-mix(in srgb, var(--bg-subtle) 35%, transparent);
@@ -498,6 +569,19 @@
   .ap-prose-doc pre.ap-code-nowrap {
     white-space: pre;
     overflow-x: auto;
+  }
+  /* 代码折行时每条逻辑行续行悬挂缩进 2ch；横向滚动模式自动清零 */
+  .ap-prose-doc .ap-code-line {
+    display: block;
+    padding-left: 2ch;
+    text-indent: -2ch;
+  }
+  .ap-prose-doc .ap-code-line:empty::after {
+    content: "\200B";
+  }
+  .ap-prose-doc pre.ap-code-nowrap .ap-code-line {
+    padding-left: 0;
+    text-indent: 0;
   }
   .ap-code-card {
     margin: 0.95em 0;
@@ -618,6 +702,21 @@
     display: inline-block;
     width: 100%;
   }
+  /* 阅读态逐行包裹模式下，由整行容器铺 diff 底色并保持 2ch 折行缩进不错位 */
+  .ap-prose .ap-code-line .hljs-addition,
+  .ap-prose .ap-code-line .hljs-deletion {
+    display: inline;
+    width: auto;
+    background: transparent;
+  }
+  .ap-prose .ap-code-line:has(> .hljs-addition) {
+    background: var(--code-add-bg);
+    border-radius: 2px;
+  }
+  .ap-prose .ap-code-line:has(> .hljs-deletion) {
+    background: var(--code-del-bg);
+    border-radius: 2px;
+  }
 
   /* 五类航海语义高亮提示块（3px 左侧色条 + 9% 色底，无紫色与玻璃高光） */
   .ap-callout {
@@ -649,39 +748,39 @@
     margin-bottom: 0;
   }
   .ap-callout-note {
-    background: color-mix(in srgb, var(--status-sky) 9%, transparent);
-    border-left-color: var(--status-sky);
+    background: color-mix(in srgb, var(--md-callout-note) 9%, transparent);
+    border-left-color: var(--md-callout-note);
   }
   .ap-callout-note .ap-callout-header {
-    color: var(--status-sky);
+    color: var(--md-callout-note);
   }
   .ap-callout-tip {
-    background: color-mix(in srgb, var(--status-green) 9%, transparent);
-    border-left-color: var(--status-green);
+    background: color-mix(in srgb, var(--md-callout-tip) 9%, transparent);
+    border-left-color: var(--md-callout-tip);
   }
   .ap-callout-tip .ap-callout-header {
-    color: var(--status-green);
+    color: var(--md-callout-tip);
   }
   .ap-callout-important {
-    background: color-mix(in srgb, var(--accent) 9%, transparent);
-    border-left-color: var(--accent);
+    background: color-mix(in srgb, var(--md-callout-important) 9%, transparent);
+    border-left-color: var(--md-callout-important);
   }
   .ap-callout-important .ap-callout-header {
-    color: var(--accent);
+    color: var(--md-callout-important);
   }
   .ap-callout-warning {
-    background: color-mix(in srgb, var(--status-orange) 9%, transparent);
-    border-left-color: var(--status-orange);
+    background: color-mix(in srgb, var(--md-callout-warning) 9%, transparent);
+    border-left-color: var(--md-callout-warning);
   }
   .ap-callout-warning .ap-callout-header {
-    color: var(--status-orange);
+    color: var(--md-callout-warning);
   }
   .ap-callout-caution {
-    background: color-mix(in srgb, var(--status-red) 9%, transparent);
-    border-left-color: var(--status-red);
+    background: color-mix(in srgb, var(--md-callout-caution) 9%, transparent);
+    border-left-color: var(--md-callout-caution);
   }
   .ap-callout-caution .ap-callout-header {
-    color: var(--status-red);
+    color: var(--md-callout-caution);
   }
 
   /* 文档顶部前置元数据属性胶囊卡片 */
@@ -723,7 +822,7 @@
     padding: 8px 13px;
     border-radius: 10px;
     border: 1px solid var(--hairline);
-    background: color-mix(in srgb, var(--bg-subtle) 55%, var(--bg-card));
+    background: color-mix(in srgb, var(--bg-subtle) 55%, var(--bg-card-solid));
   }
   .ap-details-block > summary {
     cursor: pointer;
@@ -769,9 +868,14 @@
     margin: 0.9em 0;
     border-radius: 11px;
     border: 1px solid var(--hairline);
-    background: var(--bg-card);
+    background: var(--bg-card-solid);
     box-shadow: var(--glass-specular);
     overflow: hidden;
+  }
+  /* Mermaid 卡片始终跟随纸面明暗，顶栏独立于深色代码卡底色 */
+  .ap-mermaid-card .ap-code-card-header {
+    background: var(--bg-subtle);
+    color: var(--text-2);
   }
   .ap-mermaid-stage {
     padding: 16px;
@@ -808,6 +912,14 @@
   .ap-inline-toc-item {
     margin: 2px 0;
     font-size: 13px;
+  }
+  /* 文内目录是导航而非正文链接：去下划线，悬停变色 */
+  .ap-inline-toc a {
+    color: var(--text-2);
+    text-decoration: none;
+  }
+  .ap-inline-toc a:hover {
+    color: var(--accent);
   }
   .ap-inline-toc-l2 { padding-left: 12px; }
   .ap-inline-toc-l3 { padding-left: 24px; }
@@ -1226,11 +1338,11 @@
   }
 
   /* ============================================================================
-   * 知识库阅读态 / 分屏预览出版级排版层（v1.7.0 · 严格遵循 D2）
-   * 仅挂载于 DocMarkdownViewer（.ap-prose-published[data-doc-skin]）；
-   * 可视化编辑态（.ProseMirror）与源码编辑态不挂载此类，确保高频打字零光标跳动。
+   * 知识库阅读态 / 分屏预览出版级排版层（v1.7.0 · v1.8.2 修订 D2）
+   * 结构装饰（居中、横幅、前后缀、两端对齐、双线报头）仅挂载于 .ap-prose-published[data-doc-skin]；
+   * 不改变盒模型尺寸的配色与字体挂载于 .ap-prose-doc[data-doc-skin]，阅读与编辑同源生效。
    * ============================================================================ */
-  .ap-prose-published {
+  .ap-prose-doc {
     --doc-serif: "Songti SC", "STSong", "Noto Serif SC", "Source Han Serif SC", "SimSun", Georgia,
       "Times New Roman", serif;
   }
@@ -1247,9 +1359,9 @@
   }
 
   /* 2. 雨过天青（lapis）：宋体衬线标题 + 无衬线正文，一级居中短横线，二级左竖标渐变底 */
-  .ap-prose-published[data-doc-skin="lapis"] h1,
-  .ap-prose-published[data-doc-skin="lapis"] h2,
-  .ap-prose-published[data-doc-skin="lapis"] h3 {
+  .ap-prose-doc[data-doc-skin="lapis"] h1,
+  .ap-prose-doc[data-doc-skin="lapis"] h2,
+  .ap-prose-doc[data-doc-skin="lapis"] h3 {
     font-family: var(--doc-serif);
     color: #26436C;
   }
@@ -1275,16 +1387,12 @@
     padding: 5px 12px;
     border-radius: 0 6px 6px 0;
   }
-  .ap-prose-published[data-doc-skin="lapis"] blockquote {
-    background: #F4F7FB;
+  .ap-prose-doc[data-doc-skin="lapis"] blockquote {
+    background: color-mix(in srgb, #4870AC 7%, var(--bg-card-solid));
     border-left-color: #4870AC;
   }
-  .ap-prose-published[data-doc-skin="lapis"] :not(pre) > code {
-    background: #EEF3FA;
-    color: #385D96;
-  }
-  .ap-prose-published[data-doc-skin="lapis"] th {
-    background: #EDF2F9;
+  .ap-prose-doc[data-doc-skin="lapis"] th {
+    background: color-mix(in srgb, #4870AC 11%, var(--bg-card-solid));
     color: #344E73;
   }
 
@@ -1295,17 +1403,13 @@
   }
   .ap-prose-published[data-doc-skin="bamboo"] h2::before {
     content: "# ";
-    color: #2E9466;
+    color: var(--accent);
     font-weight: 700;
     margin-right: 4px;
   }
-  .ap-prose-published[data-doc-skin="bamboo"] :not(pre) > code {
-    background: #EEF6F2;
-    color: #21764F;
-  }
-  .ap-prose-published[data-doc-skin="bamboo"] blockquote {
-    background: #F3FAF6;
-    border-left-color: #2E9466;
+  .ap-prose-doc[data-doc-skin="bamboo"] blockquote {
+    background: color-mix(in srgb, var(--accent) 7%, var(--bg-card-solid));
+    border-left-color: var(--accent);
   }
 
   /* 4. 云帆沧海（briefing）：沧海深蓝实心通栏大横幅 + 深蓝反白表头 */
@@ -1328,18 +1432,20 @@
     border-left: 4px solid #1A365D;
     border-bottom: 1px solid #CBD5E1;
     padding: 2px 0 6px 10px;
+  }
+  .ap-prose-doc[data-doc-skin="briefing"] h2 {
     color: #1A365D;
   }
-  .ap-prose-published[data-doc-skin="briefing"] th {
+  .ap-prose-doc[data-doc-skin="briefing"] th {
     background: #1A365D;
     color: #FFFFFF;
     border-color: #1A365D;
   }
-  .ap-prose-published[data-doc-skin="briefing"] tbody tr:nth-child(even) td {
-    background: #F8FAFC;
+  .ap-prose-doc[data-doc-skin="briefing"] tbody tr:nth-child(even) td {
+    background: color-mix(in srgb, #1A365D 3%, var(--bg-card-solid));
   }
-  .ap-prose-published[data-doc-skin="briefing"] blockquote {
-    background: #F1F5F9;
+  .ap-prose-doc[data-doc-skin="briefing"] blockquote {
+    background: color-mix(in srgb, #1A365D 6%, var(--bg-card-solid));
     border-left-color: #1A365D;
   }
 
@@ -1372,26 +1478,26 @@
     transform: translateY(-50%);
     margin-left: 6px;
   }
-  .ap-prose-published[data-doc-skin="column"] strong {
-    box-shadow: inset 0 -6px 0 rgba(215, 25, 26, 0.15);
-    padding: 0 1px;
-  }
-  .ap-prose-published[data-doc-skin="column"] :not(pre) > code {
-    background: #FFF1F1;
-    color: #C41617;
-  }
-  .ap-prose-published[data-doc-skin="column"] blockquote {
-    background: #F8F8F9;
+  .ap-prose-doc[data-doc-skin="column"] blockquote {
+    background: color-mix(in srgb, #1C1C1E 3.5%, var(--bg-card-solid));
     border-left-color: #D7191A;
   }
 
   /* 6. 方塘一鉴（academic）：全篇衬线、正文两端对齐、定理细框与标准学术三线表 */
-  .ap-prose-published[data-doc-skin="academic"] {
+  .ap-prose-doc[data-doc-skin="academic"] {
     font-family: var(--doc-serif);
     line-height: 1.86;
   }
   .ap-prose-published[data-doc-skin="academic"] p {
     text-align: justify;
+    text-justify: inter-character;
+  }
+  /* 引用、列表与表格内多含短句与长标识符，保持左对齐防止拉出大空白 */
+  .ap-prose-published[data-doc-skin="academic"] blockquote p,
+  .ap-prose-published[data-doc-skin="academic"] li p,
+  .ap-prose-published[data-doc-skin="academic"] td p,
+  .ap-prose-published[data-doc-skin="academic"] th p {
+    text-align: left;
   }
   .ap-prose-published[data-doc-skin="academic"] h1 {
     text-align: center;
@@ -1402,8 +1508,11 @@
     border-bottom: 0;
     padding-bottom: 0;
   }
+  .ap-prose-doc[data-doc-skin="academic"] blockquote {
+    background: color-mix(in srgb, #1E4E8C 6%, var(--bg-card-solid));
+    border-left-color: #1E4E8C;
+  }
   .ap-prose-published[data-doc-skin="academic"] blockquote {
-    background: #F2F6FA;
     border: 1px solid #C9D8E8;
     border-left: 3.5px solid #1E4E8C;
     border-radius: 4px;
@@ -1426,7 +1535,7 @@
   }
 
   /* 7. 晴窗日暖（flexoki）：舒展高行距、水彩青绿链接与赤陶红墨行内代码 */
-  .ap-prose-published[data-doc-skin="flexoki"] {
+  .ap-prose-doc[data-doc-skin="flexoki"] {
     line-height: 1.92;
   }
   .ap-prose-published[data-doc-skin="flexoki"] h1 {
@@ -1436,20 +1545,16 @@
     border-bottom: 0;
     margin-top: 1.55em;
   }
-  .ap-prose-published[data-doc-skin="flexoki"] a {
+  .ap-prose-doc[data-doc-skin="flexoki"] a {
     color: #24837B;
   }
-  .ap-prose-published[data-doc-skin="flexoki"] :not(pre) > code {
-    background: #F2F0E5;
-    color: #AF3029;
-  }
-  .ap-prose-published[data-doc-skin="flexoki"] blockquote {
+  .ap-prose-doc[data-doc-skin="flexoki"] blockquote {
     background: #F6F4E9;
-    border-left-color: #CECDC3;
+    border-left-color: color-mix(in srgb, #BC5215 40%, transparent);
   }
 
   /* 8. 秋水文章（newsprint）：全篇宋体、绛红双线报头、上下细线引用与无竖线副刊表格 */
-  .ap-prose-published[data-doc-skin="newsprint"] {
+  .ap-prose-doc[data-doc-skin="newsprint"] {
     font-family: var(--doc-serif);
     line-height: 1.90;
   }
@@ -1462,8 +1567,11 @@
     border-left: 4px solid #8F3529;
     padding: 1px 0 1px 10px;
   }
-  .ap-prose-published[data-doc-skin="newsprint"] blockquote {
+  .ap-prose-doc[data-doc-skin="newsprint"] blockquote {
     background: #F1ECE2;
+    border-left-color: #8F3529;
+  }
+  .ap-prose-published[data-doc-skin="newsprint"] blockquote {
     border-left: 0;
     border-top: 1px solid #C6B8A6;
     border-bottom: 1px solid #C6B8A6;
@@ -1482,13 +1590,40 @@
     border-right: 0;
     border-color: #D6CEBF;
   }
-  .ap-prose-published[data-doc-skin="newsprint"] th {
+  .ap-prose-doc[data-doc-skin="newsprint"] th {
     background: #ECE6DA;
     color: #262320;
   }
 
+  /* 分隔线诗境装饰：松烟点绛 ❖、秋水文章 ⁂、方塘一鉴三点 */
+  .ap-prose-published[data-doc-skin="xuan"] hr,
+  .ap-prose-published[data-doc-skin="newsprint"] hr,
+  .ap-prose-published[data-doc-skin="academic"] hr {
+    border: 0;
+    height: auto;
+    overflow: visible;
+    text-align: center;
+    line-height: 1;
+    margin: 1.6em 0;
+  }
+  .ap-prose-published[data-doc-skin="xuan"] hr::after {
+    content: "❖";
+    color: var(--accent);
+    font-size: 14px;
+  }
+  .ap-prose-published[data-doc-skin="newsprint"] hr::after {
+    content: "⁂";
+    color: var(--accent);
+    font-size: 18px;
+  }
+  .ap-prose-published[data-doc-skin="academic"] hr::after {
+    content: "· · ·";
+    color: var(--text-3);
+    letter-spacing: 0.6em;
+  }
+
   /* 9. 松烟点绛（xuan）：全篇宋体、上下古典书栏线与二级朱砂六角括号 */
-  .ap-prose-published[data-doc-skin="xuan"] {
+  .ap-prose-doc[data-doc-skin="xuan"] {
     font-family: var(--doc-serif);
     line-height: 1.94;
   }
@@ -1505,12 +1640,12 @@
     padding-right: 26px;
   }
   .ap-prose-published[data-doc-skin="xuan"] h2::before {
-    content: "〔 ";
+    content: "〔";
     color: #B83B2E;
     font-weight: 700;
   }
   .ap-prose-published[data-doc-skin="xuan"] h2::after {
-    content: " 〕";
+    content: "〕";
     color: #B83B2E;
     font-weight: 700;
   }
@@ -1521,13 +1656,9 @@
     transform: translateY(-50%);
     margin-left: 0;
   }
-  .ap-prose-published[data-doc-skin="xuan"] blockquote {
+  .ap-prose-doc[data-doc-skin="xuan"] blockquote {
     background: #EDE2CF;
     border-left-color: #B83B2E;
-  }
-  .ap-prose-published[data-doc-skin="xuan"] :not(pre) > code {
-    background: #E9DEC8;
-    color: #9A3328;
   }
 
   /* 10. 满船星河（frost-night）：星河冰青竖标、内凹暗岩引用与极夜代码卡 */
@@ -1539,13 +1670,9 @@
     border-left: 3.5px solid #88C0D0;
     padding: 1px 0 1px 10px;
   }
-  .ap-prose-published[data-doc-skin="frost-night"] blockquote {
+  .ap-prose-doc[data-doc-skin="frost-night"] blockquote {
     background: #252A34;
     border-left-color: #88C0D0;
-  }
-  .ap-prose-published[data-doc-skin="frost-night"] :not(pre) > code {
-    background: #3B4252;
-    color: #8FBCBB;
   }
 
   /* 11. 淡墨留白（pure-print）：零底色填充纯线框，极致清雅省墨 */
@@ -1555,33 +1682,50 @@
   .ap-prose-published[data-doc-skin="pure-print"] h2 {
     border-bottom: 0;
   }
-  .ap-prose-published[data-doc-skin="pure-print"] blockquote {
+  .ap-prose-doc[data-doc-skin="pure-print"] blockquote {
     background: transparent;
     border-left: 2.5px solid #888888;
     border-radius: 0;
   }
-  .ap-prose-published[data-doc-skin="pure-print"] :not(pre) > code {
+  /* 打印零填充：行内代码仅靠等宽字体区分，不加边框与底色 */
+  .ap-prose-doc[data-doc-skin="pure-print"] :not(pre) > code {
     background: transparent;
     color: #000000;
-    border: 0.5px solid #BBBBBB;
   }
-  .ap-prose-published[data-doc-skin="pure-print"] mark {
+  .ap-prose-doc[data-doc-skin="pure-print"] mark {
     background: transparent;
     border-bottom: 1.5px dashed #333333;
     border-radius: 0;
   }
-  .ap-prose-published[data-doc-skin="pure-print"] .ap-code-card,
-  .ap-prose-published[data-doc-skin="pure-print"] .ap-code-card-header,
-  .ap-prose-published[data-doc-skin="pure-print"] pre,
-  .ap-prose-published[data-doc-skin="pure-print"] .ap-callout,
-  .ap-prose-published[data-doc-skin="pure-print"] th,
-  .ap-prose-published[data-doc-skin="pure-print"] tbody tr:nth-child(even) td {
+  .ap-prose-doc[data-doc-skin="pure-print"] .ap-code-card,
+  .ap-prose-doc[data-doc-skin="pure-print"] .ap-code-card-header,
+  .ap-prose-doc[data-doc-skin="pure-print"] pre,
+  .ap-prose-doc[data-doc-skin="pure-print"] .ap-callout,
+  .ap-prose-doc[data-doc-skin="pure-print"] .ap-details-block,
+  .ap-prose-doc[data-doc-skin="pure-print"] .ap-math-block,
+  .ap-prose-doc[data-doc-skin="pure-print"] .ap-frontmatter-card,
+  .ap-prose-doc[data-doc-skin="pure-print"] .ap-inline-toc,
+  .ap-prose-doc[data-doc-skin="pure-print"] th,
+  .ap-prose-doc[data-doc-skin="pure-print"] tbody tr:nth-child(even) td {
     background: transparent !important;
   }
-  .ap-prose-published[data-doc-skin="pure-print"] table,
-  .ap-prose-published[data-doc-skin="pure-print"] th,
-  .ap-prose-published[data-doc-skin="pure-print"] td {
+  .ap-prose-doc[data-doc-skin="pure-print"] table,
+  .ap-prose-doc[data-doc-skin="pure-print"] th,
+  .ap-prose-doc[data-doc-skin="pure-print"] td {
     border-color: #BBBBBB;
+  }
+  /* 零填充原则：diff 增删行不铺红绿底，改用删除线/下划线 */
+  .ap-prose-doc[data-doc-skin="pure-print"] .ap-code-line:has(> .hljs-addition),
+  .ap-prose-doc[data-doc-skin="pure-print"] .ap-code-line:has(> .hljs-deletion) {
+    background: transparent;
+  }
+  .ap-prose-doc[data-doc-skin="pure-print"] .hljs-addition {
+    background: transparent;
+    text-decoration: underline;
+  }
+  .ap-prose-doc[data-doc-skin="pure-print"] .hljs-deletion {
+    background: transparent;
+    text-decoration: line-through;
   }
 }
 

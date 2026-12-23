@@ -385,6 +385,36 @@ fn extract_openable_cli_paths<I: IntoIterator<Item = String>>(args: I) -> Vec<Pa
         .collect()
 }
 
+/// 在运行时统一挂载或定位一批本地路径（同步落盘配置、清理被吸收单文件根并刷新外部监听）
+fn open_paths_in_runtime(
+    app: &AppHandle,
+    paths: &[PathBuf],
+) -> Result<Vec<SystemOpenPathResult>, String> {
+    let state = app.state::<AppRuntime>();
+    let mut results: Vec<SystemOpenPathResult> = Vec::new();
+    let before_roots = {
+        let _guard = state.shard_lock.lock().unwrap();
+        let mut cfg = state.config.lock().unwrap();
+        let before = cfg.doc_roots.clone();
+        for p in paths {
+            results.push(handle_system_open_path(&mut cfg, p));
+        }
+        if cfg.doc_roots != before {
+            if let Err(err) = save_app_config(&state.config_path, &cfg) {
+                // 写盘失败时回滚内存配置，防止外部根状态与磁盘 config.json 脱节
+                cfg.doc_roots = before;
+                return Err(err);
+            }
+        }
+        before
+    };
+    for item in &results {
+        cleanup_absorbed_file_roots(app, &before_roots, &item.absorbed_file_roots);
+    }
+    sync_external_watcher_from_config(app, &state);
+    Ok(results)
+}
+
 /// 统一处理来自系统级打开（macOS `Opened` / Windows 单实例或冷启动）的路径列表
 fn process_incoming_open_paths(app: &AppHandle, paths: Vec<PathBuf>) {
     if paths.is_empty() {
@@ -399,24 +429,7 @@ fn process_incoming_open_paths(app: &AppHandle, paths: Vec<PathBuf>) {
     }
     let app_handle = app.clone();
     std::thread::spawn(move || {
-        let state = app_handle.state::<AppRuntime>();
-        let mut results: Vec<SystemOpenPathResult> = Vec::new();
-        let before_roots = {
-            let _guard = state.shard_lock.lock().unwrap();
-            let mut cfg = state.config.lock().unwrap();
-            let before = cfg.doc_roots.clone();
-            for p in &paths {
-                results.push(handle_system_open_path(&mut cfg, p));
-            }
-            if cfg.doc_roots != before {
-                let _ = save_app_config(&state.config_path, &cfg);
-            }
-            before
-        };
-        for item in &results {
-            cleanup_absorbed_file_roots(&app_handle, &before_roots, &item.absorbed_file_roots);
-        }
-        sync_external_watcher_from_config(&app_handle, &state);
+        let results = open_paths_in_runtime(&app_handle, &paths).unwrap_or_default();
         tray::show_main_window(&app_handle);
         if !results.is_empty() {
             let _ = app_handle.emit("app://open-paths", &results);
@@ -2155,28 +2168,31 @@ async fn take_pending_open_paths_cmd(app: AppHandle) -> Result<Vec<SystemOpenPat
         if paths.is_empty() {
             return Ok(Vec::new());
         }
-        let state = app.state::<AppRuntime>();
-        let mut results: Vec<SystemOpenPathResult> = Vec::new();
-        let before_roots = {
-            let _guard = state.shard_lock.lock().unwrap();
-            let mut cfg = state.config.lock().unwrap();
-            let before = cfg.doc_roots.clone();
-            for p in &paths {
-                results.push(handle_system_open_path(&mut cfg, p));
-            }
-            if cfg.doc_roots != before {
-                save_app_config(&state.config_path, &cfg)?;
-            }
-            before
-        };
-        for item in &results {
-            cleanup_absorbed_file_roots(&app, &before_roots, &item.absorbed_file_roots);
-        }
-        sync_external_watcher_from_config(&app, &state);
-        Ok(results)
+        open_paths_in_runtime(&app, &paths)
     })
     .await
     .map_err(|e| format!("处理冷启动打开路径失败: {e}"))?
+}
+
+/// 将桌面原生拖入外部工作区或主画布的本地路径直接原地挂载为外部根（绝不复制到工作区目录）
+#[tauri::command]
+async fn open_doc_paths_cmd(
+    app: AppHandle,
+    paths: Vec<String>,
+) -> Result<Vec<SystemOpenPathResult>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let path_bufs: Vec<PathBuf> = paths
+            .into_iter()
+            .map(|p| PathBuf::from(p.trim()))
+            .filter(|p| !p.as_os_str().is_empty())
+            .collect();
+        if path_bufs.is_empty() {
+            return Ok(Vec::new());
+        }
+        open_paths_in_runtime(&app, &path_bufs)
+    })
+    .await
+    .map_err(|e| format!("打开外部路径失败: {e}"))?
 }
 
 /// 读取外部文档引用的本地图片（原生二进制帧：`[mime_len_u8, mime_utf8..., raw_bytes...]`）
@@ -3404,8 +3420,13 @@ async fn git_clone_into_dir_cmd(
             cfg.git_auth_mode = auth.mode;
             cfg.git_username = auth.username;
             cfg.git_token = auth.token;
+            let pruned = prune_overlapping_roots_for_data_dirs(&mut cfg);
             save_app_config(&state.config_path, &cfg)?;
+            for removed in &pruned {
+                cleanup_removed_external_root(&app, removed);
+            }
         }
+        sync_external_watcher_from_config(&app, &state);
         if let Ok(mut w_guard) = watcher_state.0.lock() {
             *w_guard = start_watcher(app.clone(), target.clone(), state.tracker.clone()).ok();
         }
@@ -4332,6 +4353,7 @@ pub fn run() {
             unmount_doc_root_cmd,
             mount_doc_root_parent_cmd,
             take_pending_open_paths_cmd,
+            open_doc_paths_cmd,
             read_doc_asset_cmd,
             save_doc_asset_bytes_cmd,
             import_doc_asset_path_cmd,

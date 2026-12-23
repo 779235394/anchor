@@ -149,8 +149,11 @@ import {
   isSameDocRoot,
   makeExternalRootVirtualPath,
   parseVirtualDocPath,
+  resolveExternalDropIntent,
   toVirtualDocPath,
   type DocRootInfo,
+  type ExternalDropIntent,
+  type ExternalDropSection,
 } from '@/domain/docRoots';
 import { formatMarkdownDocument } from '@/domain/markdownFormat';
 import { parseMarkdownImageTarget, toggleMarkdownTaskItem } from '@/domain/markdown';
@@ -230,6 +233,16 @@ interface RootContextMenuState {
   x: number;
   y: number;
 }
+
+/** 左侧「锚点工作区」与「外部工作区」分区头及空白处右键/更多图标菜单状态 */
+interface SectionMenuState {
+  section: 'workspace' | 'external';
+  x: number;
+  y: number;
+}
+
+const DEFAULT_EXT_SECTION_HEIGHT = 220;
+const MIN_EXT_SECTION_HEIGHT = 110;
 
 interface MoveAssetsPromptState {
   docName: string;
@@ -630,16 +643,10 @@ export function KnowledgeView() {
   }, [autoFloatingLocked, patchViewState]);
 
   const [titleDraft, setTitleDraft] = useState('');
-  const [newMenuOpen, setNewMenuOpen] = useState(false);
-  const [openMenuOpen, setOpenMenuOpen] = useState(false);
-  const [importMenuOpen, setImportMenuOpen] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [editorPrefsOpen, setEditorPrefsOpen] = useState(false);
   const [statsPopoverOpen, setStatsPopoverOpen] = useState(false);
   const [skinPopoverOpen, setSkinPopoverOpen] = useState(false);
-  const newBtnRef = useRef<HTMLButtonElement | null>(null);
-  const openBtnRef = useRef<HTMLButtonElement | null>(null);
-  const importBtnRef = useRef<HTMLButtonElement | null>(null);
   const statsBtnRef = useRef<HTMLButtonElement | null>(null);
   const prefsBtnRef = useRef<HTMLButtonElement | null>(null);
   const moreBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -705,9 +712,17 @@ export function KnowledgeView() {
   const pendingAnchorRef = useRef<string | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [rootContextMenu, setRootContextMenu] = useState<RootContextMenuState | null>(null);
+  const [sectionMenu, setSectionMenu] = useState<SectionMenuState | null>(null);
+  const [templateMenuExpanded, setTemplateMenuExpanded] = useState(false);
   const [collapsedRoots, setCollapsedRoots] = useState<Record<string, boolean>>(
     () => readKnowledgeWorkspaceSession(`${storageMode}:${dataDir}`)?.collapsedRoots ?? {},
   );
+  const [externalSectionHeight, setExternalSectionHeight] = useState<number>(
+    () =>
+      readKnowledgeWorkspaceSession(`${storageMode}:${dataDir}`)?.externalSectionHeight ??
+      DEFAULT_EXT_SECTION_HEIGHT,
+  );
+  const [resizingExtSection, setResizingExtSection] = useState(false);
   /** 外部根中在本次会话内新建但尚无文档的空文件夹（仅本次会话可见，不落盘） */
   const [sessionEmptyDirs, setSessionEmptyDirs] = useState<Record<string, DocEntry>>({});
   const sessionEmptyDirsRef = useRef<Record<string, DocEntry>>(sessionEmptyDirs);
@@ -753,8 +768,8 @@ export function KnowledgeView() {
 
   const [pointerDrag, setPointerDrag] = useState<TreePointerDragState | null>(null);
   const [dropIntent, setDropIntent] = useState<TreeDropIntent | null>(null);
-  const [externalDropHover, setExternalDropHover] = useState(false);
-  const [externalDropDir, setExternalDropDir] = useState<string>('');
+  const [externalDropIntent, setExternalDropIntent] = useState<ExternalDropIntent | null>(null);
+  const [canvasDropHover, setCanvasDropHover] = useState(false);
   const [imageDataMap, setImageDataMap] = useState<Record<string, string>>({});
   const [exportingPdf, setExportingPdf] = useState(false);
 
@@ -772,6 +787,7 @@ export function KnowledgeView() {
   const autoExpandTargetRef = useRef<string | null>(null);
   const treeAsideRef = useRef<HTMLElement | null>(null);
   const treeScrollRef = useRef<HTMLDivElement | null>(null);
+  const mainCanvasRef = useRef<HTMLDivElement | null>(null);
   const treeSearchInputRef = useRef<HTMLInputElement | null>(null);
   const lastTreeAnchorPathRef = useRef<string | null>(null);
   const multiPaneHostRef = useRef<HTMLDivElement | null>(null);
@@ -804,6 +820,8 @@ export function KnowledgeView() {
   const [rootContextMenuPos, setRootContextMenuPos] = useState<{ top: number; left: number } | null>(
     null,
   );
+  const sectionMenuRef = useRef<HTMLDivElement | null>(null);
+  const [sectionMenuPos, setSectionMenuPos] = useState<{ top: number; left: number } | null>(null);
   const editorControlRef = useRef<DocMarkdownEditorHandle | null>(null);
 
   useDialogA11y(!!assetNotice, () => setAssetNotice(null));
@@ -844,7 +862,7 @@ export function KnowledgeView() {
       top = flippedTop >= margin ? flippedTop : Math.max(margin, vh - menuH - margin);
     }
     setContextMenuPos({ top, left });
-  }, [contextMenu]);
+  }, [contextMenu, templateMenuExpanded]);
 
   // 实测外部根右键菜单真实宽高并钳位至安全视口范围
   useLayoutEffect(() => {
@@ -869,7 +887,32 @@ export function KnowledgeView() {
       top = flippedTop >= margin ? flippedTop : Math.max(margin, vh - menuH - margin);
     }
     setRootContextMenuPos({ top, left });
-  }, [rootContextMenu]);
+  }, [rootContextMenu, templateMenuExpanded]);
+
+  // 实测工作区分区菜单真实宽高并钳位至安全视口范围
+  useLayoutEffect(() => {
+    if (!sectionMenu) {
+      setSectionMenuPos(null);
+      return;
+    }
+    const margin = 8;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const rect = sectionMenuRef.current?.getBoundingClientRect();
+    const menuW = rect?.width || 200;
+    const menuH = rect?.height || 220;
+
+    let left = sectionMenu.x;
+    if (left + menuW > vw - margin) {
+      left = Math.max(margin, vw - menuW - margin);
+    }
+    let top = sectionMenu.y;
+    if (top + menuH > vh - margin) {
+      const flippedTop = sectionMenu.y - menuH;
+      top = flippedTop >= margin ? flippedTop : Math.max(margin, vh - menuH - margin);
+    }
+    setSectionMenuPos({ top, left });
+  }, [sectionMenu, templateMenuExpanded]);
 
   contentRef.current = content;
   diskContentRef.current = diskContent;
@@ -1026,7 +1069,11 @@ export function KnowledgeView() {
         }
         setExpandedDirs(nextExpanded);
 
-        const validRootIds = new Set<string>(['__workspace__', ...roots.map((r) => r.id)]);
+        const validRootIds = new Set<string>([
+          '__workspace__',
+          '__external_section__',
+          ...roots.map((r) => r.id),
+        ]);
         const nextCollapsedRoots: Record<string, boolean> = {};
         if (savedSession.collapsedRoots) {
           for (const [rootKey, isCollapsed] of Object.entries(savedSession.collapsedRoots)) {
@@ -1036,6 +1083,9 @@ export function KnowledgeView() {
           }
         }
         setCollapsedRoots(nextCollapsedRoots);
+        setExternalSectionHeight(
+          savedSession.externalSectionHeight ?? DEFAULT_EXT_SECTION_HEIGHT,
+        );
 
         const restoredTabs = savedSession.openTabs.filter(canKeepDoc);
         const restoredPinned = savedSession.pinnedTabs.filter(canKeepDoc);
@@ -1149,12 +1199,13 @@ export function KnowledgeView() {
     };
   }, [refreshDocRoots, refreshTree, updateSessionEmptyDirs]);
 
-  // 实时按工作区持久化目录展开态、根节点折叠态、上次停留文档与多标签/对照会话
+  // 实时按工作区持久化目录展开态、根节点折叠态、外部工作区分屏高度与多标签/对照会话
   useEffect(() => {
     if (sessionHydratedKeyRef.current !== workspaceSessionKey) return;
     writeKnowledgeWorkspaceSession(workspaceSessionKey, {
       expandedDirs,
       collapsedRoots,
+      externalSectionHeight,
       lastActiveDocPath: activeDocPath,
       openTabs,
       pinnedTabs,
@@ -1164,6 +1215,7 @@ export function KnowledgeView() {
     workspaceSessionKey,
     expandedDirs,
     collapsedRoots,
+    externalSectionHeight,
     activeDocPath,
     openTabs,
     pinnedTabs,
@@ -2684,28 +2736,25 @@ export function KnowledgeView() {
 
   /** 统一关闭顶栏、侧栏及树右键全部弹出浮层 */
   const closeAllPopovers = useCallback(() => {
-    setNewMenuOpen(false);
-    setOpenMenuOpen(false);
-    setImportMenuOpen(false);
     setMoreMenuOpen(false);
     setEditorPrefsOpen(false);
     setStatsPopoverOpen(false);
     setSkinPopoverOpen(false);
     setContextMenu(null);
     setRootContextMenu(null);
+    setSectionMenu(null);
+    setTemplateMenuExpanded(false);
   }, []);
 
   const anyPopoverOpenRef = useRef(false);
   anyPopoverOpenRef.current = Boolean(
-    newMenuOpen ||
-      openMenuOpen ||
-      importMenuOpen ||
-      moreMenuOpen ||
+    moreMenuOpen ||
       editorPrefsOpen ||
       statsPopoverOpen ||
       skinPopoverOpen ||
       contextMenu ||
-      rootContextMenu,
+      rootContextMenu ||
+      sectionMenu,
   );
   const inlineEditRef = useRef<InlineTreeEditState | null>(null);
   inlineEditRef.current = inlineEdit;
@@ -2873,16 +2922,25 @@ export function KnowledgeView() {
     [moveAssetsRemember, updateConfig],
   );
 
-  /** 递归展开指定目录及其所有祖先文件夹，保证原位输入框或目标文档立即在树中可见（兼容外部根虚拟路径） */
+  /** 递归展开指定目录及其所有祖先文件夹，保证原位输入框或目标文档立即在树中可见（兼容外部根虚拟路径与双分区折叠态） */
   const expandAncestorDirs = useCallback((dirPath: string) => {
-    if (!dirPath) return;
+    if (!dirPath) {
+      setCollapsedRoots((prev) => {
+        if (!prev['__workspace__']) return prev;
+        const next = { ...prev };
+        delete next['__workspace__'];
+        return next;
+      });
+      return;
+    }
     const parsed = parseVirtualDocPath(dirPath);
     if (parsed.rootId) {
       const rid = parsed.rootId;
       setCollapsedRoots((prev) => {
-        if (!prev[rid]) return prev;
+        if (!prev[rid] && !prev['__external_section__']) return prev;
         const next = { ...prev };
         delete next[rid];
+        delete next['__external_section__'];
         return next;
       });
       if (!parsed.relPath) return;
@@ -2897,6 +2955,12 @@ export function KnowledgeView() {
       });
       return;
     }
+    setCollapsedRoots((prev) => {
+      if (!prev['__workspace__']) return prev;
+      const next = { ...prev };
+      delete next['__workspace__'];
+      return next;
+    });
     const parts = dirPath.split('/').filter(Boolean);
     if (parts.length === 0) return;
     setExpandedDirs((prev) => {
@@ -2987,6 +3051,7 @@ export function KnowledgeView() {
             if (fileName) {
               const vPath = toVirtualDocPath(res.root.id, fileName);
               await flushSave();
+              expandAncestorDirs(rootVirtual);
               setActiveDocPath(vPath);
               setFocusedTreePath(vPath);
             }
@@ -3093,6 +3158,7 @@ export function KnowledgeView() {
         });
 
         setSelectedTreePaths((prev) => prev.filter((p) => !belongsToRoot(p)));
+        setFocusedTreePath((prev) => (belongsToRoot(prev) ? null : prev));
         setNavHistoryState((prev) => {
           const kept = prev.stack.filter((p) => !belongsToRoot(p));
           if (kept.length === prev.stack.length) return prev;
@@ -3126,6 +3192,158 @@ export function KnowledgeView() {
       t,
       updateConfig,
       updateSessionEmptyDirs,
+    ],
+  );
+
+  /** 一键清空外部工作区挂载列表（仅从侧栏移除，绝不删除磁盘原文件） */
+  const handleUnmountAllDocRoots = useCallback(async () => {
+    const currentRoots = [...docRootsRef.current];
+    if (currentRoots.length === 0) return;
+    try {
+      await flushSave();
+      const curActive = activePathRef.current;
+      const activeRemoved = isExternalVirtualPath(curActive);
+      if (activeRemoved) {
+        if (saveTimerRef.current) {
+          clearTimeout(saveTimerRef.current);
+          saveTimerRef.current = null;
+        }
+        docDirtyRef.current = false;
+        editorControlRef.current?.discardPending();
+      }
+
+      const kv = useWorkbenchStore.getState().viewState.knowledge;
+      const nextOpenTabs = kv.openTabs.filter((p) => !isExternalVirtualPath(p));
+      const nextPinnedTabs = kv.pinnedTabs.filter((p) => !isExternalVirtualPath(p));
+      const nextSecondary = isExternalVirtualPath(kv.secondaryDocPath) ? null : kv.secondaryDocPath;
+      patchViewState('knowledge', {
+        openTabs: nextOpenTabs,
+        pinnedTabs: nextPinnedTabs,
+        secondaryDocPath: nextSecondary,
+      });
+
+      recentlyClosedTabsRef.current = recentlyClosedTabsRef.current.filter(
+        (p) => !isExternalVirtualPath(p),
+      );
+      const nextPinnedDocs = pinnedDocsRef.current.filter((p) => !isExternalVirtualPath(p));
+      if (nextPinnedDocs.length !== pinnedDocsRef.current.length) {
+        void updateConfig({ pinnedDocs: nextPinnedDocs });
+      }
+      setExpandedDirs((prev) => {
+        const next: Record<string, boolean> = {};
+        let changed = false;
+        for (const [k, v] of Object.entries(prev)) {
+          if (isExternalVirtualPath(k)) {
+            changed = true;
+          } else if (v) {
+            next[k] = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+      updateSessionEmptyDirs({});
+      setCollapsedRoots((prev) => {
+        const next: Record<string, boolean> = {};
+        if (prev['__workspace__']) next['__workspace__'] = true;
+        if (prev['__external_section__']) next['__external_section__'] = true;
+        return next;
+      });
+      setSelectedTreePaths((prev) => prev.filter((p) => !isExternalVirtualPath(p)));
+      setFocusedTreePath((prev) => (isExternalVirtualPath(prev) ? null : prev));
+      setNavHistoryState((prev) => {
+        const kept = prev.stack.filter((p) => !isExternalVirtualPath(p));
+        if (kept.length === prev.stack.length) return prev;
+        return {
+          stack: kept,
+          idx: kept.length === 0 ? -1 : Math.min(prev.idx, kept.length - 1),
+        };
+      });
+
+      for (const root of currentRoots) {
+        await storageApi.unmountDocRoot(root.id);
+      }
+      const roots = await refreshDocRoots();
+      const list = await refreshTree(roots);
+      if (activeRemoved) {
+        setActiveDocPath(nextOpenTabs[0] ?? pickFallbackFirstDoc(list));
+      }
+      pushToast(t.kbExternalClearedToast(currentRoots.length), 'info');
+    } catch (err) {
+      // 中途部分卸载失败时重拉最新挂载列表与目录树，保证前后端视图一致
+      void refreshDocRoots().then((roots) => refreshTree(roots));
+      pushToast(err instanceof Error ? err.message : String(err), 'err');
+    }
+  }, [
+    flushSave,
+    patchViewState,
+    pickFallbackFirstDoc,
+    pushToast,
+    refreshDocRoots,
+    refreshTree,
+    setActiveDocPath,
+    t,
+    updateConfig,
+    updateSessionEmptyDirs,
+  ]);
+
+  /** 将原生拖入外部工作区或主画布的本地路径直接原地挂载打开（绝不复制进锚点工作区） */
+  const handleMountDroppedExternalPaths = useCallback(
+    async (paths: string[]) => {
+      if (!isTauriRuntime() || paths.length === 0) return;
+      try {
+        await flushSave();
+        const results = await storageApi.openDocPaths(paths);
+        if (results.length === 0) return;
+
+        for (const item of results) {
+          if (item.rootId && item.absorbedFileRoots && item.absorbedFileRoots.length > 0) {
+            migrateAbsorbedDocRoots(item.absorbedFileRoots, item.rootId);
+          }
+        }
+
+        const roots = await refreshDocRoots();
+        await refreshTree(roots);
+
+        let lastDocPath: string | null = null;
+        let lastDirPath: string | null = null;
+        for (const item of results) {
+          if (item.kind === 'ignored') {
+            if (item.message) {
+              pushToast(item.message, 'info');
+            }
+            continue;
+          }
+          if (item.kind === 'workspaceDoc' && item.relPath) {
+            lastDocPath = item.relPath;
+          } else if (item.kind === 'externalDoc' && item.rootId && item.relPath) {
+            lastDocPath = toVirtualDocPath(item.rootId, item.relPath);
+          } else if (item.kind === 'workspaceDir') {
+            lastDirPath = item.relPath ?? '';
+          } else if (item.kind === 'externalFolder' && item.rootId) {
+            lastDirPath = toVirtualDocPath(item.rootId, item.relPath ?? '');
+          }
+        }
+
+        if (lastDocPath) {
+          setActiveDocPath(lastDocPath);
+          expandAncestorDirs(getParentRelPath(lastDocPath));
+          setFocusedTreePath(lastDocPath);
+        } else if (lastDirPath !== null) {
+          focusAndRevealDirPath(lastDirPath);
+        }
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : String(err), 'err');
+      }
+    },
+    [
+      expandAncestorDirs,
+      flushSave,
+      focusAndRevealDirPath,
+      migrateAbsorbedDocRoots,
+      pushToast,
+      refreshDocRoots,
+      refreshTree,
+      setActiveDocPath,
     ],
   );
 
@@ -3184,9 +3402,7 @@ export function KnowledgeView() {
       if (useWorkbenchStore.getState().viewState.knowledge.treeQuery.trim()) {
         setSearchQuery('');
       }
-      if (parentDir) {
-        expandAncestorDirs(parentDir);
-      }
+      expandAncestorDirs(parentDir);
       inlineSubmittingRef.current = false;
       setInlineEdit({
         mode: 'new-doc',
@@ -3211,9 +3427,7 @@ export function KnowledgeView() {
         if (useWorkbenchStore.getState().viewState.knowledge.treeQuery.trim()) {
           setSearchQuery('');
         }
-        if (parentDir) {
-          expandAncestorDirs(parentDir);
-        }
+        expandAncestorDirs(parentDir);
         const baseName = stripMdExtension(templateEntry.name);
         inlineSubmittingRef.current = false;
         setInlineEdit({
@@ -3239,9 +3453,7 @@ export function KnowledgeView() {
       if (useWorkbenchStore.getState().viewState.knowledge.treeQuery.trim()) {
         setSearchQuery('');
       }
-      if (parentDir) {
-        expandAncestorDirs(parentDir);
-      }
+      expandAncestorDirs(parentDir);
       inlineSubmittingRef.current = false;
       setInlineEdit({
         mode: 'new-folder',
@@ -3614,9 +3826,7 @@ export function KnowledgeView() {
       setSearchQuery('');
     }
     const parent = getParentRelPath(curPath);
-    if (parent) {
-      expandAncestorDirs(parent);
-    }
+    expandAncestorDirs(parent);
     setFocusedTreePath(curPath);
     setLocatedFlashPath(curPath);
     if (locatedFlashTimerRef.current) clearTimeout(locatedFlashTimerRef.current);
@@ -4317,6 +4527,7 @@ export function KnowledgeView() {
     try {
       const imported = await storageApi.importMdFiles(targetDir);
       if (imported.length > 0) {
+        expandAncestorDirs(targetDir);
         await flushSave();
         await refreshTree();
         const first = imported[0];
@@ -4402,7 +4613,7 @@ export function KnowledgeView() {
           pushToast(t.kbDropExternalEmpty, 'info');
           return;
         }
-        if (targetDir) expandAncestorDirs(targetDir);
+        expandAncestorDirs(targetDir);
         for (const folderRel of res.importedFolders) {
           expandAncestorDirs(folderRel);
         }
@@ -4435,52 +4646,92 @@ export function KnowledgeView() {
     ],
   );
 
-  const resolveExternalTargetDir = useCallback((clientPos?: NativeDropPoint): string => {
-    if (!clientPos || !treeScrollRef.current) return '';
-    const el = document.elementFromPoint(clientPos.x, clientPos.y) as HTMLElement | null;
-    const row = el?.closest('[data-doc-row-path]') as HTMLElement | null;
-    if (!row || !treeScrollRef.current.contains(row)) return '';
-    const rowPath = row.dataset.docRowPath || '';
-    const rowIsDir = row.dataset.docRowDir === '1';
-    if (!rowPath) return '';
-    return rowIsDir ? rowPath : getParentRelPath(rowPath);
-  }, []);
+  /** 按光标坐标解析左侧目录栏原生拖放的分区归属与执行意图（外部挂载 或 指定目录导入） */
+  const resolveSidebarDropIntent = useCallback(
+    (clientPos?: NativeDropPoint): ExternalDropIntent | null => {
+      if (!clientPos || !treeScrollRef.current) return null;
+      const el = document.elementFromPoint(clientPos.x, clientPos.y) as HTMLElement | null;
+      if (!el || !treeScrollRef.current.contains(el)) return null;
+      const sectionEl = el.closest('[data-kb-drop-section]') as HTMLElement | null;
+      const rawSection = sectionEl?.dataset.kbDropSection;
+      let section: ExternalDropSection | null = null;
+      if (rawSection === 'workspace' || rawSection === 'external') {
+        section = rawSection;
+      }
+      if (!section) return null;
+      const row = el.closest('[data-doc-row-path]') as HTMLElement | null;
+      const validRow = row && treeScrollRef.current.contains(row) ? row : null;
+      return resolveExternalDropIntent({
+        section,
+        rowPath: validRow?.dataset.docRowPath ?? null,
+        rowIsDir: validRow?.dataset.docRowDir === '1',
+        roots: docRootsRef.current,
+      });
+    },
+    [],
+  );
 
   const handleDropExternalPathsRef = useRef(handleDropExternalPaths);
   handleDropExternalPathsRef.current = handleDropExternalPaths;
+  const handleMountDroppedExternalPathsRef = useRef(handleMountDroppedExternalPaths);
+  handleMountDroppedExternalPathsRef.current = handleMountDroppedExternalPaths;
 
-  // Register Tauri native OS file/folder drag-drop on the left knowledge tree
+  // 注册左侧目录栏原生文件拖放区（严禁作为全局兜底，防止拖到编辑画布时静默复制到工作区）
   useEffect(() => {
     if (focusMode || !isTauriRuntime()) return;
     return registerNativeDropZone({
       getElement: () => treeAsideRef.current,
       priority: 3,
+      allowFallback: false,
       onHoverChange: (hovering, clientPos) => {
         if (!hovering) {
-          setExternalDropHover(false);
-          setExternalDropDir('');
+          setExternalDropIntent(null);
           return;
         }
-        setExternalDropHover(true);
-        setExternalDropDir(resolveExternalTargetDir(clientPos));
+        setExternalDropIntent(resolveSidebarDropIntent(clientPos));
       },
       onDropPaths: (paths, clientPos) => {
-        const targetDir = resolveExternalTargetDir(clientPos);
-        setExternalDropHover(false);
-        setExternalDropDir('');
-        void handleDropExternalPathsRef.current(paths, targetDir);
+        const intent = resolveSidebarDropIntent(clientPos);
+        setExternalDropIntent(null);
+        if (!intent) return;
+        if (intent.kind === 'mount') {
+          void handleMountDroppedExternalPathsRef.current(paths);
+          return;
+        }
+        void handleDropExternalPathsRef.current(paths, intent.targetDir);
       },
     });
-  }, [focusMode, resolveExternalTargetDir]);
+  }, [focusMode, resolveSidebarDropIntent]);
+
+  // 注册右侧主画布原生拖放区：拖入非图片文件或文件夹一律快捷挂载到外部工作区（绝不复制进锚点工作区）
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    return registerNativeDropZone({
+      getElement: () => mainCanvasRef.current,
+      priority: 2,
+      allowFallback: false,
+      onHoverChange: (hovering) => {
+        setCanvasDropHover(hovering);
+      },
+      onDropPaths: (paths) => {
+        setCanvasDropHover(false);
+        void handleMountDroppedExternalPathsRef.current(paths);
+      },
+    });
+  }, []);
 
   // Browser preview fallback for dragging external .md files onto the sidebar
   const handleBrowserExternalDrop = async (e: React.DragEvent<HTMLElement>) => {
     if (isTauriRuntime()) return;
     if (!e.dataTransfer?.files || e.dataTransfer.files.length === 0) return;
     e.preventDefault();
-    const targetDir = resolveExternalTargetDir({ x: e.clientX, y: e.clientY });
-    setExternalDropHover(false);
-    setExternalDropDir('');
+    const intent = resolveSidebarDropIntent({ x: e.clientX, y: e.clientY });
+    setExternalDropIntent(null);
+    if (!intent || intent.kind !== 'import') {
+      pushToast(t.kbEmptyDesc, 'info');
+      return;
+    }
+    const targetDir = intent.targetDir;
 
     const mdFiles = Array.from(e.dataTransfer.files).filter((f) =>
       /\.(md|markdown)$/i.test(f.name),
@@ -4571,6 +4822,7 @@ export function KnowledgeView() {
 
       const rowEl = el.closest('[data-doc-row-path]') as HTMLElement | null;
       if (rowEl && container.contains(rowEl)) {
+        if (rowEl.dataset.docRootUnavailable === '1') return null;
         const targetRelPath = rowEl.dataset.docRowPath || '';
         const targetIsDir = rowEl.dataset.docRowDir === '1';
         if (!targetRelPath || targetRelPath === entry.relPath) return null;
@@ -4628,7 +4880,11 @@ export function KnowledgeView() {
         return null;
       }
 
-      if (!srcIsExternal && container.contains(el) && getParentRelPath(entry.relPath) !== '') {
+      if (
+        !srcIsExternal &&
+        Boolean(el.closest('[data-kb-drop-section="workspace"]')) &&
+        getParentRelPath(entry.relPath) !== ''
+      ) {
         return { kind: 'inside', dirRelPath: '' };
       }
       return null;
@@ -4761,6 +5017,52 @@ export function KnowledgeView() {
     void updateConfig({ docsSidebarWidth: next });
   };
 
+  /** 拖拽锚点工作区与外部工作区之间的水平分隔条调整上下分区高度 */
+  const startExtSectionResize = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const startY = e.clientY;
+    const hostHeight = treeScrollRef.current?.getBoundingClientRect().height || 560;
+    const maxHeight = Math.max(150, Math.floor(hostHeight * 0.65));
+    // 从外部工作区当前实际渲染高度起步，避免跨屏缩放受 maxHeight 限制后拖拽出现初始死区
+    const extEl = e.currentTarget.nextElementSibling as HTMLElement | null;
+    const measuredHeight = extEl ? Math.round(extEl.getBoundingClientRect().height) : 0;
+    let startHeight = externalSectionHeight;
+    if (measuredHeight > 0) {
+      startHeight = measuredHeight;
+    }
+    startHeight = Math.min(maxHeight, Math.max(MIN_EXT_SECTION_HEIGHT, startHeight));
+    setResizingExtSection(true);
+    document.body.style.userSelect = 'none';
+    document.body.style.cursor = 'row-resize';
+
+    const onMove = (ev: PointerEvent) => {
+      const next = Math.min(
+        maxHeight,
+        Math.max(MIN_EXT_SECTION_HEIGHT, Math.round(startHeight + (startY - ev.clientY))),
+      );
+      setExternalSectionHeight(next);
+    };
+
+    const onEnd = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onEnd);
+      window.removeEventListener('pointercancel', onEnd);
+      document.body.style.userSelect = '';
+      document.body.style.cursor = '';
+      setResizingExtSection(false);
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onEnd);
+    window.addEventListener('pointercancel', onEnd);
+  };
+
+  /** 双击水平分隔条恢复外部工作区默认高度 */
+  const resetExtSectionHeight = () => {
+    setExternalSectionHeight(DEFAULT_EXT_SECTION_HEIGHT);
+  };
+
   const handleToggleViewerTask = (taskIndex: number) => {
     if (!activeDocPath) return;
     // 预览左栏处于可视化编辑态时先刷出防抖未落内存的最新改动，避免勾选右栏复选框冲掉刚输入的文字
@@ -4877,24 +5179,26 @@ export function KnowledgeView() {
   const visibleFlatNodes = useMemo(() => {
     const forceExpand = searchQuery.trim().length > 0;
     const out: DocTreeNode[] = [];
-    if (forceExpand || docRoots.length === 0 || !collapsedRoots['__workspace__']) {
+    if (forceExpand || !collapsedRoots['__workspace__']) {
       out.push(...flattenVisibleTreeNodes(treeNodes, expandedDirs, forceExpand));
     }
-    for (const ext of externalRootTrees) {
-      if (!ext.root.available) continue;
-      if (ext.root.kind === 'file') {
-        const fileEntry = forceExpand ? ext.singleFileMatched : ext.singleFileEntry;
-        if (fileEntry) {
-          out.push({ entry: fileEntry, children: [] });
+    if (forceExpand || !collapsedRoots['__external_section__']) {
+      for (const ext of externalRootTrees) {
+        if (!ext.root.available) continue;
+        if (ext.root.kind === 'file') {
+          const fileEntry = forceExpand ? ext.singleFileMatched : ext.singleFileEntry;
+          if (fileEntry) {
+            out.push({ entry: fileEntry, children: [] });
+          }
+          continue;
         }
-        continue;
-      }
-      if (forceExpand || !collapsedRoots[ext.root.id]) {
-        out.push(...flattenVisibleTreeNodes(ext.nodes, expandedDirs, forceExpand));
+        if (forceExpand || !collapsedRoots[ext.root.id]) {
+          out.push(...flattenVisibleTreeNodes(ext.nodes, expandedDirs, forceExpand));
+        }
       }
     }
     return out;
-  }, [collapsedRoots, docRoots.length, expandedDirs, externalRootTrees, searchQuery, treeNodes]);
+  }, [collapsedRoots, expandedDirs, externalRootTrees, searchQuery, treeNodes]);
 
   /** 合并主动查找条与全文检索静默高亮的统一查询对象 */
   const effectiveFindQuery = useMemo(() => {
@@ -5662,15 +5966,25 @@ export function KnowledgeView() {
     switchDocDisplayMode,
   ]);
 
-  // 响应 Cmd/Ctrl+N 语义新建事件，对齐 Typora 多根新建归属在目录树对应层级原位新建空白文档
+  // 响应 Cmd/Ctrl+N 语义新建事件：单文件外部根或不可用外部根焦点下直接提示，绝不悄悄回落到锚点工作区
   useEffect(() => {
     const onNewItem = () => {
+      // 与 resolveDefaultCreateTargetDir 保持一致：优先判定当前激活文档，无激活文档时再看树焦点
+      const currentTarget = activePathRef.current ?? focusedTreePath;
+      const targetRootId = getDocRootId(currentTarget);
+      if (targetRootId) {
+        const root = docRootsRef.current.find((r) => r.id === targetRootId);
+        if (!root || !root.available || root.kind !== 'folder') {
+          pushToast(t.kbNewDocSingleFileBlocked, 'info');
+          return;
+        }
+      }
       const parent = resolveDefaultCreateTargetDir();
       startInlineNewDoc(parent, 'blank');
     };
     window.addEventListener('anchor:new-item', onNewItem);
     return () => window.removeEventListener('anchor:new-item', onNewItem);
-  }, [resolveDefaultCreateTargetDir, startInlineNewDoc]);
+  }, [focusedTreePath, pushToast, resolveDefaultCreateTargetDir, startInlineNewDoc, t.kbNewDocSingleFileBlocked]);
 
   /** 左侧目录树纯键盘无障碍导航（↑/↓ 移动、→ 展开/进入、← 收起/回父级、Enter 打开、F2 原位重命名） */
   const handleTreeKeyDown = useCallback(
@@ -5927,7 +6241,9 @@ export function KnowledgeView() {
       const isInternalFolderDrop =
         entry.isDir && dropIntent?.kind === 'inside' && dropIntent.dirRelPath === entry.relPath;
       const isExternalFolderDrop =
-        entry.isDir && externalDropHover && externalDropDir === entry.relPath;
+        entry.isDir &&
+        externalDropIntent?.kind === 'import' &&
+        externalDropIntent.targetDir === entry.relPath;
       const isDropTarget = isInternalFolderDrop || isExternalFolderDrop;
       const showInsertBefore =
         dropIntent?.kind === 'before' && dropIntent.targetRelPath === entry.relPath;
@@ -6745,15 +7061,13 @@ export function KnowledgeView() {
               if (isTauriRuntime()) return;
               if (e.dataTransfer?.types.includes('Files')) {
                 e.preventDefault();
-                setExternalDropHover(true);
-                setExternalDropDir(resolveExternalTargetDir({ x: e.clientX, y: e.clientY }));
+                setExternalDropIntent(resolveSidebarDropIntent({ x: e.clientX, y: e.clientY }));
               }
             }}
             onDragLeave={(e) => {
               if (isTauriRuntime()) return;
               if (!treeAsideRef.current?.contains(e.relatedTarget as Node | null)) {
-                setExternalDropHover(false);
-                setExternalDropDir('');
+                setExternalDropIntent(null);
               }
             }}
             onDrop={(e) => {
@@ -6765,14 +7079,9 @@ export function KnowledgeView() {
             style={{
               width: `${sidebarWidth}px`,
               borderRight: '0.5px solid var(--hairline-soft)',
-              outline:
-                externalDropHover && externalDropDir === ''
-                  ? '2px dashed var(--accent)'
-                  : 'none',
-              outlineOffset: '-2px',
             }}
           >
-            {/* Tree Header */}
+            {/* Tree Header（精简顶栏：去掉顶部 4 个操作按钮，统一通过左侧分区右键与更多图标操作） */}
             <div
               className="px-3 pb-2.5 space-y-2 shrink-0"
               style={{ borderBottom: '1px solid var(--hairline-soft)' }}
@@ -6826,228 +7135,6 @@ export function KnowledgeView() {
                 </div>
               </div>
 
-            {/* Explicit Labeled Quick Action Bar */}
-            <div className={`grid gap-1.5 relative ${isTauriRuntime() ? 'grid-cols-4' : 'grid-cols-3'}`}>
-              <button
-                ref={newBtnRef}
-                data-kb-popover-trigger="1"
-                type="button"
-                title={t.kbNewDoc}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  const next = !newMenuOpen;
-                  closeAllPopovers();
-                  setNewMenuOpen(next);
-                }}
-                className="h-7 px-1.5 rounded-[8px] inline-flex items-center justify-center gap-1 text-[11.5px] font-medium ap-ease"
-                style={{
-                  background: 'var(--accent-soft)',
-                  color: 'var(--accent)',
-                }}
-              >
-                <FilePlus className="w-3.5 h-3.5 shrink-0" />
-                <span className="truncate">{t.kbNewDocShort}</span>
-              </button>
-
-              <button
-                type="button"
-                title={t.kbNewFolder}
-                onClick={() => {
-                  closeAllPopovers();
-                  startInlineNewFolder(resolveDefaultCreateTargetDir());
-                }}
-                className="h-7 px-1.5 rounded-[8px] inline-flex items-center justify-center gap-1 text-[11.5px] font-medium hover:bg-[var(--bg-subtle-hover)] ap-ease"
-                style={{
-                  background: 'var(--bg-subtle)',
-                  color: 'var(--text-2)',
-                }}
-              >
-                <FolderPlus className="w-3.5 h-3.5 shrink-0" />
-                <span className="truncate">{t.kbNewFolderShort}</span>
-              </button>
-
-              {isTauriRuntime() && (
-                <button
-                  ref={openBtnRef}
-                  data-kb-popover-trigger="1"
-                  type="button"
-                  title={t.kbOpenFolder}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    const next = !openMenuOpen;
-                    closeAllPopovers();
-                    setOpenMenuOpen(next);
-                  }}
-                  className="h-7 px-1.5 rounded-[8px] inline-flex items-center justify-center gap-1 text-[11.5px] font-medium hover:bg-[var(--bg-subtle-hover)] ap-ease"
-                  style={{
-                    background: openMenuOpen ? 'var(--accent-soft)' : 'var(--bg-subtle)',
-                    color: openMenuOpen ? 'var(--accent)' : 'var(--text-2)',
-                  }}
-                >
-                  <FolderOpen className="w-3.5 h-3.5 shrink-0" />
-                  <span className="truncate">{t.kbOpenShort}</span>
-                </button>
-              )}
-
-              <button
-                ref={importBtnRef}
-                data-kb-popover-trigger="1"
-                type="button"
-                title={t.kbImportMd}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  const next = !importMenuOpen;
-                  closeAllPopovers();
-                  setImportMenuOpen(next);
-                }}
-                className="h-7 px-1.5 rounded-[8px] inline-flex items-center justify-center gap-1 text-[11.5px] font-medium hover:bg-[var(--bg-subtle-hover)] ap-ease"
-                style={{
-                  background: 'var(--bg-subtle)',
-                  color: 'var(--text-2)',
-                }}
-              >
-                <Upload className="w-3.5 h-3.5 shrink-0" />
-                <span className="truncate">{t.kbImportShort}</span>
-              </button>
-
-              <HeaderAnchoredPortal
-                open={openMenuOpen}
-                anchorRef={openBtnRef}
-                width={204}
-                align="left"
-                className="w-[204px] py-1 rounded-[10px] ap-glass-float"
-              >
-                <button
-                  type="button"
-                  onClick={() => {
-                    setOpenMenuOpen(false);
-                    void handleOpenDocRoot('folder');
-                  }}
-                  className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-subtle)] flex items-center justify-between gap-2"
-                >
-                  <span className="inline-flex items-center gap-2 min-w-0">
-                    <FolderOpen className="w-3.5 h-3.5 opacity-70 shrink-0" />
-                    <span className="truncate">{t.kbOpenFolder}</span>
-                  </span>
-                  <kbd className="text-[10.5px] font-mono shrink-0" style={{ color: 'var(--text-4)' }}>
-                    {formatShortcutLabel('Mod+Shift+O')}
-                  </kbd>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setOpenMenuOpen(false);
-                    void handleOpenDocRoot('file');
-                  }}
-                  className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-subtle)] flex items-center justify-between gap-2"
-                >
-                  <span className="inline-flex items-center gap-2 min-w-0">
-                    <FileText className="w-3.5 h-3.5 opacity-70 shrink-0" />
-                    <span className="truncate">{t.kbOpenFile}</span>
-                  </span>
-                  <kbd className="text-[10.5px] font-mono shrink-0" style={{ color: 'var(--text-4)' }}>
-                    {formatShortcutLabel('Mod+O')}
-                  </kbd>
-                </button>
-              </HeaderAnchoredPortal>
-
-              <HeaderAnchoredPortal
-                open={importMenuOpen}
-                anchorRef={importBtnRef}
-                width={164}
-                align="right"
-                className="w-40 py-1 rounded-[10px] ap-glass-float"
-              >
-                <button
-                  type="button"
-                  onClick={() => {
-                    setImportMenuOpen(false);
-                    void handleImportMd(resolveDefaultCreateTargetDir());
-                  }}
-                  className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-subtle)] flex items-center gap-2"
-                >
-                  <Upload className="w-3.5 h-3.5 opacity-70" />
-                  {t.kbImportMd}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setImportMenuOpen(false);
-                    void handleImportFolder(resolveDefaultCreateTargetDir());
-                  }}
-                  className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-subtle)] flex items-center gap-2"
-                >
-                  <FolderOpen className="w-3.5 h-3.5 opacity-70" />
-                  {t.kbImportFolder}
-                </button>
-              </HeaderAnchoredPortal>
-
-              <HeaderAnchoredPortal
-                open={newMenuOpen}
-                anchorRef={newBtnRef}
-                width={196}
-                align="left"
-                className="w-[196px] py-1 rounded-[10px] ap-glass-float max-h-[340px] overflow-y-auto"
-              >
-                {(
-                  [
-                    ['blank', t.kbTplBlank],
-                    ['daily', t.kbTplDaily],
-                    ['meeting', t.kbTplMeeting],
-                    ['tech', t.kbTplTech],
-                    ['troubleshoot', t.kbTplTroubleshoot],
-                    ['reading', t.kbTplReading],
-                  ] as Array<[DocTemplateKind, string]>
-                ).map(([kind, label]) => (
-                  <button
-                    key={kind}
-                    type="button"
-                    onClick={() => {
-                      setNewMenuOpen(false);
-                      startInlineNewDoc(resolveDefaultCreateTargetDir(), kind);
-                    }}
-                    className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-subtle)] flex items-center gap-2"
-                    style={{ color: 'var(--text-1)' }}
-                  >
-                    <FileText className="w-3.5 h-3.5 opacity-70 shrink-0" />
-                    <span className="truncate">{label}</span>
-                  </button>
-                ))}
-                {customTemplateEntries.length > 0 && (
-                  <>
-                    <div
-                      className="my-1"
-                      style={{ borderTop: '1px solid var(--hairline-soft)' }}
-                    />
-                    <div
-                      className="px-3 pt-1 pb-0.5 text-[11px] font-semibold"
-                      style={{ color: 'var(--text-4)' }}
-                    >
-                      {zh ? '自定义模板 (_templates)' : 'Custom (_templates)'}
-                    </div>
-                    {customTemplateEntries.map((tplEntry) => (
-                      <button
-                        key={tplEntry.relPath}
-                        type="button"
-                        onClick={() => {
-                          setNewMenuOpen(false);
-                          void startInlineNewDocFromCustomTemplate(
-                            resolveDefaultCreateTargetDir(),
-                            tplEntry,
-                          );
-                        }}
-                        className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-subtle)] flex items-center gap-2"
-                        style={{ color: 'var(--text-1)' }}
-                      >
-                        <FileText className="w-3.5 h-3.5 opacity-70 shrink-0" style={{ color: 'var(--accent)' }} />
-                        <span className="truncate">{stripMdExtension(tplEntry.name)}</span>
-                      </button>
-                    ))}
-                  </>
-                )}
-              </HeaderAnchoredPortal>
-            </div>
-
             <div className="relative">
               <Search
                 className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
@@ -7081,92 +7168,15 @@ export function KnowledgeView() {
             </div>
           </div>
 
-          {/* Scrollable Directory Tree + Full-Text Search Results */}
+          {/* 上下独立双分区目录树（锚点工作区 + 外部工作区）与全文检索视图 */}
           <div
             ref={treeScrollRef}
             role="tree"
             aria-label={t.kbTitle}
             tabIndex={0}
             onKeyDown={handleTreeKeyDown}
-            className="flex-1 min-h-0 overflow-y-auto px-2 py-2 space-y-3 outline-none"
+            className="flex-1 min-h-0 flex flex-col overflow-hidden outline-none"
           >
-            {externalDropHover && (
-              <div
-                className="px-2.5 py-2 rounded-[8px] text-[11.5px] font-medium text-center pointer-events-none"
-                style={{
-                  border: '1.5px dashed var(--accent)',
-                  background: 'var(--accent-soft)',
-                  color: 'var(--accent)',
-                }}
-              >
-                {t.kbDropExternalInto(
-                  externalDropDir ? formatDisplayRelPath(externalDropDir) : t.kbRootDir,
-                )}
-              </div>
-            )}
-
-            {pinnedEntries.length > 0 && !searchQuery.trim() && (
-              <div>
-                <div
-                  className="px-2 pb-1 text-[12px] font-semibold"
-                  style={{ color: 'var(--text-4)' }}
-                >
-                  {t.kbPinned}
-                </div>
-                <div className="space-y-0.5">
-                  {pinnedEntries.map((entry) => {
-                    const selected = activeDocPath === entry.relPath;
-                    const pinTitle = stripDocExtension(entry.name);
-                    return (
-                      <button
-                        key={`pin:${entry.relPath}`}
-                        type="button"
-                        title={formatDisplayRelPath(entry.relPath)}
-                        onClick={(e) => {
-                          if (e.altKey && activeDocPath) {
-                            patchViewState('knowledge', { secondaryDocPath: entry.relPath });
-                          } else {
-                            void selectDoc(entry.relPath);
-                          }
-                        }}
-                        className="w-full flex items-center gap-2 px-2 py-1.5 rounded-[7px] text-left ap-ease"
-                        style={{
-                          background: selected ? 'var(--accent-soft)' : 'transparent',
-                          color: selected ? 'var(--accent)' : 'var(--text-1)',
-                        }}
-                      >
-                        <Star
-                          className="w-3.5 h-3.5 shrink-0 fill-current"
-                          style={{ color: 'var(--status-orange)' }}
-                        />
-                        <span className="truncate text-[13.5px] font-medium">{pinTitle}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-
-            {/* Drop-to-root target when dragging a nested item inside workspace */}
-            {pointerDrag &&
-              !isExternalVirtualPath(pointerDrag.srcRelPath) &&
-              getParentRelPath(pointerDrag.srcRelPath) !== '' && (
-              <div
-                data-doc-root-drop="1"
-                className="px-2.5 py-1.5 rounded-[7px] text-[11.5px] text-center select-none"
-                style={{
-                  border: '1.5px dashed var(--accent)',
-                  background:
-                    dropIntent?.kind === 'inside' && dropIntent.dirRelPath === ''
-                      ? 'var(--accent-soft)'
-                      : 'var(--bg-subtle)',
-                  color: 'var(--accent)',
-                }}
-              >
-                {t.kbDropToRoot}
-              </div>
-            )}
-
             {(() => {
               const isSearching = searchQuery.trim().length > 0;
               const isCreatingAtRoot =
@@ -7191,8 +7201,8 @@ export function KnowledgeView() {
                 const hasAnyFilenameMatches =
                   treeNodes.length > 0 || matchedExternalGroups.length > 0;
                 return (
-                  <div className="space-y-3.5 pb-6">
-                    {/* 上半区：文件名匹配目录树（含工作区与全部已挂载外部根） */}
+                  <div className="flex-1 min-h-0 overflow-y-auto px-2 py-2 space-y-3.5 pb-6">
+                    {/* 上半区：文件名匹配目录树（含锚点工作区与全部已挂载外部根） */}
                     <div className="space-y-1">
                       <div
                         className="px-2 text-[12px] font-semibold"
@@ -7204,14 +7214,12 @@ export function KnowledgeView() {
                         <div className="space-y-2">
                           {treeNodes.length > 0 && (
                             <div className="space-y-0.5">
-                              {docRoots.length > 0 && (
-                                <div
-                                  className="px-2 py-0.5 text-[11px] font-medium truncate"
-                                  style={{ color: 'var(--text-4)' }}
-                                >
-                                  {t.kbWorkspaceRootLabel}
-                                </div>
-                              )}
+                              <div
+                                className="px-2 py-0.5 text-[11px] font-medium truncate"
+                                style={{ color: 'var(--text-4)' }}
+                              >
+                                {t.kbWorkspaceRootLabel}
+                              </div>
                               {renderTreeNodes(treeNodes, 0)}
                             </div>
                           )}
@@ -7345,56 +7353,116 @@ export function KnowledgeView() {
                 );
               }
 
-              if (treeNodes.length === 0 && docRoots.length === 0 && !isCreatingAtRoot) {
-                return (
-                  <div className="py-8 px-3 text-center space-y-2.5">
-                    <p className="text-[12px]" style={{ color: 'var(--text-3)' }}>
-                      {t.kbEmptyTitle}
-                    </p>
-                    <div className="flex flex-col items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => startInlineNewDoc('', 'blank')}
-                        className="ap-btn ap-btn-primary ap-btn-sm"
-                      >
-                        <FilePlus className="w-3.5 h-3.5" />
-                        {t.kbNewDoc}
-                      </button>
-                      {isTauriRuntime() && (
-                        <button
-                          type="button"
-                          onClick={() => void handleOpenDocRoot('folder')}
-                          className="ap-btn ap-btn-sm"
-                        >
-                          <FolderOpen className="w-3.5 h-3.5" />
-                          {t.kbOpenExistingFolder}
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                );
-              }
-
-              // 未挂载外部根时保持原工作区树零外观变动
-              if (docRoots.length === 0) {
-                return (
-                  <div className="space-y-0.5 pb-6">
-                    {isCreatingAtRoot && renderInlineTreeRow(0)}
-                    {renderTreeNodes(treeNodes, 0)}
-                  </div>
-                );
-              }
-
-              // 已挂载外部根：工作区知识库固定首位，其余外部文件夹与单文件根按挂载顺序并列呈现
+              // 固定上下独立双分区：「锚点工作区」（上，自有知识库）与「外部工作区」（下，外部打开、绝不同步远端）
               const wsExpanded = !collapsedRoots['__workspace__'] || isCreatingAtRoot;
+              const isCreatingInsideExternal =
+                Boolean(inlineEdit) &&
+                (inlineEdit?.mode === 'new-doc' || inlineEdit?.mode === 'new-folder') &&
+                isExternalVirtualPath(inlineEdit?.parentDir);
+              const extSectionExpanded =
+                !collapsedRoots['__external_section__'] || isCreatingInsideExternal;
+              const hasExternalRoots = docRoots.length > 0;
+              const showExtResizableSplit = extSectionExpanded && hasExternalRoots;
+
+              const isWorkspaceImportDrop =
+                externalDropIntent?.kind === 'import' &&
+                !isExternalVirtualPath(externalDropIntent.targetDir);
               const isWsRootDrop =
                 (dropIntent?.kind === 'inside' && dropIntent.dirRelPath === '') ||
-                (externalDropHover && externalDropDir === '');
+                (isWorkspaceImportDrop && externalDropIntent.targetDir === '');
+              const isExternalMountDrop = externalDropIntent?.kind === 'mount';
+              const isExternalDirImportDrop =
+                externalDropIntent?.kind === 'import' &&
+                isExternalVirtualPath(externalDropIntent.targetDir);
+
+              let workspaceSectionClass = 'flex flex-col overflow-hidden shrink-0';
+              if (wsExpanded) {
+                workspaceSectionClass = 'flex-1 min-h-0 flex flex-col overflow-hidden';
+              }
+
+              let externalSectionClass = 'flex flex-col overflow-hidden shrink-0';
+              let externalSectionStyle: React.CSSProperties | undefined;
+              if (extSectionExpanded && hasExternalRoots) {
+                if (!wsExpanded) {
+                  externalSectionClass = 'flex-1 min-h-0 flex flex-col overflow-hidden';
+                } else {
+                  externalSectionStyle = {
+                    height: `${externalSectionHeight}px`,
+                    maxHeight: '65%',
+                  };
+                }
+              }
+
+              const openSectionMenuAt = (
+                section: 'workspace' | 'external',
+                x: number,
+                y: number,
+              ) => {
+                closeAllPopovers();
+                setTemplateMenuExpanded(false);
+                setSectionMenu({ section, x, y });
+              };
 
               return (
-                <div className="space-y-2 pb-6">
-                  {/* 固定首位：工作区知识库根 */}
-                  <div className="space-y-0.5">
+                <>
+                  {/* 收藏置顶区（紧凑常驻于双分区上方） */}
+                  {pinnedEntries.length > 0 && (
+                    <div
+                      className="shrink-0 px-2 pt-2 pb-1.5 max-h-[140px] overflow-y-auto"
+                      style={{ borderBottom: '1px solid var(--hairline-soft)' }}
+                    >
+                      <div
+                        className="px-2 pb-1 text-[11.5px] font-semibold"
+                        style={{ color: 'var(--text-4)' }}
+                      >
+                        {t.kbPinned}
+                      </div>
+                      <div className="space-y-0.5">
+                        {pinnedEntries.map((entry) => {
+                          const selected = activeDocPath === entry.relPath;
+                          const pinTitle = stripDocExtension(entry.name);
+                          return (
+                            <button
+                              key={`pin:${entry.relPath}`}
+                              type="button"
+                              title={formatDisplayRelPath(entry.relPath)}
+                              onClick={(e) => {
+                                if (e.altKey && activeDocPath) {
+                                  patchViewState('knowledge', { secondaryDocPath: entry.relPath });
+                                } else {
+                                  void selectDoc(entry.relPath);
+                                }
+                              }}
+                              className="w-full flex items-center gap-2 px-2 py-1.5 rounded-[7px] text-left ap-ease"
+                              style={{
+                                background: selected ? 'var(--accent-soft)' : 'transparent',
+                                color: selected ? 'var(--accent)' : 'var(--text-1)',
+                              }}
+                            >
+                              <Star
+                                className="w-3.5 h-3.5 shrink-0 fill-current"
+                                style={{ color: 'var(--status-orange)' }}
+                              />
+                              <span className="truncate text-[13px] font-medium">{pinTitle}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* 上半独立分区：锚点工作区 */}
+                  <section
+                    data-kb-drop-section="workspace"
+                    className={workspaceSectionClass}
+                    style={{
+                      outline:
+                        isWorkspaceImportDrop && externalDropIntent.targetDir === ''
+                          ? '1.5px dashed var(--accent)'
+                          : 'none',
+                      outlineOffset: '-2px',
+                    }}
+                  >
                     <div
                       data-doc-root-drop="1"
                       onClick={() =>
@@ -7403,10 +7471,14 @@ export function KnowledgeView() {
                           __workspace__: !prev['__workspace__'],
                         }))
                       }
-                      className="group flex items-center gap-1.5 px-1.5 py-[6px] rounded-[8px] cursor-pointer hover:bg-[var(--bg-subtle)] ap-ease select-none"
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        openSectionMenuAt('workspace', e.clientX, e.clientY);
+                      }}
+                      className="shrink-0 group flex items-center gap-1.5 px-2.5 py-2 cursor-pointer hover:bg-[var(--bg-subtle)] ap-ease select-none"
                       style={{
                         background: isWsRootDrop ? 'var(--accent-soft)' : undefined,
-                        outline: isWsRootDrop ? '1.5px dashed var(--accent)' : 'none',
                         color: 'var(--text-2)',
                       }}
                     >
@@ -7434,12 +7506,7 @@ export function KnowledgeView() {
                         title={t.kbHoverNewDocTip}
                         onClick={(e) => {
                           e.stopPropagation();
-                          setCollapsedRoots((prev) => {
-                            if (!prev['__workspace__']) return prev;
-                            const next = { ...prev };
-                            delete next['__workspace__'];
-                            return next;
-                          });
+                          expandAncestorDirs('');
                           startInlineNewDoc('', 'blank');
                         }}
                         className="w-5 h-5 rounded-[5px] hidden group-hover:inline-flex items-center justify-center hover:bg-[var(--bg-subtle-hover)] shrink-0"
@@ -7448,344 +7515,601 @@ export function KnowledgeView() {
                       >
                         <Plus className="w-3.5 h-3.5" />
                       </button>
+                      <button
+                        type="button"
+                        data-kb-popover-trigger="1"
+                        title={t.kbWorkspaceRootLabel}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (sectionMenu?.section === 'workspace') {
+                            closeAllPopovers();
+                            return;
+                          }
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          openSectionMenuAt('workspace', rect.right, rect.bottom + 4);
+                        }}
+                        className="w-5 h-5 rounded-[5px] inline-flex items-center justify-center hover:bg-[var(--bg-subtle-hover)] shrink-0"
+                        style={{ color: 'var(--text-3)' }}
+                        aria-label={t.kbWorkspaceRootLabel}
+                      >
+                        <MoreHorizontal className="w-3.5 h-3.5" />
+                      </button>
                     </div>
+
+                    {isWorkspaceImportDrop && (
+                      <div
+                        className="mx-2 mb-1 px-2.5 py-1.5 rounded-[7px] text-[11px] font-medium text-center pointer-events-none shrink-0"
+                        style={{
+                          border: '1px dashed var(--accent)',
+                          background: 'var(--accent-soft)',
+                          color: 'var(--accent)',
+                        }}
+                      >
+                        {t.kbDropExternalInto(
+                          externalDropIntent.targetDir
+                            ? formatDisplayRelPath(externalDropIntent.targetDir)
+                            : t.kbWorkspaceRootLabel,
+                        )}
+                      </div>
+                    )}
+
                     {wsExpanded && (
-                      <div className="space-y-0.5">
-                        {isCreatingAtRoot && renderInlineTreeRow(1)}
+                      <div
+                        onContextMenu={(e) => {
+                          if ((e.target as HTMLElement | null)?.closest('[data-doc-row-path]')) {
+                            return;
+                          }
+                          e.preventDefault();
+                          e.stopPropagation();
+                          openSectionMenuAt('workspace', e.clientX, e.clientY);
+                        }}
+                        className="flex-1 min-h-0 overflow-y-auto px-2 pb-3 space-y-0.5"
+                      >
+                        {pointerDrag &&
+                          !isExternalVirtualPath(pointerDrag.srcRelPath) &&
+                          getParentRelPath(pointerDrag.srcRelPath) !== '' && (
+                            <div
+                              data-doc-root-drop="1"
+                              className="mb-1 px-2.5 py-1.5 rounded-[7px] text-[11.5px] text-center select-none"
+                              style={{
+                                border: '1.5px dashed var(--accent)',
+                                background:
+                                  dropIntent?.kind === 'inside' && dropIntent.dirRelPath === ''
+                                    ? 'var(--accent-soft)'
+                                    : 'var(--bg-subtle)',
+                                color: 'var(--accent)',
+                              }}
+                            >
+                              {t.kbDropToRoot}
+                            </div>
+                          )}
+                        {isCreatingAtRoot && renderInlineTreeRow(0)}
                         {treeNodes.length > 0 ? (
-                          renderTreeNodes(treeNodes, 1)
+                          renderTreeNodes(treeNodes, 0)
                         ) : (
                           !isCreatingAtRoot && (
                             <div
-                              className="py-1 text-[11.5px] select-none"
-                              style={{ paddingLeft: '32px', color: 'var(--text-4)' }}
+                              className="py-4 px-2 text-center text-[11.5px] select-none"
+                              style={{ color: 'var(--text-4)' }}
                             >
-                              {zh ? '暂无工作区文档' : 'No workspace docs'}
+                              {zh
+                                ? '暂无文档，右键或点击「…」新建 / 导入'
+                                : 'No docs yet — right-click or use “…” to create or import'}
                             </div>
                           )
                         )}
                       </div>
                     )}
-                  </div>
+                  </section>
 
-                  {/* 外部挂载根列表（文件夹根 / 单文件根 / 失效路径） */}
-                  {externalRootTrees.map((ext) => {
-                    const { root, rootVirtualPath, displayName } = ext;
+                  {/* 中间水平分隔条（外部工作区有内容且展开时支持拖拽调节上下高度） */}
+                  {showExtResizableSplit && wsExpanded ? (
+                    <div
+                      role="separator"
+                      aria-orientation="horizontal"
+                      title={t.kbExternalResizeTip}
+                      onPointerDown={startExtSectionResize}
+                      onDoubleClick={resetExtSectionHeight}
+                      className="h-[6px] shrink-0 cursor-row-resize flex items-center group select-none"
+                    >
+                      <div
+                        className="w-full transition-colors duration-150"
+                        style={{
+                          height: resizingExtSection ? '2px' : '1px',
+                          background: resizingExtSection
+                            ? 'var(--accent)'
+                            : 'var(--hairline-soft)',
+                        }}
+                      />
+                    </div>
+                  ) : (
+                    <div
+                      className="shrink-0"
+                      style={{ borderTop: '1px solid var(--hairline-soft)' }}
+                    />
+                  )}
 
-                    // 失效/不可用根：置灰展示，提供重新定位与从侧栏移除
-                    if (!root.available) {
-                      return (
-                        <div
-                          key={`ext-root:${root.id}`}
-                          data-doc-row-path={rootVirtualPath}
-                          title={`${root.path} (${t.kbRootUnavailable})`}
-                          onContextMenu={(e) => {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            closeAllPopovers();
-                            setRootContextMenu({ root, x: e.clientX, y: e.clientY });
-                          }}
-                          className="group flex items-center gap-1.5 px-1.5 py-[6px] rounded-[8px] hover:bg-[var(--bg-subtle)] ap-ease select-none opacity-65"
-                          style={{ color: 'var(--text-3)' }}
+                  {/* 下半独立分区：外部工作区（固定常驻，严禁上传同步远端） */}
+                  <section
+                    data-kb-drop-section="external"
+                    className={externalSectionClass}
+                    style={{
+                      ...externalSectionStyle,
+                      outline: isExternalMountDrop ? '1.5px dashed var(--accent)' : 'none',
+                      outlineOffset: '-2px',
+                    }}
+                  >
+                    <div
+                      onClick={() =>
+                        setCollapsedRoots((prev) => ({
+                          ...prev,
+                          __external_section__: !prev['__external_section__'],
+                        }))
+                      }
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        openSectionMenuAt('external', e.clientX, e.clientY);
+                      }}
+                      className="shrink-0 group flex items-center gap-1.5 px-2.5 py-2 cursor-pointer hover:bg-[var(--bg-subtle)] ap-ease select-none"
+                      style={{
+                        background: isExternalMountDrop ? 'var(--accent-soft)' : undefined,
+                        color: 'var(--text-2)',
+                      }}
+                    >
+                      <span className="w-4 h-4 inline-flex items-center justify-center shrink-0 opacity-60">
+                        {extSectionExpanded ? (
+                          <ChevronDown className="w-3.5 h-3.5" />
+                        ) : (
+                          <ChevronRight className="w-3.5 h-3.5" />
+                        )}
+                      </span>
+                      <FolderOpen
+                        className="w-3.5 h-3.5 shrink-0"
+                        style={{ color: 'var(--text-3)' }}
+                      />
+                      <span className="flex-1 min-w-0 truncate text-[12.5px] font-semibold">
+                        {t.kbExternalWorkspaceLabel}
+                      </span>
+                      {docRoots.length > 0 && (
+                        <span
+                          className="text-[11px] ap-din shrink-0 group-hover:hidden"
+                          style={{ color: 'var(--text-4)' }}
                         >
-                          <span className="w-4 shrink-0" />
-                          <AlertTriangle
-                            className="w-3.5 h-3.5 shrink-0"
-                            style={{ color: 'var(--status-orange)' }}
-                          />
-                          <span className="flex-1 min-w-0 truncate text-[12.5px] font-medium line-through">
-                            {displayName}
-                          </span>
-                          <span
-                            className="text-[10px] px-1.5 py-0.5 rounded-[4px] shrink-0"
-                            style={{
-                              background: 'var(--status-orange-soft)',
-                              color: 'var(--status-orange)',
-                            }}
-                          >
-                            {t.kbRootUnavailable}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              closeAllPopovers();
-                              const rect = e.currentTarget.getBoundingClientRect();
-                              setRootContextMenu({ root, x: rect.right, y: rect.bottom + 4 });
-                            }}
-                            className="w-5 h-5 rounded-[5px] inline-flex items-center justify-center opacity-0 group-hover:opacity-100 hover:bg-[var(--bg-subtle-hover)] shrink-0"
-                            style={{ color: 'var(--text-3)' }}
-                          >
-                            <MoreHorizontal className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      );
-                    }
-
-                    // 单文件根：平铺展示为单篇文档行，右键保留文档操作与挂载父目录/从侧栏移除
-                    if (root.kind === 'file') {
-                      const fileEntry = ext.singleFileEntry;
-                      if (!fileEntry) return null;
-                      const isRenamingSingle =
-                        inlineEdit?.mode === 'rename' &&
-                        inlineEdit.targetEntry?.relPath === fileEntry.relPath;
-                      if (isRenamingSingle) {
-                        return (
-                          <div key={`ext-root:${root.id}`} className="space-y-0.5">
-                            {renderInlineTreeRow(0)}
-                          </div>
-                        );
-                      }
-                      const isSelectedFile = activeDocPath === fileEntry.relPath;
-                      const isMultiSelectedFile = selectedTreePaths.includes(fileEntry.relPath);
-                      const showSingleFileHighlight = hasMultiSelection
-                        ? isMultiSelectedFile
-                        : isSelectedFile;
-                      const isSecondaryFile = Boolean(
-                        secondaryDocPath && secondaryDocPath === fileEntry.relPath,
-                      );
-                      const isPinnedFile = pinnedDocs.includes(fileEntry.relPath);
-                      const isPdfFile = isPdfDocPath(fileEntry.relPath);
-                      const isFocusedFile =
-                        focusedTreePath === fileEntry.relPath && !showSingleFileHighlight;
-                      const isLocatedFile = locatedFlashPath === fileEntry.relPath;
-                      let fileIconColor = 'var(--text-3)';
-                      if (isPdfFile) {
-                        fileIconColor = 'var(--status-red)';
-                      } else if (isSelectedFile) {
-                        fileIconColor = 'var(--accent)';
-                      }
-                      const fileRowBg = showSingleFileHighlight ? 'var(--sel)' : undefined;
-                      return (
-                        <div
-                          key={`ext-root:${root.id}`}
-                          role="treeitem"
-                          aria-selected={showSingleFileHighlight}
-                          data-doc-row-path={fileEntry.relPath}
-                          data-doc-row-dir="0"
-                          title={root.path}
+                          {docRoots.length}
+                        </span>
+                      )}
+                      {isTauriRuntime() && (
+                        <button
+                          type="button"
+                          title={t.kbOpenFolder}
                           onClick={(e) => {
-                            setFocusedTreePath(fileEntry.relPath);
-                            if (e.metaKey || e.ctrlKey) {
-                              e.preventDefault();
-                              toggleTreeMultiSelect(fileEntry.relPath);
-                              return;
-                            }
-                            if (e.shiftKey) {
-                              e.preventDefault();
-                              rangeTreeMultiSelect(fileEntry.relPath);
-                              return;
-                            }
-                            if (selectedTreePaths.length > 0) setSelectedTreePaths([]);
-                            lastTreeAnchorPathRef.current = fileEntry.relPath;
-                            if (e.altKey && activeDocPath) {
-                              patchViewState('knowledge', { secondaryDocPath: fileEntry.relPath });
-                            } else {
-                              void selectDoc(fileEntry.relPath);
-                            }
-                          }}
-                          onContextMenu={(e) => {
-                            e.preventDefault();
                             e.stopPropagation();
-                            closeAllPopovers();
-                            setFocusedTreePath(fileEntry.relPath);
-                            if (
-                              selectedTreePaths.length > 0 &&
-                              !selectedTreePaths.includes(fileEntry.relPath)
-                            ) {
-                              setSelectedTreePaths([]);
-                            }
-                            setContextMenu({ entry: fileEntry, x: e.clientX, y: e.clientY });
+                            void handleOpenDocRoot('folder');
                           }}
-                          className={`relative group flex items-center gap-1.5 px-1.5 py-[6px] rounded-[8px] cursor-pointer ap-ease select-none ${
-                            showSingleFileHighlight ? '' : 'hover:bg-[var(--bg-subtle)]'
-                          } ${isFocusedFile ? 'ap-doc-tree-focused' : ''} ${
-                            isLocatedFile ? 'ap-doc-tree-located' : ''
-                          }`}
-                          style={{
-                            background: fileRowBg,
-                            color: isSelectedFile ? 'var(--accent)' : 'var(--text-1)',
-                          }}
+                          className="w-5 h-5 rounded-[5px] hidden group-hover:inline-flex items-center justify-center hover:bg-[var(--bg-subtle-hover)] shrink-0"
+                          style={{ color: 'var(--text-3)' }}
+                          aria-label={t.kbOpenFolder}
                         >
-                          {showSingleFileHighlight && (
-                            <span
-                              aria-hidden="true"
-                              className="pointer-events-none absolute left-0 top-1.5 bottom-1.5 w-[2px] rounded-full"
-                              style={{ background: 'var(--accent)' }}
-                            />
-                          )}
-                          <span className="w-4 shrink-0" />
-                          <FileText className="w-4 h-4 shrink-0" style={{ color: fileIconColor }} />
-                          <span className="flex-1 min-w-0 truncate text-[13px] font-medium">
-                            {stripDocExtension(fileEntry.name)}
-                          </span>
-                          {isPdfFile && (
-                            <span
-                              className="text-[10.5px] px-1 rounded-[4px] shrink-0 font-semibold ap-din"
-                              style={{
-                                background: 'var(--status-red-soft)',
-                                color: 'var(--status-red)',
-                              }}
-                            >
-                              PDF
-                            </span>
-                          )}
-                          {isSecondaryFile && (
-                            <span
-                              className="text-[10.5px] px-1 rounded-[4px] shrink-0 font-medium"
-                              style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
-                            >
-                              {zh ? '对照' : '2nd'}
-                            </span>
-                          )}
-                          {isPinnedFile && (
-                            <Star
-                              className="w-3 h-3 shrink-0 fill-current opacity-75"
-                              style={{ color: 'var(--status-orange)' }}
-                            />
-                          )}
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              closeAllPopovers();
-                              const rect = e.currentTarget.getBoundingClientRect();
-                              setContextMenu({
-                                entry: fileEntry,
-                                x: rect.right,
-                                y: rect.bottom + 4,
-                              });
-                            }}
-                            className="w-5 h-5 rounded-[5px] inline-flex items-center justify-center opacity-0 group-hover:opacity-100 hover:bg-[var(--bg-subtle-hover)] shrink-0"
-                            style={{ color: 'var(--text-3)' }}
-                          >
-                            <MoreHorizontal className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      );
-                    }
-
-                    // 外部文件夹根
-                    const isCreatingInThisRoot =
-                      Boolean(inlineEdit) &&
-                      (inlineEdit?.mode === 'new-doc' || inlineEdit?.mode === 'new-folder') &&
-                      inlineEdit?.parentDir === rootVirtualPath;
-                    const isRootExpanded = !collapsedRoots[root.id] || isCreatingInThisRoot;
-                    const isRootDropTarget =
-                      (dropIntent?.kind === 'inside' &&
-                        dropIntent.dirRelPath === rootVirtualPath) ||
-                      (externalDropHover && externalDropDir === rootVirtualPath);
-                    const isLocatedRoot = locatedFlashPath === rootVirtualPath;
-
-                    return (
-                      <div key={`ext-root:${root.id}`} className="space-y-0.5">
-                        <div
-                          data-doc-row-path={rootVirtualPath}
-                          data-doc-row-dir="1"
-                          data-doc-root-drop={rootVirtualPath}
-                          title={root.path}
-                          onClick={() => {
-                            setFocusedTreePath(rootVirtualPath);
-                            setCollapsedRoots((prev) => ({
-                              ...prev,
-                              [root.id]: !prev[root.id],
-                            }));
-                          }}
-                          onContextMenu={(e) => {
-                            e.preventDefault();
-                            e.stopPropagation();
+                          <Plus className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        data-kb-popover-trigger="1"
+                        title={t.kbExternalWorkspaceLabel}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (sectionMenu?.section === 'external') {
                             closeAllPopovers();
-                            setFocusedTreePath(rootVirtualPath);
-                            setRootContextMenu({ root, x: e.clientX, y: e.clientY });
-                          }}
-                          className={`group flex items-center gap-1.5 px-1.5 py-[6px] rounded-[8px] cursor-pointer hover:bg-[var(--bg-subtle)] ap-ease select-none ${
-                            isLocatedRoot ? 'ap-doc-tree-located' : ''
-                          }`}
-                          style={{
-                            background: isRootDropTarget ? 'var(--accent-soft)' : undefined,
-                            outline: isRootDropTarget ? '1.5px dashed var(--accent)' : 'none',
-                            color: 'var(--text-2)',
-                          }}
-                        >
-                          <span className="w-4 h-4 inline-flex items-center justify-center shrink-0 opacity-60">
-                            {isRootExpanded ? (
-                              <ChevronDown className="w-3.5 h-3.5" />
-                            ) : (
-                              <ChevronRight className="w-3.5 h-3.5" />
-                            )}
-                          </span>
-                          {isRootExpanded ? (
-                            <FolderOpen
-                              className="w-3.5 h-3.5 shrink-0"
-                              style={{ color: 'var(--accent)' }}
-                            />
-                          ) : (
-                            <Folder
-                              className="w-3.5 h-3.5 shrink-0"
-                              style={{ color: 'var(--text-3)' }}
-                            />
-                          )}
-                          <span className="flex-1 min-w-0 truncate text-[12.5px] font-semibold">
-                            {displayName}
-                          </span>
-                          {ext.totalFileCount > 0 && (
-                            <span
-                              className="text-[11px] ap-din shrink-0 group-hover:hidden"
-                              style={{ color: 'var(--text-4)' }}
-                            >
-                              {ext.totalFileCount}
-                            </span>
-                          )}
-                          <button
-                            type="button"
-                            title={t.kbHoverNewDocTip}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              expandAncestorDirs(rootVirtualPath);
-                              startInlineNewDoc(rootVirtualPath, 'blank');
-                            }}
-                            className="w-5 h-5 rounded-[5px] hidden group-hover:inline-flex items-center justify-center hover:bg-[var(--bg-subtle-hover)] shrink-0"
-                            style={{ color: 'var(--text-3)' }}
-                            aria-label={t.kbHoverNewDocTip}
-                          >
-                            <Plus className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              closeAllPopovers();
-                              const rect = e.currentTarget.getBoundingClientRect();
-                              setRootContextMenu({ root, x: rect.right, y: rect.bottom + 4 });
-                            }}
-                            className="w-5 h-5 rounded-[5px] inline-flex items-center justify-center opacity-0 group-hover:opacity-100 hover:bg-[var(--bg-subtle-hover)] shrink-0"
-                            style={{ color: 'var(--text-3)' }}
-                          >
-                            <MoreHorizontal className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
+                            return;
+                          }
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          openSectionMenuAt('external', rect.right, rect.bottom + 4);
+                        }}
+                        className="w-5 h-5 rounded-[5px] inline-flex items-center justify-center hover:bg-[var(--bg-subtle-hover)] shrink-0"
+                        style={{ color: 'var(--text-3)' }}
+                        aria-label={t.kbExternalWorkspaceLabel}
+                      >
+                        <MoreHorizontal className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
 
-                        {isRootExpanded && (
-                          <div className="space-y-0.5">
-                            {isCreatingInThisRoot && renderInlineTreeRow(1)}
-                            {ext.nodes.length > 0 ? (
-                              renderTreeNodes(ext.nodes, 1)
-                            ) : (
-                              !isCreatingInThisRoot && (
+                    {(isExternalMountDrop || isExternalDirImportDrop) && (
+                      <div
+                        className="mx-2 mb-1 px-2.5 py-1.5 rounded-[7px] text-[11px] font-medium text-center pointer-events-none shrink-0"
+                        style={{
+                          border: '1px dashed var(--accent)',
+                          background: 'var(--accent-soft)',
+                          color: 'var(--accent)',
+                        }}
+                      >
+                        {isExternalDirImportDrop && externalDropIntent?.kind === 'import'
+                          ? t.kbDropExternalInto(
+                              formatDisplayRelPath(externalDropIntent.targetDir),
+                            )
+                          : t.kbDropMountExternalHint}
+                      </div>
+                    )}
+
+                    {extSectionExpanded && (
+                      <div
+                        onContextMenu={(e) => {
+                          if ((e.target as HTMLElement | null)?.closest('[data-doc-row-path]')) {
+                            return;
+                          }
+                          e.preventDefault();
+                          e.stopPropagation();
+                          openSectionMenuAt('external', e.clientX, e.clientY);
+                        }}
+                        className={
+                          hasExternalRoots
+                            ? 'flex-1 min-h-0 overflow-y-auto px-2 pb-3 space-y-1'
+                            : 'px-2.5 pb-2.5'
+                        }
+                      >
+                        {!hasExternalRoots ? (
+                          <button
+                            type="button"
+                            onClick={() => void handleOpenDocRoot('folder')}
+                            className="w-full py-2.5 px-2.5 rounded-[8px] text-[11.5px] text-center hover:bg-[var(--bg-subtle)] ap-ease select-none cursor-pointer"
+                            style={{
+                              border: '1px dashed var(--hairline)',
+                              color: 'var(--text-4)',
+                            }}
+                          >
+                            {t.kbExternalEmptyDropHint}
+                          </button>
+                        ) : (
+                          externalRootTrees.map((ext) => {
+                            const { root, rootVirtualPath, displayName } = ext;
+
+                            // 失效/不可用根：显式补齐 data-doc-row-dir="1" 与不可用标记，防止拖放退化写入工作区
+                            if (!root.available) {
+                              return (
                                 <div
-                                  className="py-1 text-[11.5px] select-none"
-                                  style={{ paddingLeft: '32px', color: 'var(--text-4)' }}
+                                  key={`ext-root:${root.id}`}
+                                  data-doc-row-path={rootVirtualPath}
+                                  data-doc-row-dir="1"
+                                  data-doc-root-unavailable="1"
+                                  title={`${root.path} (${t.kbRootUnavailable})`}
+                                  onContextMenu={(e) => {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    closeAllPopovers();
+                                    setRootContextMenu({ root, x: e.clientX, y: e.clientY });
+                                  }}
+                                  className="group flex items-center gap-1.5 px-1.5 py-[6px] rounded-[8px] hover:bg-[var(--bg-subtle)] ap-ease select-none opacity-65"
+                                  style={{ color: 'var(--text-3)' }}
                                 >
-                                  {zh ? '暂无 Markdown / PDF 文档' : 'No Markdown / PDF files'}
+                                  <span className="w-4 shrink-0" />
+                                  <AlertTriangle
+                                    className="w-3.5 h-3.5 shrink-0"
+                                    style={{ color: 'var(--status-orange)' }}
+                                  />
+                                  <span className="flex-1 min-w-0 truncate text-[12.5px] font-medium line-through">
+                                    {displayName}
+                                  </span>
+                                  <span
+                                    className="text-[10px] px-1.5 py-0.5 rounded-[4px] shrink-0"
+                                    style={{
+                                      background: 'var(--status-orange-soft)',
+                                      color: 'var(--status-orange)',
+                                    }}
+                                  >
+                                    {t.kbRootUnavailable}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      closeAllPopovers();
+                                      const rect = e.currentTarget.getBoundingClientRect();
+                                      setRootContextMenu({
+                                        root,
+                                        x: rect.right,
+                                        y: rect.bottom + 4,
+                                      });
+                                    }}
+                                    className="w-5 h-5 rounded-[5px] inline-flex items-center justify-center opacity-0 group-hover:opacity-100 hover:bg-[var(--bg-subtle-hover)] shrink-0"
+                                    style={{ color: 'var(--text-3)' }}
+                                  >
+                                    <MoreHorizontal className="w-3.5 h-3.5" />
+                                  </button>
                                 </div>
-                              )
-                            )}
-                          </div>
+                              );
+                            }
+
+                            // 单文件根：平铺展示为单篇文档行，右键保留文档操作与挂载父目录/从侧栏移除
+                            if (root.kind === 'file') {
+                              const fileEntry = ext.singleFileEntry;
+                              if (!fileEntry) return null;
+                              const isRenamingSingle =
+                                inlineEdit?.mode === 'rename' &&
+                                inlineEdit.targetEntry?.relPath === fileEntry.relPath;
+                              if (isRenamingSingle) {
+                                return (
+                                  <div key={`ext-root:${root.id}`} className="space-y-0.5">
+                                    {renderInlineTreeRow(0)}
+                                  </div>
+                                );
+                              }
+                              const isSelectedFile = activeDocPath === fileEntry.relPath;
+                              const isMultiSelectedFile = selectedTreePaths.includes(
+                                fileEntry.relPath,
+                              );
+                              const showSingleFileHighlight = hasMultiSelection
+                                ? isMultiSelectedFile
+                                : isSelectedFile;
+                              const isSecondaryFile = Boolean(
+                                secondaryDocPath && secondaryDocPath === fileEntry.relPath,
+                              );
+                              const isPinnedFile = pinnedDocs.includes(fileEntry.relPath);
+                              const isPdfFile = isPdfDocPath(fileEntry.relPath);
+                              const isFocusedFile =
+                                focusedTreePath === fileEntry.relPath && !showSingleFileHighlight;
+                              const isLocatedFile = locatedFlashPath === fileEntry.relPath;
+                              let fileIconColor = 'var(--text-3)';
+                              if (isPdfFile) {
+                                fileIconColor = 'var(--status-red)';
+                              } else if (isSelectedFile) {
+                                fileIconColor = 'var(--accent)';
+                              }
+                              const fileRowBg = showSingleFileHighlight ? 'var(--sel)' : undefined;
+                              return (
+                                <div
+                                  key={`ext-root:${root.id}`}
+                                  role="treeitem"
+                                  aria-selected={showSingleFileHighlight}
+                                  data-doc-row-path={fileEntry.relPath}
+                                  data-doc-row-dir="0"
+                                  title={root.path}
+                                  onClick={(e) => {
+                                    setFocusedTreePath(fileEntry.relPath);
+                                    if (e.metaKey || e.ctrlKey) {
+                                      e.preventDefault();
+                                      toggleTreeMultiSelect(fileEntry.relPath);
+                                      return;
+                                    }
+                                    if (e.shiftKey) {
+                                      e.preventDefault();
+                                      rangeTreeMultiSelect(fileEntry.relPath);
+                                      return;
+                                    }
+                                    if (selectedTreePaths.length > 0) setSelectedTreePaths([]);
+                                    lastTreeAnchorPathRef.current = fileEntry.relPath;
+                                    if (e.altKey && activeDocPath) {
+                                      patchViewState('knowledge', {
+                                        secondaryDocPath: fileEntry.relPath,
+                                      });
+                                    } else {
+                                      void selectDoc(fileEntry.relPath);
+                                    }
+                                  }}
+                                  onContextMenu={(e) => {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    closeAllPopovers();
+                                    setFocusedTreePath(fileEntry.relPath);
+                                    if (
+                                      selectedTreePaths.length > 0 &&
+                                      !selectedTreePaths.includes(fileEntry.relPath)
+                                    ) {
+                                      setSelectedTreePaths([]);
+                                    }
+                                    setContextMenu({
+                                      entry: fileEntry,
+                                      x: e.clientX,
+                                      y: e.clientY,
+                                    });
+                                  }}
+                                  className={`relative group flex items-center gap-1.5 px-1.5 py-[6px] rounded-[8px] cursor-pointer ap-ease select-none ${
+                                    showSingleFileHighlight ? '' : 'hover:bg-[var(--bg-subtle)]'
+                                  } ${isFocusedFile ? 'ap-doc-tree-focused' : ''} ${
+                                    isLocatedFile ? 'ap-doc-tree-located' : ''
+                                  }`}
+                                  style={{
+                                    background: fileRowBg,
+                                    color: isSelectedFile ? 'var(--accent)' : 'var(--text-1)',
+                                  }}
+                                >
+                                  {showSingleFileHighlight && (
+                                    <span
+                                      aria-hidden="true"
+                                      className="pointer-events-none absolute left-0 top-1.5 bottom-1.5 w-[2px] rounded-full"
+                                      style={{ background: 'var(--accent)' }}
+                                    />
+                                  )}
+                                  <span className="w-4 shrink-0" />
+                                  <FileText
+                                    className="w-4 h-4 shrink-0"
+                                    style={{ color: fileIconColor }}
+                                  />
+                                  <span className="flex-1 min-w-0 truncate text-[13px] font-medium">
+                                    {stripDocExtension(fileEntry.name)}
+                                  </span>
+                                  {isPdfFile && (
+                                    <span
+                                      className="text-[10.5px] px-1 rounded-[4px] shrink-0 font-semibold ap-din"
+                                      style={{
+                                        background: 'var(--status-red-soft)',
+                                        color: 'var(--status-red)',
+                                      }}
+                                    >
+                                      PDF
+                                    </span>
+                                  )}
+                                  {isSecondaryFile && (
+                                    <span
+                                      className="text-[10.5px] px-1 rounded-[4px] shrink-0 font-medium"
+                                      style={{
+                                        background: 'var(--accent-soft)',
+                                        color: 'var(--accent)',
+                                      }}
+                                    >
+                                      {zh ? '对照' : '2nd'}
+                                    </span>
+                                  )}
+                                  {isPinnedFile && (
+                                    <Star
+                                      className="w-3 h-3 shrink-0 fill-current opacity-75"
+                                      style={{ color: 'var(--status-orange)' }}
+                                    />
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      closeAllPopovers();
+                                      const rect = e.currentTarget.getBoundingClientRect();
+                                      setContextMenu({
+                                        entry: fileEntry,
+                                        x: rect.right,
+                                        y: rect.bottom + 4,
+                                      });
+                                    }}
+                                    className="w-5 h-5 rounded-[5px] inline-flex items-center justify-center opacity-0 group-hover:opacity-100 hover:bg-[var(--bg-subtle-hover)] shrink-0"
+                                    style={{ color: 'var(--text-3)' }}
+                                  >
+                                    <MoreHorizontal className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+                              );
+                            }
+
+                            // 外部文件夹根
+                            const isCreatingInThisRoot =
+                              Boolean(inlineEdit) &&
+                              (inlineEdit?.mode === 'new-doc' ||
+                                inlineEdit?.mode === 'new-folder') &&
+                              inlineEdit?.parentDir === rootVirtualPath;
+                            const isRootExpanded = !collapsedRoots[root.id] || isCreatingInThisRoot;
+                            const isRootDropTarget =
+                              (dropIntent?.kind === 'inside' &&
+                                dropIntent.dirRelPath === rootVirtualPath) ||
+                              (externalDropIntent?.kind === 'import' &&
+                                externalDropIntent.targetDir === rootVirtualPath);
+                            const isLocatedRoot = locatedFlashPath === rootVirtualPath;
+
+                            return (
+                              <div key={`ext-root:${root.id}`} className="space-y-0.5">
+                                <div
+                                  data-doc-row-path={rootVirtualPath}
+                                  data-doc-row-dir="1"
+                                  data-doc-root-drop={rootVirtualPath}
+                                  title={root.path}
+                                  onClick={() => {
+                                    setFocusedTreePath(rootVirtualPath);
+                                    setCollapsedRoots((prev) => ({
+                                      ...prev,
+                                      [root.id]: !prev[root.id],
+                                    }));
+                                  }}
+                                  onContextMenu={(e) => {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    closeAllPopovers();
+                                    setFocusedTreePath(rootVirtualPath);
+                                    setRootContextMenu({ root, x: e.clientX, y: e.clientY });
+                                  }}
+                                  className={`group flex items-center gap-1.5 px-1.5 py-[6px] rounded-[8px] cursor-pointer hover:bg-[var(--bg-subtle)] ap-ease select-none ${
+                                    isLocatedRoot ? 'ap-doc-tree-located' : ''
+                                  }`}
+                                  style={{
+                                    background: isRootDropTarget ? 'var(--accent-soft)' : undefined,
+                                    outline: isRootDropTarget
+                                      ? '1.5px dashed var(--accent)'
+                                      : 'none',
+                                    color: 'var(--text-2)',
+                                  }}
+                                >
+                                  <span className="w-4 h-4 inline-flex items-center justify-center shrink-0 opacity-60">
+                                    {isRootExpanded ? (
+                                      <ChevronDown className="w-3.5 h-3.5" />
+                                    ) : (
+                                      <ChevronRight className="w-3.5 h-3.5" />
+                                    )}
+                                  </span>
+                                  {isRootExpanded ? (
+                                    <FolderOpen
+                                      className="w-3.5 h-3.5 shrink-0"
+                                      style={{ color: 'var(--accent)' }}
+                                    />
+                                  ) : (
+                                    <Folder
+                                      className="w-3.5 h-3.5 shrink-0"
+                                      style={{ color: 'var(--text-3)' }}
+                                    />
+                                  )}
+                                  <span className="flex-1 min-w-0 truncate text-[12.5px] font-semibold">
+                                    {displayName}
+                                  </span>
+                                  {ext.totalFileCount > 0 && (
+                                    <span
+                                      className="text-[11px] ap-din shrink-0 group-hover:hidden"
+                                      style={{ color: 'var(--text-4)' }}
+                                    >
+                                      {ext.totalFileCount}
+                                    </span>
+                                  )}
+                                  <button
+                                    type="button"
+                                    title={t.kbHoverNewDocTip}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      expandAncestorDirs(rootVirtualPath);
+                                      startInlineNewDoc(rootVirtualPath, 'blank');
+                                    }}
+                                    className="w-5 h-5 rounded-[5px] hidden group-hover:inline-flex items-center justify-center hover:bg-[var(--bg-subtle-hover)] shrink-0"
+                                    style={{ color: 'var(--text-3)' }}
+                                    aria-label={t.kbHoverNewDocTip}
+                                  >
+                                    <Plus className="w-3.5 h-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      closeAllPopovers();
+                                      const rect = e.currentTarget.getBoundingClientRect();
+                                      setRootContextMenu({
+                                        root,
+                                        x: rect.right,
+                                        y: rect.bottom + 4,
+                                      });
+                                    }}
+                                    className="w-5 h-5 rounded-[5px] inline-flex items-center justify-center opacity-0 group-hover:opacity-100 hover:bg-[var(--bg-subtle-hover)] shrink-0"
+                                    style={{ color: 'var(--text-3)' }}
+                                  >
+                                    <MoreHorizontal className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+
+                                {isRootExpanded && (
+                                  <div className="space-y-0.5">
+                                    {isCreatingInThisRoot && renderInlineTreeRow(1)}
+                                    {ext.nodes.length > 0 ? (
+                                      renderTreeNodes(ext.nodes, 1)
+                                    ) : (
+                                      !isCreatingInThisRoot && (
+                                        <div
+                                          className="py-1 text-[11.5px] select-none"
+                                          style={{ paddingLeft: '32px', color: 'var(--text-4)' }}
+                                        >
+                                          {zh ? '暂无 Markdown / PDF 文档' : 'No Markdown / PDF files'}
+                                        </div>
+                                      )
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })
                         )}
                       </div>
-                    );
-                  })}
-                </div>
+                    )}
+                  </section>
+                </>
               );
             })()}
           </div>
@@ -7911,8 +8235,28 @@ export function KnowledgeView() {
         </>
       )}
 
-      {/* Center Document Area */}
-      <div className="relative flex-1 min-w-0 h-full flex flex-col overflow-hidden">
+      {/* Center Document Area（主画布支持拖入非图片外部文件或文件夹直接快捷挂载到外部工作区） */}
+      <div
+        ref={mainCanvasRef}
+        className="relative flex-1 min-w-0 h-full flex flex-col overflow-hidden"
+      >
+        {canvasDropHover && (
+          <div
+            className="pointer-events-none absolute inset-2 z-40 rounded-[14px] flex items-center justify-center"
+            style={{
+              border: '2px dashed var(--accent)',
+              background: 'color-mix(in srgb, var(--accent-soft) 45%, transparent)',
+            }}
+          >
+            <div
+              className="px-4 py-2 rounded-[10px] text-[13px] font-medium ap-glass-float flex items-center gap-2"
+              style={{ color: 'var(--accent)' }}
+            >
+              <FolderOpen className="w-4 h-4 shrink-0" />
+              <span>{t.kbDropMountExternalHint}</span>
+            </div>
+          </div>
+        )}
         {!activeDocPath ? (
           <div
             data-tauri-drag-region="deep"
@@ -7962,7 +8306,7 @@ export function KnowledgeView() {
                       </button>
                       <button
                         type="button"
-                        onClick={() => startInlineNewFolder(resolveDefaultCreateTargetDir())}
+                        onClick={() => startInlineNewFolder('')}
                         className="ap-btn ap-btn-sm"
                       >
                         <FolderPlus className="w-3.5 h-3.5" />
@@ -9467,6 +9811,7 @@ export function KnowledgeView() {
                 onClick={() => {
                   const dir = contextMenu.entry.relPath;
                   setContextMenu(null);
+                  setTemplateMenuExpanded(false);
                   startInlineNewDoc(dir, 'blank');
                 }}
                 className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-subtle)] flex items-center gap-2"
@@ -9476,9 +9821,69 @@ export function KnowledgeView() {
               </button>
               <button
                 type="button"
+                onClick={() => setTemplateMenuExpanded((v) => !v)}
+                className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-subtle)] flex items-center justify-between gap-2"
+              >
+                <span className="inline-flex items-center gap-2">
+                  <FileText className="w-3.5 h-3.5 opacity-70" />
+                  {t.kbNewFromTemplate}
+                </span>
+                {templateMenuExpanded ? (
+                  <ChevronDown className="w-3 h-3 opacity-60" />
+                ) : (
+                  <ChevronRight className="w-3 h-3 opacity-60" />
+                )}
+              </button>
+              {templateMenuExpanded && (
+                <div className="pl-3 pr-1 py-0.5 space-y-0.5">
+                  {(
+                    [
+                      ['daily', t.kbTplDaily],
+                      ['meeting', t.kbTplMeeting],
+                      ['tech', t.kbTplTech],
+                      ['troubleshoot', t.kbTplTroubleshoot],
+                      ['reading', t.kbTplReading],
+                    ] as Array<[DocTemplateKind, string]>
+                  ).map(([kind, label]) => (
+                    <button
+                      key={kind}
+                      type="button"
+                      onClick={() => {
+                        const dir = contextMenu.entry.relPath;
+                        setContextMenu(null);
+                        setTemplateMenuExpanded(false);
+                        startInlineNewDoc(dir, kind);
+                      }}
+                      className="w-full px-2.5 py-1 text-left text-[12px] rounded-[6px] hover:bg-[var(--bg-subtle)] truncate"
+                      style={{ color: 'var(--text-2)' }}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                  {customTemplateEntries.map((tplEntry) => (
+                    <button
+                      key={tplEntry.relPath}
+                      type="button"
+                      onClick={() => {
+                        const dir = contextMenu.entry.relPath;
+                        setContextMenu(null);
+                        setTemplateMenuExpanded(false);
+                        void startInlineNewDocFromCustomTemplate(dir, tplEntry);
+                      }}
+                      className="w-full px-2.5 py-1 text-left text-[12px] rounded-[6px] hover:bg-[var(--bg-subtle)] truncate"
+                      style={{ color: 'var(--accent)' }}
+                    >
+                      {stripMdExtension(tplEntry.name)}
+                    </button>
+                  ))}
+                </div>
+              )}
+              <button
+                type="button"
                 onClick={() => {
                   const dir = contextMenu.entry.relPath;
                   setContextMenu(null);
+                  setTemplateMenuExpanded(false);
                   startInlineNewFolder(dir);
                 }}
                 className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-subtle)] flex items-center gap-2"
@@ -9491,11 +9896,25 @@ export function KnowledgeView() {
                 onClick={() => {
                   const dir = contextMenu.entry.relPath;
                   setContextMenu(null);
-                  void handleImportFolder(dir);
+                  setTemplateMenuExpanded(false);
+                  void handleImportMd(dir);
                 }}
                 className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-subtle)] flex items-center gap-2"
               >
                 <Upload className="w-3.5 h-3.5 opacity-70" />
+                {t.kbImportMdHere}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const dir = contextMenu.entry.relPath;
+                  setContextMenu(null);
+                  setTemplateMenuExpanded(false);
+                  void handleImportFolder(dir);
+                }}
+                className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-subtle)] flex items-center gap-2"
+              >
+                <FolderOpen className="w-3.5 h-3.5 opacity-70" />
                 {t.kbImportFolderHere}
               </button>
             </>
@@ -9687,6 +10106,7 @@ export function KnowledgeView() {
                     onClick={() => {
                       const dir = makeExternalRootVirtualPath(rootContextMenu.root.id);
                       setRootContextMenu(null);
+                      setTemplateMenuExpanded(false);
                       expandAncestorDirs(dir);
                       startInlineNewDoc(dir, 'blank');
                     }}
@@ -9697,9 +10117,71 @@ export function KnowledgeView() {
                   </button>
                   <button
                     type="button"
+                    onClick={() => setTemplateMenuExpanded((v) => !v)}
+                    className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-subtle)] flex items-center justify-between gap-2"
+                  >
+                    <span className="inline-flex items-center gap-2">
+                      <FileText className="w-3.5 h-3.5 opacity-70" />
+                      {t.kbNewFromTemplate}
+                    </span>
+                    {templateMenuExpanded ? (
+                      <ChevronDown className="w-3 h-3 opacity-60" />
+                    ) : (
+                      <ChevronRight className="w-3 h-3 opacity-60" />
+                    )}
+                  </button>
+                  {templateMenuExpanded && (
+                    <div className="pl-3 pr-1 py-0.5 space-y-0.5">
+                      {(
+                        [
+                          ['daily', t.kbTplDaily],
+                          ['meeting', t.kbTplMeeting],
+                          ['tech', t.kbTplTech],
+                          ['troubleshoot', t.kbTplTroubleshoot],
+                          ['reading', t.kbTplReading],
+                        ] as Array<[DocTemplateKind, string]>
+                      ).map(([kind, label]) => (
+                        <button
+                          key={kind}
+                          type="button"
+                          onClick={() => {
+                            const dir = makeExternalRootVirtualPath(rootContextMenu.root.id);
+                            setRootContextMenu(null);
+                            setTemplateMenuExpanded(false);
+                            expandAncestorDirs(dir);
+                            startInlineNewDoc(dir, kind);
+                          }}
+                          className="w-full px-2.5 py-1 text-left text-[12px] rounded-[6px] hover:bg-[var(--bg-subtle)] truncate"
+                          style={{ color: 'var(--text-2)' }}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                      {customTemplateEntries.map((tplEntry) => (
+                        <button
+                          key={tplEntry.relPath}
+                          type="button"
+                          onClick={() => {
+                            const dir = makeExternalRootVirtualPath(rootContextMenu.root.id);
+                            setRootContextMenu(null);
+                            setTemplateMenuExpanded(false);
+                            expandAncestorDirs(dir);
+                            void startInlineNewDocFromCustomTemplate(dir, tplEntry);
+                          }}
+                          className="w-full px-2.5 py-1 text-left text-[12px] rounded-[6px] hover:bg-[var(--bg-subtle)] truncate"
+                          style={{ color: 'var(--accent)' }}
+                        >
+                          {stripMdExtension(tplEntry.name)}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  <button
+                    type="button"
                     onClick={() => {
                       const dir = makeExternalRootVirtualPath(rootContextMenu.root.id);
                       setRootContextMenu(null);
+                      setTemplateMenuExpanded(false);
                       expandAncestorDirs(dir);
                       startInlineNewFolder(dir);
                     }}
@@ -9713,11 +10195,25 @@ export function KnowledgeView() {
                     onClick={() => {
                       const dir = makeExternalRootVirtualPath(rootContextMenu.root.id);
                       setRootContextMenu(null);
-                      void handleImportFolder(dir);
+                      setTemplateMenuExpanded(false);
+                      void handleImportMd(dir);
                     }}
                     className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-subtle)] flex items-center gap-2"
                   >
                     <Upload className="w-3.5 h-3.5 opacity-70" />
+                    {t.kbImportMdHere}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const dir = makeExternalRootVirtualPath(rootContextMenu.root.id);
+                      setRootContextMenu(null);
+                      setTemplateMenuExpanded(false);
+                      void handleImportFolder(dir);
+                    }}
+                    className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-subtle)] flex items-center gap-2"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5 opacity-70" />
                     {t.kbImportFolderHere}
                   </button>
                   <div className="my-1" style={{ borderTop: '1px solid var(--hairline-soft)' }} />
@@ -9762,6 +10258,211 @@ export function KnowledgeView() {
                 <X className="w-3.5 h-3.5 opacity-70" />
                 {t.kbRootRemoveFromSidebar}
               </button>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* 「锚点工作区」与「外部工作区」分区头更多图标 / 空白处右键菜单 */}
+      {sectionMenu && (
+        <div
+          ref={sectionMenuRef}
+          data-kb-popover="1"
+          onClick={(e) => e.stopPropagation()}
+          style={{
+            position: 'fixed',
+            top: sectionMenuPos ? sectionMenuPos.top : sectionMenu.y,
+            left: sectionMenuPos ? sectionMenuPos.left : sectionMenu.x,
+            visibility: sectionMenuPos ? 'visible' : 'hidden',
+            zIndex: 48,
+          }}
+          className="w-52 py-1 rounded-[10px] ap-glass-float max-h-[calc(100vh-16px)] overflow-y-auto"
+        >
+          {sectionMenu.section === 'workspace' ? (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  closeAllPopovers();
+                  expandAncestorDirs('');
+                  startInlineNewDoc('', 'blank');
+                }}
+                className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-subtle)] flex items-center gap-2"
+              >
+                <FilePlus className="w-3.5 h-3.5 opacity-70" />
+                {t.kbNewDoc}
+              </button>
+              <button
+                type="button"
+                onClick={() => setTemplateMenuExpanded((v) => !v)}
+                className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-subtle)] flex items-center justify-between gap-2"
+              >
+                <span className="inline-flex items-center gap-2">
+                  <FileText className="w-3.5 h-3.5 opacity-70" />
+                  {t.kbNewFromTemplate}
+                </span>
+                {templateMenuExpanded ? (
+                  <ChevronDown className="w-3 h-3 opacity-60" />
+                ) : (
+                  <ChevronRight className="w-3 h-3 opacity-60" />
+                )}
+              </button>
+              {templateMenuExpanded && (
+                <div className="pl-3 pr-1 py-0.5 space-y-0.5">
+                  {(
+                    [
+                      ['daily', t.kbTplDaily],
+                      ['meeting', t.kbTplMeeting],
+                      ['tech', t.kbTplTech],
+                      ['troubleshoot', t.kbTplTroubleshoot],
+                      ['reading', t.kbTplReading],
+                    ] as Array<[DocTemplateKind, string]>
+                  ).map(([kind, label]) => (
+                    <button
+                      key={kind}
+                      type="button"
+                      onClick={() => {
+                        closeAllPopovers();
+                        expandAncestorDirs('');
+                        startInlineNewDoc('', kind);
+                      }}
+                      className="w-full px-2.5 py-1 text-left text-[12px] rounded-[6px] hover:bg-[var(--bg-subtle)] truncate"
+                      style={{ color: 'var(--text-2)' }}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                  {customTemplateEntries.map((tplEntry) => (
+                    <button
+                      key={tplEntry.relPath}
+                      type="button"
+                      onClick={() => {
+                        closeAllPopovers();
+                        expandAncestorDirs('');
+                        void startInlineNewDocFromCustomTemplate('', tplEntry);
+                      }}
+                      className="w-full px-2.5 py-1 text-left text-[12px] rounded-[6px] hover:bg-[var(--bg-subtle)] truncate"
+                      style={{ color: 'var(--accent)' }}
+                    >
+                      {stripMdExtension(tplEntry.name)}
+                    </button>
+                  ))}
+                </div>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  closeAllPopovers();
+                  expandAncestorDirs('');
+                  startInlineNewFolder('');
+                }}
+                className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-subtle)] flex items-center gap-2"
+              >
+                <FolderPlus className="w-3.5 h-3.5 opacity-70" />
+                {t.kbNewFolder}
+              </button>
+              <div className="my-1" style={{ borderTop: '1px solid var(--hairline-soft)' }} />
+              <button
+                type="button"
+                onClick={() => {
+                  closeAllPopovers();
+                  void handleImportMd('');
+                }}
+                className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-subtle)] flex items-center gap-2"
+              >
+                <Upload className="w-3.5 h-3.5 opacity-70" />
+                {t.kbImportMd}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  closeAllPopovers();
+                  void handleImportFolder('');
+                }}
+                className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-subtle)] flex items-center gap-2"
+              >
+                <FolderOpen className="w-3.5 h-3.5 opacity-70" />
+                {t.kbImportFolder}
+              </button>
+              {isTauriRuntime() && (
+                <>
+                  <div className="my-1" style={{ borderTop: '1px solid var(--hairline-soft)' }} />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      closeAllPopovers();
+                      void storageApi.revealDocEntry('');
+                    }}
+                    className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-subtle)] flex items-center gap-2"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5 opacity-70" />
+                    {t.kbReveal}
+                  </button>
+                </>
+              )}
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  closeAllPopovers();
+                  void handleOpenDocRoot('folder');
+                }}
+                className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-subtle)] flex items-center justify-between gap-2"
+              >
+                <span className="inline-flex items-center gap-2 min-w-0">
+                  <FolderOpen className="w-3.5 h-3.5 opacity-70 shrink-0" />
+                  <span className="truncate">{t.kbOpenFolder}</span>
+                </span>
+                <kbd className="text-[10.5px] font-mono shrink-0" style={{ color: 'var(--text-4)' }}>
+                  {formatShortcutLabel('Mod+Shift+O')}
+                </kbd>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  closeAllPopovers();
+                  void handleOpenDocRoot('file');
+                }}
+                className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-subtle)] flex items-center justify-between gap-2"
+              >
+                <span className="inline-flex items-center gap-2 min-w-0">
+                  <FileText className="w-3.5 h-3.5 opacity-70 shrink-0" />
+                  <span className="truncate">{t.kbOpenFile}</span>
+                </span>
+                <kbd className="text-[10.5px] font-mono shrink-0" style={{ color: 'var(--text-4)' }}>
+                  {formatShortcutLabel('Mod+O')}
+                </kbd>
+              </button>
+              {docRoots.length > 0 && (
+                <>
+                  <div className="my-1" style={{ borderTop: '1px solid var(--hairline-soft)' }} />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      closeAllPopovers();
+                      void refreshDocRoots().then((roots) => refreshTree(roots));
+                    }}
+                    className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-subtle)] flex items-center gap-2"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5 opacity-70" />
+                    {t.kbExternalRefreshAll}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      closeAllPopovers();
+                      void handleUnmountAllDocRoots();
+                    }}
+                    className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-subtle)] flex items-center gap-2"
+                    style={{ color: 'var(--text-2)' }}
+                  >
+                    <X className="w-3.5 h-3.5 opacity-70" />
+                    {t.kbExternalClearAll}
+                  </button>
+                </>
+              )}
             </>
           )}
         </div>

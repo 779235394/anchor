@@ -86,6 +86,7 @@ import {
 import { getDict } from '@/i18n';
 import { isTauriRuntime, registerNativeDropZone, storageApi } from '@/services/storage';
 import { useWorkbenchStore } from '@/store/workbenchStore';
+import { normalizePoeticSkinId } from '@/domain/types';
 import { isImeComposing, useDialogA11y } from '@/hooks/useDialogA11y';
 import {
   createDocImageExtension,
@@ -276,6 +277,8 @@ export function DocMarkdownEditor({
   controlRef,
 }: DocMarkdownEditorProps) {
   const lang = useWorkbenchStore((s) => s.config.lang);
+  // 编辑态与阅读态同源挂载诗境标识，使配色与字体类主题样式在写作时同样生效
+  const docSkin = normalizePoeticSkinId(useWorkbenchStore((s) => s.config.uiSkin));
   const pushToast = useWorkbenchStore((s) => s.pushToast);
   const t = getDict(lang);
   const zh = lang !== 'en';
@@ -4219,6 +4222,7 @@ export function DocMarkdownEditor({
         <div className={maxWidthClass} style={{ paddingBottom: '64px' }}>
           <EditorContent
             editor={editor}
+            data-doc-skin={docSkin}
             className={`ap-prose ap-prose-doc min-h-[420px]${virtualAllSelected ? ' ap-doc-all-selected' : ''}`}
           />
         </div>

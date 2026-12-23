@@ -30,6 +30,14 @@ export interface ParsedVirtualDocPath {
   isRootNode: boolean;
 }
 
+/** 知识库原生文件拖放所处的界面分区 */
+export type ExternalDropSection = 'workspace' | 'external' | 'canvas';
+
+/** 知识库原生文件拖放的结构化执行意图（挂载快捷打开 或 复制导入指定目录） */
+export type ExternalDropIntent =
+  | { kind: 'mount' }
+  | { kind: 'import'; targetDir: string };
+
 /** 挂载新文件夹根时自动并入的旧单文件根迁移记录 */
 export interface AbsorbedFileRoot {
   oldRootId: string;
@@ -122,6 +130,66 @@ export function parseVirtualDocPath(
 /** 判断前端路径是否隶属于外部挂载根 */
 export function isExternalVirtualPath(path: string | null | undefined): boolean {
   return parseVirtualDocPath(path).rootId !== null;
+}
+
+/** 判断路径是否退化为不含根编号的裸保留前缀 `.ext`（严禁退化解析为工作区根目录） */
+export function isReservedExternalPrefixOnly(path: string | null | undefined): boolean {
+  return normalizeRawPath(path) === EXT_ROOT_PREFIX;
+}
+
+/**
+ * 根据原生文件拖放落点所在分区与命中行，确定性判定执行「外部快捷挂载」还是「复制导入到目标目录」。
+ * 严守隔离红线：主画布及外部工作区空白/标题/单文件/失效项一律挂载打开，绝不退化写入锚点工作区。
+ */
+export function resolveExternalDropIntent(params: {
+  section: ExternalDropSection | null;
+  rowPath?: string | null;
+  rowIsDir?: boolean;
+  roots: ReadonlyArray<Pick<DocRootInfo, 'id' | 'kind' | 'available'>>;
+}): ExternalDropIntent | null {
+  const { section, rowPath, rowIsDir, roots } = params;
+  if (!section) return null;
+  if (section === 'canvas') {
+    return { kind: 'mount' };
+  }
+
+  const rawRow = normalizeRawPath(rowPath);
+  if (section === 'workspace') {
+    if (!rawRow || isReservedExternalPrefixOnly(rawRow) || isExternalVirtualPath(rawRow)) {
+      return { kind: 'import', targetDir: '' };
+    }
+    if (rowIsDir) {
+      return { kind: 'import', targetDir: rawRow };
+    }
+    const slashIdx = rawRow.lastIndexOf('/');
+    return {
+      kind: 'import',
+      targetDir: slashIdx === -1 ? '' : rawRow.slice(0, slashIdx),
+    };
+  }
+
+  // 外部工作区：落点在可用外部文件夹根或其内部行上时，按文件系统上下级关系导入至该外部目录（绝不同步远端）；
+  // 落点在外部工作区标题/空白承接区/单文件根/失效外部根上时，一律快捷挂载为外部项。
+  if (!rawRow || isReservedExternalPrefixOnly(rawRow)) {
+    return { kind: 'mount' };
+  }
+  const parsed = parseVirtualDocPath(rawRow);
+  if (!parsed.rootId) {
+    return { kind: 'mount' };
+  }
+  const matchedRoot = roots.find((r) => r.id === parsed.rootId);
+  if (!matchedRoot || !matchedRoot.available || matchedRoot.kind !== 'folder') {
+    return { kind: 'mount' };
+  }
+  if (parsed.isRootNode || rowIsDir) {
+    return { kind: 'import', targetDir: rawRow };
+  }
+  const innerSlash = parsed.relPath.lastIndexOf('/');
+  const targetDir =
+    innerSlash === -1
+      ? makeExternalRootVirtualPath(matchedRoot.id)
+      : toVirtualDocPath(matchedRoot.id, parsed.relPath.slice(0, innerSlash));
+  return { kind: 'import', targetDir };
 }
 
 /** 提取前端路径所属的外部根编号（工作区返回 `null`） */

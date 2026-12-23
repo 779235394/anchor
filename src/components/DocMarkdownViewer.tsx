@@ -8,6 +8,7 @@ import {
   ensureDocumentCodeLanguages,
   getCodeLanguageLabel,
   highlightCodeToHtml,
+  wrapCodeHtmlIntoLines,
 } from '@/services/codeHighlight';
 import { peekCachedMathHtml, renderMathToHtml } from '@/services/mathRender';
 import {
@@ -567,13 +568,19 @@ export function DocMarkdownViewer({
       if (pre.dataset.codeCardEnhanced === '1') continue;
       pre.dataset.codeCardEnhanced = '1';
 
-      // 保持与 ProseMirror 编辑态尾部换行高度严格对齐（不污染剪贴板复制的原始代码）
-      let trailingBreak: HTMLBRElement | null = null;
-      if (codeEl && (rawCode === '' || rawCode.endsWith('\n'))) {
-        trailingBreak = document.createElement('br');
-        trailingBreak.className = 'ap-code-trailing-break';
-        trailingBreak.setAttribute('aria-hidden', 'true');
-        codeEl.appendChild(trailingBreak);
+      // 按逻辑行包裹 `.ap-code-line` 以支持折行续行缩进，并在尾部空行保留 `<br>` 与 ProseMirror 高度对齐
+      const origCodeHtml = codeEl ? codeEl.innerHTML : null;
+      if (codeEl && origCodeHtml !== null) {
+        codeEl.innerHTML = wrapCodeHtmlIntoLines(origCodeHtml);
+        if (rawCode === '' || rawCode.endsWith('\n')) {
+          const lastLine = codeEl.lastElementChild;
+          if (lastLine) {
+            const trailingBreak = document.createElement('br');
+            trailingBreak.className = 'ap-code-trailing-break';
+            trailingBreak.setAttribute('aria-hidden', 'true');
+            lastLine.appendChild(trailingBreak);
+          }
+        }
       }
 
       const card = document.createElement('div');
@@ -588,14 +595,15 @@ export function DocMarkdownViewer({
       } else {
         langSpan.textContent = zh ? '纯文本' : 'Plain Text';
       }
-      langSpan.style.cssText = 'color:var(--text-3);font-family:ui-monospace,monospace;';
+      langSpan.style.cssText = 'color:var(--code-operator);font-family:ui-monospace,monospace;';
       header.appendChild(langSpan);
 
       const actions = document.createElement('div');
       actions.style.cssText = 'display:inline-flex;align-items:center;gap:6px;';
 
+      // 按钮配色基于代码卡前景色派生，兼顾浅色代码卡与「茂林修竹」「红炉点雪」深色代码卡
       const actionBtnStyle =
-        'padding:2px 6px;border-radius:5px;background:var(--bg-card);border:1px solid var(--hairline);color:var(--text-3);cursor:pointer;font-size:11px;';
+        'padding:2px 6px;border-radius:5px;background:color-mix(in srgb, var(--code-fg) 8%, transparent);border:1px solid color-mix(in srgb, var(--code-fg) 18%, transparent);color:var(--code-operator);cursor:pointer;font-size:11px;';
 
       const lineBtn = document.createElement('button');
       lineBtn.type = 'button';
@@ -607,13 +615,13 @@ export function DocMarkdownViewer({
       wrapBtn.type = 'button';
       wrapBtn.textContent = zh ? '折行' : 'Wrap';
       wrapBtn.style.cssText = actionBtnStyle;
-      wrapBtn.style.color = 'var(--accent)';
+      wrapBtn.style.color = 'var(--code-keyword)';
 
       const copyBtn = document.createElement('button');
       copyBtn.type = 'button';
       copyBtn.textContent = t.kbCodeCopy;
       copyBtn.style.cssText =
-        'padding:2px 7px;border-radius:5px;background:var(--bg-card);border:1px solid var(--hairline);color:var(--text-2);cursor:pointer;font-size:11px;';
+        'padding:2px 7px;border-radius:5px;background:color-mix(in srgb, var(--code-fg) 8%, transparent);border:1px solid color-mix(in srgb, var(--code-fg) 18%, transparent);color:var(--code-fg);cursor:pointer;font-size:11px;';
 
       actions.appendChild(lineBtn);
       actions.appendChild(wrapBtn);
@@ -649,17 +657,17 @@ export function DocMarkdownViewer({
           gutter.textContent = nums.join('\n');
           gutter.style.whiteSpace = 'pre';
           gutter.style.display = 'block';
-          lineBtn.style.color = 'var(--accent)';
+          lineBtn.style.color = 'var(--code-keyword)';
         } else {
           gutter.style.display = 'none';
-          lineBtn.style.color = 'var(--text-3)';
+          lineBtn.style.color = 'var(--code-operator)';
         }
         if (wrapOn) {
           pre.classList.remove('ap-code-nowrap');
-          wrapBtn.style.color = 'var(--accent)';
+          wrapBtn.style.color = 'var(--code-keyword)';
         } else {
           pre.classList.add('ap-code-nowrap');
-          wrapBtn.style.color = 'var(--text-4)';
+          wrapBtn.style.color = 'var(--code-operator)';
         }
       };
 
@@ -698,7 +706,9 @@ export function DocMarkdownViewer({
         lineBtn.removeEventListener('click', onLineClick);
         wrapBtn.removeEventListener('click', onWrapClick);
         copyBtn.removeEventListener('click', onCopyClick);
-        trailingBreak?.remove();
+        if (codeEl && origCodeHtml !== null) {
+          codeEl.innerHTML = origCodeHtml;
+        }
         pre.classList.remove('ap-code-nowrap');
         if (card.parentNode) {
           card.parentNode.insertBefore(pre, card);

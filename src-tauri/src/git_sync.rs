@@ -1420,4 +1420,91 @@ mod tests {
             assert_eq!(tasks[0]["title"], "Local first task");
         }
     }
+
+    #[test]
+    fn external_roots_and_nested_external_imports_never_push_to_remote() {
+        if find_git_binary().is_none() {
+            return;
+        }
+        use crate::doc_roots::{
+            handle_system_open_path, prune_overlapping_roots_for_data_dirs, resolve_doc_root,
+            save_external_doc_asset_bytes,
+        };
+        use crate::docs::{import_md_folder_in_root, write_doc_file_in_root};
+        use crate::storage::AppConfig;
+
+        let tmp = TempDir::new().unwrap();
+        let bare = tmp.path().join("remote.git");
+        let git_ws = tmp.path().join("Anchor-Git");
+        let local_ws = tmp.path().join("Anchor-Local");
+        let ext_a = tmp.path().join("External-A");
+        let ext_b = tmp.path().join("External-B");
+        let ext_single = tmp.path().join("standalone.md");
+        fs::create_dir_all(&bare).unwrap();
+        fs::create_dir_all(git_ws.join("docs")).unwrap();
+        fs::create_dir_all(&local_ws).unwrap();
+        fs::create_dir_all(&ext_a).unwrap();
+        fs::create_dir_all(&ext_b).unwrap();
+        fs::write(ext_a.join("a.md"), "# External A\n").unwrap();
+        fs::write(ext_b.join("b.md"), "# External B\n").unwrap();
+        fs::write(&ext_single, "# Standalone Secret\n").unwrap();
+        fs::write(git_ws.join("docs").join("ws.md"), "# Workspace Doc\n").unwrap();
+
+        run_git(Some(&bare), &["init", "--bare"], None).unwrap();
+        let remote_url = bare.to_string_lossy().to_string();
+        let tracker = SelfWriteTracker::default();
+        let auth = GitAuth::default();
+        git_init_bind(&git_ws, &remote_url, "main").unwrap();
+
+        let mut cfg = AppConfig::default_with_dir(local_ws.clone());
+        cfg.storage_mode = "git".to_string();
+        cfg.local_data_dir = local_ws.to_string_lossy().to_string();
+        cfg.git_data_dir = git_ws.to_string_lossy().to_string();
+        cfg.data_dir = cfg.git_data_dir.clone();
+
+        // 1. 挂载外部文件夹 A 与外部单文件（模拟拖入外部工作区/主画布）
+        let open_a = handle_system_open_path(&mut cfg, &ext_a);
+        assert_eq!(open_a.kind, "externalFolder");
+        let root_a_id = open_a.root_id.unwrap();
+        let open_single = handle_system_open_path(&mut cfg, &ext_single);
+        assert_eq!(open_single.kind, "externalDoc");
+
+        // 2. 将外部文件夹 B 导入到外部文件夹 A 下（上下级关系），编辑文档并写入 .assets 图片
+        let root_a = resolve_doc_root(&cfg, Some(&root_a_id)).unwrap();
+        let imported = import_md_folder_in_root(&root_a, &ext_b, "", &tracker).unwrap();
+        assert_eq!(imported.imported_docs.len(), 1);
+        write_doc_file_in_root(&root_a, "a.md", "# External A Updated\n", &tracker).unwrap();
+        save_external_doc_asset_bytes(
+            &root_a,
+            "a.md",
+            "shot.png",
+            &[0x89, b'P', b'N', b'G'],
+            &tracker,
+        )
+        .unwrap();
+
+        // 3. 对锚点工作区执行 Git 推送，远端裸仓严禁出现任何外部文件或图片
+        git_commit_and_push(&git_ws, "main", Some("workspace sync"), &auth).unwrap();
+        let remote_files = run_git(Some(&bare), &["ls-tree", "-r", "--name-only", "main"], None).unwrap();
+        let lines: Vec<&str> = remote_files.lines().collect();
+        assert!(lines.contains(&"docs/ws.md"));
+        assert!(!lines.iter().any(|f| {
+            f.contains("External-A")
+                || f.contains("External-B")
+                || f.contains("standalone")
+                || f.contains("a.md")
+                || f.contains("b.md")
+                || f.contains("shot.png")
+        }));
+
+        // 4. 若后续克隆到已挂载外部根子目录，prune_overlapping_roots_for_data_dirs 必须自动卸载重叠根且不删磁盘文件
+        let nested_clone_target = ext_a.join("cloned-ws");
+        fs::create_dir_all(&nested_clone_target).unwrap();
+        cfg.git_data_dir = nested_clone_target.to_string_lossy().to_string();
+        cfg.data_dir = cfg.git_data_dir.clone();
+        let pruned = prune_overlapping_roots_for_data_dirs(&mut cfg);
+        assert_eq!(pruned.len(), 1);
+        assert_eq!(pruned[0].id, root_a_id);
+        assert!(ext_a.join("a.md").is_file());
+    }
 }

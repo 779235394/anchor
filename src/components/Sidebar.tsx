@@ -25,6 +25,7 @@ import { getDict } from '@/i18n';
 import { isTauriRuntime } from '@/services/storage';
 import { useWorkbenchStore } from '@/store/workbenchStore';
 import { TodayGauge } from '@/components/TodayGauge';
+import { formatShortcutCaps } from '@/components/ShortcutRecorder';
 
 /** 判断当前是否运行于 macOS 桌面端（用于顶部红黄绿灯避让区） */
 function isMacDesktop(): boolean {
@@ -34,12 +35,9 @@ function isMacDesktop(): boolean {
 
 /** 将平台快捷键格式收敛为简洁 DIN 符号提示 */
 function formatShortcutBadge(shortcut: string, mac: boolean): string {
-  if (!shortcut) return '';
-  if (!mac) return shortcut;
-  return shortcut
-    .replace(/Alt\+/gi, '⌥')
-    .replace(/Shift\+/gi, '⇧')
-    .replace(/CmdOrCtrl\+|CommandOrControl\+|Ctrl\+/gi, '⌘');
+  const caps = formatShortcutCaps(shortcut, mac);
+  if (caps.length === 0) return '';
+  return mac ? caps.join('') : caps.join('+');
 }
 
 const SIDEBAR_COLLAPSED_STORAGE_KEY = 'anchor_sidebar_collapsed_v1';

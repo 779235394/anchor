@@ -299,3 +299,50 @@ export function highlightCodeToHtml(code: string, rawLang?: string): string {
   }
   return html;
 }
+
+/**
+ * 将已高亮/转义的代码 HTML 按逻辑换行拆分为逐行 `.ap-code-line` 块，
+ * 供折行状态下实现续行悬挂缩进，同时正确闭合与重开跨行语法 `<span>`。
+ */
+export function wrapCodeHtmlIntoLines(html: string): string {
+  const src = html || '';
+  const openTags: string[] = [];
+  const tokenRe = /(<span\b[^>]*>|<\/span>|\n)/g;
+  let out = '<span class="ap-code-line">';
+  let lastIndex = 0;
+  let m: RegExpExecArray | null;
+
+  while ((m = tokenRe.exec(src)) !== null) {
+    if (m.index > lastIndex) {
+      out += src.slice(lastIndex, m.index);
+    }
+    const tok = m[0];
+    if (tok === '\n') {
+      if (openTags.length > 0) {
+        out += '</span>'.repeat(openTags.length);
+      }
+      out += '</span><span class="ap-code-line">';
+      if (openTags.length > 0) {
+        out += openTags.join('');
+      }
+    } else if (tok === '</span>') {
+      if (openTags.length > 0) {
+        openTags.pop();
+        out += tok;
+      }
+    } else {
+      openTags.push(tok);
+      out += tok;
+    }
+    lastIndex = tokenRe.lastIndex;
+  }
+
+  if (lastIndex < src.length) {
+    out += src.slice(lastIndex);
+  }
+  if (openTags.length > 0) {
+    out += '</span>'.repeat(openTags.length);
+  }
+  out += '</span>';
+  return out;
+}

@@ -15,6 +15,7 @@ import type { DocEntry, DocFileContent, DocSearchHit } from '@/domain/docs';
 import { computeAttachmentRelPath, getBaseName, normalizeDocRelPath } from '@/domain/docs';
 import {
   deriveImageAltFromFileName,
+  isReservedExternalPrefixOnly,
   parseVirtualDocPath,
   toVirtualDocPath,
   type DocRootInfo,
@@ -548,6 +549,12 @@ export const storageApi = {
     return invoke<SystemOpenPathResult[]>('take_pending_open_paths_cmd');
   },
 
+  /** 将原生拖入外部工作区或主画布的本地路径直接原地挂载打开（绝不复制到工作区目录） */
+  async openDocPaths(paths: string[]): Promise<SystemOpenPathResult[]> {
+    if (!isTauriRuntime() || paths.length === 0) return [];
+    return invoke<SystemOpenPathResult[]>('open_doc_paths_cmd', { paths });
+  },
+
   // ================= KNOWLEDGE BASE / MARKDOWN DOCS =================
   /** 列出工作区或指定外部根的目录树（外部根结果自动附加 `.ext/<rootId>/` 虚拟前缀） */
   async listDocsTree(rootId?: string | null): Promise<DocEntry[]> {
@@ -691,6 +698,9 @@ export const storageApi = {
   },
 
   async importMdFiles(targetDirVirtualPath: string): Promise<DocEntry[]> {
+    if (isReservedExternalPrefixOnly(targetDirVirtualPath)) {
+      throw new Error('目标目录路径无效，已阻止误导入锚点工作区');
+    }
     if (isTauriRuntime()) {
       const parsed = parseVirtualDocPath(targetDirVirtualPath);
       const entries = await invoke<DocEntry[]>('import_md_files_cmd', {
@@ -711,6 +721,9 @@ export const storageApi = {
     importedDocs: DocEntry[];
     skippedCount: number;
   } | null> {
+    if (isReservedExternalPrefixOnly(targetDirVirtualPath)) {
+      throw new Error('目标目录路径无效，已阻止误导入锚点工作区');
+    }
     if (isTauriRuntime()) {
       const parsed = parseVirtualDocPath(targetDirVirtualPath);
       const res = await invoke<{
@@ -744,6 +757,9 @@ export const storageApi = {
     importedFolders: string[];
     skippedCount: number;
   }> {
+    if (isReservedExternalPrefixOnly(targetDirVirtualPath)) {
+      throw new Error('目标目录路径无效，已阻止误导入锚点工作区');
+    }
     if (isTauriRuntime()) {
       const parsed = parseVirtualDocPath(targetDirVirtualPath);
       const res = await invoke<{

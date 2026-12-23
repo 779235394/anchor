@@ -224,8 +224,10 @@ function readSavedKnowledgePrefs(): SavedKnowledgePrefs {
 /** 按工作区维度持久化的知识库目录展开态与打开文档会话 */
 export interface SavedKnowledgeWorkspaceSession {
   expandedDirs: Record<string, boolean>;
-  /** 多根目录树下处于折叠态的根节点集合（键为 `__workspace__` 或外部根 `id`） */
+  /** 多根目录树下处于折叠态的根节点与分区集合（键为 `__workspace__`、`__external_section__` 或外部根 `id`） */
   collapsedRoots?: Record<string, boolean>;
+  /** 左侧外部工作区固定分屏高度（像素，仅本机记忆） */
+  externalSectionHeight?: number;
   lastActiveDocPath: string | null;
   openTabs: string[];
   pinnedTabs: string[];
@@ -258,9 +260,16 @@ export function readKnowledgeWorkspaceSession(
         if (v === true) collapsedRoots[k] = true;
       }
     }
+    const externalSectionHeight =
+      typeof hit.externalSectionHeight === 'number' &&
+      Number.isFinite(hit.externalSectionHeight) &&
+      hit.externalSectionHeight >= 100
+        ? Math.round(hit.externalSectionHeight)
+        : undefined;
     return {
       expandedDirs,
       collapsedRoots,
+      externalSectionHeight,
       lastActiveDocPath: typeof hit.lastActiveDocPath === 'string' ? hit.lastActiveDocPath : null,
       openTabs: Array.isArray(hit.openTabs)
         ? hit.openTabs.filter((x): x is string => typeof x === 'string')
@@ -299,6 +308,10 @@ export function writeKnowledgeWorkspaceSession(
     all[scopeKey] = {
       expandedDirs: compactExpanded,
       collapsedRoots: compactCollapsedRoots,
+      ...(typeof session.externalSectionHeight === 'number' &&
+      Number.isFinite(session.externalSectionHeight)
+        ? { externalSectionHeight: Math.round(session.externalSectionHeight) }
+        : {}),
       lastActiveDocPath: session.lastActiveDocPath,
       openTabs: session.openTabs.slice(0, 24),
       pinnedTabs: session.pinnedTabs.slice(0, 24),

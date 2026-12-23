@@ -16,9 +16,11 @@ import {
   filterWorkspaceDocOrder,
   getDocRootId,
   isExternalVirtualPath,
+  isReservedExternalPrefixOnly,
   isSameDocRoot,
   makeExternalRootVirtualPath,
   parseVirtualDocPath,
+  resolveExternalDropIntent,
   toVirtualDocPath,
 } from '../docRoots';
 
@@ -193,5 +195,102 @@ describe('docRoots domain helpers', () => {
       '参见 [另一篇](./other.markdown#概览) 和 ![图](./local/pic.png)',
     );
     expect(refs).toEqual([{ rawPath: './local/pic.png', kind: 'relative', isImage: true }]);
+  });
+
+  it('routes native drops strictly by partition and never degrades external drops into workspace', () => {
+    const roots = [
+      { id: 'folderA', kind: 'folder' as const, available: true },
+      { id: 'singleF', kind: 'file' as const, available: true },
+      { id: 'deadR', kind: 'folder' as const, available: false },
+    ];
+
+    expect(isReservedExternalPrefixOnly('.ext')).toBe(true);
+    expect(isReservedExternalPrefixOnly('.ext/')).toBe(true);
+    expect(isReservedExternalPrefixOnly('.ext/folderA')).toBe(false);
+    expect(isReservedExternalPrefixOnly('')).toBe(false);
+
+    // 右侧主画布一律快捷挂载为外部项
+    expect(resolveExternalDropIntent({ section: 'canvas', roots })).toEqual({ kind: 'mount' });
+    expect(
+      resolveExternalDropIntent({ section: 'canvas', rowPath: '工作/方案.md', rowIsDir: false, roots }),
+    ).toEqual({ kind: 'mount' });
+
+    // 左侧锚点工作区：空白/目录/文件均导入锚点工作区对应目录
+    expect(resolveExternalDropIntent({ section: 'workspace', roots })).toEqual({
+      kind: 'import',
+      targetDir: '',
+    });
+    expect(
+      resolveExternalDropIntent({ section: 'workspace', rowPath: '工作', rowIsDir: true, roots }),
+    ).toEqual({ kind: 'import', targetDir: '工作' });
+    expect(
+      resolveExternalDropIntent({
+        section: 'workspace',
+        rowPath: '工作/方案.md',
+        rowIsDir: false,
+        roots,
+      }),
+    ).toEqual({ kind: 'import', targetDir: '工作' });
+
+    // 左侧外部工作区：空白、单文件根、失效外部根、裸 .ext 一律走外部挂载（绝不退化写入锚点工作区）
+    expect(resolveExternalDropIntent({ section: 'external', roots })).toEqual({ kind: 'mount' });
+    expect(
+      resolveExternalDropIntent({
+        section: 'external',
+        rowPath: '.ext/singleF/note.md',
+        rowIsDir: false,
+        roots,
+      }),
+    ).toEqual({ kind: 'mount' });
+    expect(
+      resolveExternalDropIntent({
+        section: 'external',
+        rowPath: '.ext/deadR',
+        rowIsDir: false,
+        roots,
+      }),
+    ).toEqual({ kind: 'mount' });
+    expect(
+      resolveExternalDropIntent({
+        section: 'external',
+        rowPath: '.ext',
+        rowIsDir: false,
+        roots,
+      }),
+    ).toEqual({ kind: 'mount' });
+
+    // 左侧外部工作区：拖到可用外部文件夹 A 根、子目录或内部文档行上 → 归属 A 形成上下级导入（仍不同步远端）
+    expect(
+      resolveExternalDropIntent({
+        section: 'external',
+        rowPath: '.ext/folderA',
+        rowIsDir: true,
+        roots,
+      }),
+    ).toEqual({ kind: 'import', targetDir: '.ext/folderA' });
+    expect(
+      resolveExternalDropIntent({
+        section: 'external',
+        rowPath: '.ext/folderA/sub',
+        rowIsDir: true,
+        roots,
+      }),
+    ).toEqual({ kind: 'import', targetDir: '.ext/folderA/sub' });
+    expect(
+      resolveExternalDropIntent({
+        section: 'external',
+        rowPath: '.ext/folderA/sub/doc.md',
+        rowIsDir: false,
+        roots,
+      }),
+    ).toEqual({ kind: 'import', targetDir: '.ext/folderA/sub' });
+    expect(
+      resolveExternalDropIntent({
+        section: 'external',
+        rowPath: '.ext/folderA/root-doc.md',
+        rowIsDir: false,
+        roots,
+      }),
+    ).toEqual({ kind: 'import', targetDir: '.ext/folderA' });
   });
 });

@@ -546,7 +546,7 @@ pub fn validate_global_shortcuts(spec: &GlobalShortcutsSpec) -> Result<(), Strin
         for &(label_b, sc_b) in &parsed_active[(i + 1)..] {
             if sc_a == sc_b {
                 return Err(format!(
-                    "{label_a}与{label_b}的全局快捷键不能相同，请换一个组合键"
+                    "{label_a}与{label_b}的全局快捷键不能相同，请换一个快捷键"
                 ));
             }
         }

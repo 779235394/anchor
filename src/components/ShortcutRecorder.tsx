@@ -33,15 +33,92 @@ const CODE_TO_KEY: Record<string, string> = {
   Enter: 'Enter',
   Backspace: 'Backspace',
   Tab: 'Tab',
+  Delete: 'Delete',
+  Insert: 'Insert',
+  Home: 'Home',
+  End: 'End',
+  PageUp: 'PageUp',
+  PageDown: 'PageDown',
+  ArrowUp: 'ArrowUp',
+  ArrowDown: 'ArrowDown',
+  ArrowLeft: 'ArrowLeft',
+  ArrowRight: 'ArrowRight',
+  CapsLock: 'CapsLock',
+  NumLock: 'NumLock',
+  ScrollLock: 'ScrollLock',
+  PrintScreen: 'PrintScreen',
+  Pause: 'Pause',
+  Escape: 'Escape',
+  NumpadAdd: 'NumpadAdd',
+  NumpadSubtract: 'NumpadSubtract',
+  NumpadMultiply: 'NumpadMultiply',
+  NumpadDivide: 'NumpadDivide',
+  NumpadDecimal: 'NumpadDecimal',
+  NumpadEnter: 'NumpadEnter',
+  NumpadEqual: 'NumpadEqual',
+  AudioVolumeUp: 'AudioVolumeUp',
+  AudioVolumeDown: 'AudioVolumeDown',
+  AudioVolumeMute: 'AudioVolumeMute',
+  MediaPlay: 'MediaPlay',
+  MediaPause: 'MediaPause',
+  MediaPlayPause: 'MediaPlayPause',
+  MediaStop: 'MediaStop',
+  MediaTrackNext: 'MediaTrackNext',
+  MediaTrackPrevious: 'MediaTrackPrevious',
 };
 
+const KEY_CAP_LABELS: Record<string, string> = {
+  space: 'Space',
+  minus: '-',
+  equal: '=',
+  bracketleft: '[',
+  bracketright: ']',
+  backslash: '\\',
+  semicolon: ';',
+  quote: "'",
+  comma: ',',
+  period: '.',
+  slash: '/',
+  backquote: '`',
+  escape: 'Esc',
+  delete: 'Del',
+  insert: 'Ins',
+  pageup: 'PgUp',
+  pagedown: 'PgDn',
+  arrowup: '↑',
+  arrowdown: '↓',
+  arrowleft: '←',
+  arrowright: '→',
+  printscreen: 'PrtSc',
+  scrolllock: 'ScrLk',
+  numpadadd: 'Num+',
+  numpadsubtract: 'Num-',
+  numpadmultiply: 'Num*',
+  numpaddivide: 'Num/',
+  numpaddecimal: 'Num.',
+  numpadenter: 'NumEnter',
+  numpadequal: 'Num=',
+  audiovolumeup: 'Vol+',
+  audiovolumedown: 'Vol-',
+  audiovolumemute: 'Mute',
+  mediaplay: 'Play',
+  mediapause: 'Pause',
+  mediaplaypause: 'Play/Pause',
+  mediastop: 'Stop',
+  mediatracknext: 'Next',
+  mediatrackprevious: 'Prev',
+};
+
+/** 将浏览器物理键码映射为 Tauri global-hotkey 可解析的主键名称 */
 function codeToPrimaryKey(code: string): string | null {
   if (/^Key[A-Z]$/.test(code)) return code.slice(3);
   if (/^Digit[0-9]$/.test(code)) return code.slice(5);
-  if (/^F([1-9]|1[0-2])$/.test(code)) return code;
+  if (/^Numpad[0-9]$/.test(code)) return code;
+  if (/^F([1-9]|1[0-9]|2[0-4])$/.test(code)) return code;
   return CODE_TO_KEY[code] || null;
 }
 
+/** 将标准快捷键字符串拆分为适配当前平台的键帽显示文本数组 */
 export function formatShortcutCaps(shortcut: string, mac = isMacPlatform()): string[] {
   if (!shortcut) return [];
   return shortcut
@@ -56,7 +133,9 @@ export function formatShortcutCaps(shortcut: string, mac = isMacPlatform()): str
       if (low === 'control' || low === 'ctrl') return mac ? '⌃' : 'Ctrl';
       if (low === 'alt' || low === 'option') return mac ? '⌥' : 'Alt';
       if (low === 'shift') return mac ? '⇧' : 'Shift';
-      if (low === 'space') return 'Space';
+      if (low === 'backspace') return mac ? '⌫' : 'Backspace';
+      if (/^numpad[0-9]$/.test(low)) return `Num${low.slice(6)}`;
+      if (KEY_CAP_LABELS[low]) return KEY_CAP_LABELS[low];
       return part.length === 1 ? part.toUpperCase() : part;
     });
 }
@@ -69,6 +148,7 @@ interface ShortcutRecorderProps {
   onChange: (nextShortcut: string) => Promise<{ ok: boolean; error?: string }>;
 }
 
+/** 全局快捷键录制组件：支持任意单个非修饰键及任意修饰键组合，按单独 Esc 取消录制 */
 export function ShortcutRecorder({
   value,
   defaultValue,
@@ -100,14 +180,6 @@ export function ShortcutRecorder({
       const primary = codeToPrimaryKey(e.code);
       if (!primary) return;
 
-      const hasMainMod = e.metaKey || e.ctrlKey || e.altKey;
-      const isFunctionOrSpace = primary === 'Space' || /^F\d+$/.test(primary);
-
-      if (!hasMainMod && !(e.shiftKey && isFunctionOrSpace)) {
-        setError(t.qcNeedModifier);
-        return;
-      }
-
       const parts: string[] = [];
       if (mac) {
         if (e.metaKey) parts.push('CommandOrControl');
@@ -134,10 +206,31 @@ export function ShortcutRecorder({
 
     window.addEventListener('keydown', handleKeyDown, true);
     return () => window.removeEventListener('keydown', handleKeyDown, true);
-  }, [recording, mac, onChange, t.qcNeedModifier]);
+  }, [recording, mac, onChange]);
 
   const caps = formatShortcutCaps(value, mac);
   const defaultSc = defaultValue || defaultQuickCaptureShortcut();
+
+  let recorderBody: React.ReactNode = <span>{t.qcRecordBtn}</span>;
+  if (recording) {
+    recorderBody = <span>{t.qcRecordingHint}</span>;
+  } else if (caps.length > 0) {
+    recorderBody = (
+      <span className="inline-flex items-center gap-1">
+        {caps.map((cap, idx) => (
+          <kbd
+            key={`${cap}-${idx}`}
+            className="ap-kbd ap-din px-2 py-0.5 text-[12px] font-semibold"
+            style={{
+              color: 'var(--text-1)',
+            }}
+          >
+            {cap}
+          </kbd>
+        ))}
+      </span>
+    );
+  }
 
   return (
     <div className="space-y-2">
@@ -159,25 +252,7 @@ export function ShortcutRecorder({
           }}
         >
           <Keyboard className="w-4 h-4 shrink-0" />
-          {recording ? (
-            <span>{t.qcRecordingHint}</span>
-          ) : caps.length > 0 ? (
-            <span className="inline-flex items-center gap-1">
-              {caps.map((cap, idx) => (
-                <kbd
-                  key={`${cap}-${idx}`}
-                  className="ap-kbd ap-din px-2 py-0.5 text-[12px] font-semibold"
-                  style={{
-                    color: 'var(--text-1)',
-                  }}
-                >
-                  {cap}
-                </kbd>
-              ))}
-            </span>
-          ) : (
-            <span>{t.qcRecordBtn}</span>
-          )}
+          {recorderBody}
         </button>
 
         {!recording && (

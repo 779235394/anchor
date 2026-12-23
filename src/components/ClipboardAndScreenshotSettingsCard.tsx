@@ -396,15 +396,8 @@ export const ClipboardAndScreenshotSettingsCard: React.FC<ClipboardAndScreenshot
             </div>
 
             <div className="flex items-center justify-between gap-4">
-              <div>
-                <div className="text-[13.5px] font-medium">
-                  {zh ? '启用系统剪贴板监听与晾衣绳浮窗' : 'Enable Clipboard History & Clothesline'}
-                </div>
-                <div className="text-[12px]" style={{ color: 'var(--text-3)' }}>
-                  {zh
-                    ? '自动收录全系统任意应用的复制内容与本软件截图，点击卡片直接粘贴回原窗口'
-                    : 'Records copies across all apps & Anchor screenshots; clicking a card auto-pastes back.'}
-                </div>
+              <div className="text-[13.5px] font-medium">
+                {zh ? '启用系统剪贴板监听与晾衣绳浮窗' : 'Enable Clipboard History & Clothesline'}
               </div>
               <TogglePill
                 checked={clipboardEnabled}
@@ -449,15 +442,8 @@ export const ClipboardAndScreenshotSettingsCard: React.FC<ClipboardAndScreenshot
             </div>
 
             <div className="flex items-center justify-between gap-4">
-              <div>
-                <div className="text-[13.5px] font-medium">
-                  {zh ? '启用全局截图快捷键' : 'Enable Global Screenshot Shortcut'}
-                </div>
-                <div className="text-[12px]" style={{ color: 'var(--text-3)' }}>
-                  {zh
-                    ? '支持自由框选、8× 放大镜按 C 取色、标注、原位提字划选、本地离线翻译与屏幕贴图'
-                    : 'Freeform selection, 8× color magnifier (C), annotations, in-place OCR text selection, offline translation, and floating screen pins.'}
-                </div>
+              <div className="text-[13.5px] font-medium">
+                {zh ? '启用全局截图快捷键' : 'Enable Global Screenshot Shortcut'}
               </div>
               <TogglePill
                 checked={screenshotEnabled}

@@ -641,8 +641,10 @@ function CodeBlockNodeView({ node, updateAttributes, editor, getPos }: NodeViewP
             }}
             className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[5px] font-mono text-[11.5px] hover:bg-[var(--bg-subtle-hover)] ap-ease"
             style={{
-              color: langMenuOpen ? 'var(--accent)' : 'var(--text-2)',
-              background: langMenuOpen ? 'var(--accent-soft)' : 'transparent',
+              color: langMenuOpen ? 'var(--code-keyword)' : 'var(--code-fg)',
+              background: langMenuOpen
+                ? 'color-mix(in srgb, var(--code-fg) 12%, transparent)'
+                : 'transparent',
             }}
           >
             <Code2 className="w-3 h-3 opacity-70" />
@@ -779,8 +781,10 @@ function CodeBlockNodeView({ node, updateAttributes, editor, getPos }: NodeViewP
                 }}
                 className="inline-flex items-center px-1.5 py-0.5 rounded-[5px] text-[11px] hover:bg-[var(--bg-subtle-hover)]"
                 style={{
-                  color: showLineNumbers ? 'var(--accent)' : 'var(--text-3)',
-                  background: showLineNumbers ? 'var(--accent-soft)' : 'transparent',
+                  color: showLineNumbers ? 'var(--code-keyword)' : 'var(--code-operator)',
+                  background: showLineNumbers
+                    ? 'color-mix(in srgb, var(--code-fg) 12%, transparent)'
+                    : 'transparent',
                 }}
                 title={zh ? '切换行号' : 'Toggle line numbers'}
               >
@@ -797,8 +801,10 @@ function CodeBlockNodeView({ node, updateAttributes, editor, getPos }: NodeViewP
                 }}
                 className="inline-flex items-center px-1.5 py-0.5 rounded-[5px] text-[11px] hover:bg-[var(--bg-subtle-hover)]"
                 style={{
-                  color: wrapLines ? 'var(--accent)' : 'var(--text-3)',
-                  background: wrapLines ? 'var(--accent-soft)' : 'transparent',
+                  color: wrapLines ? 'var(--code-keyword)' : 'var(--code-operator)',
+                  background: wrapLines
+                    ? 'color-mix(in srgb, var(--code-fg) 12%, transparent)'
+                    : 'transparent',
                 }}
                 title={zh ? '自动折行' : 'Toggle word wrap'}
               >
@@ -811,7 +817,7 @@ function CodeBlockNodeView({ node, updateAttributes, editor, getPos }: NodeViewP
             type="button"
             onClick={handleCopyCode}
             className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[5px] text-[11px] hover:bg-[var(--bg-subtle-hover)]"
-            style={{ color: copied ? 'var(--status-green)' : 'var(--text-2)' }}
+            style={{ color: copied ? 'var(--code-string)' : 'var(--code-fg)' }}
           >
             {copied ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
             <span>{copyLabel}</span>

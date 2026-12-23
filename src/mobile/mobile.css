@@ -57,21 +57,39 @@
     margin: 0.75em 0 0.35em;
   }
   .m-md-prose h4 {
-    font-size: 1em;
+    font-size: 1.05em;
     font-weight: 600;
     margin: 0.7em 0 0.3em;
   }
   .m-md-prose h5 {
-    font-size: 0.94em;
+    font-size: 1em;
     font-weight: 600;
     margin: 0.65em 0 0.25em;
     color: var(--text-2);
   }
   .m-md-prose h6 {
-    font-size: 0.88em;
+    font-size: 0.94em;
     font-weight: 600;
     margin: 0.6em 0 0.25em;
-    color: var(--text-3);
+    color: var(--text-2);
+    letter-spacing: 0.04em;
+  }
+  .m-md-prose strong {
+    font-weight: 700;
+    color: var(--md-strong);
+  }
+  .m-md-prose em {
+    font-style: normal;
+    -webkit-text-emphasis: filled dot;
+    text-emphasis: filled dot;
+    -webkit-text-emphasis-position: under;
+    text-emphasis-position: under right;
+  }
+  .m-md-prose mark {
+    background: var(--md-mark-bg);
+    color: inherit;
+    padding: 0.05em 0.26em;
+    border-radius: 4px;
   }
   .m-md-prose p {
     margin: 0.55em 0;
@@ -140,8 +158,36 @@
     font-size: 0.86em;
     padding: 0.12em 0.38em;
     border-radius: 5px;
-    background: color-mix(in srgb, var(--accent) 13%, transparent);
-    color: var(--accent);
+    background: color-mix(in srgb, var(--text-1) 6.5%, transparent);
+    color: var(--text-1);
+    overflow-wrap: anywhere;
+  }
+  :root[data-theme="dark"] .m-md-prose :not(pre) > code {
+    background: color-mix(in srgb, var(--text-1) 11%, transparent);
+  }
+  :root[data-skin="pure-print"] .m-md-prose :not(pre) > code {
+    background: transparent;
+    color: #000000;
+  }
+  :root[data-skin="pure-print"] .m-md-prose mark {
+    background: transparent;
+    border-bottom: 1.5px dashed #333333;
+    border-radius: 0;
+  }
+  :root[data-skin="pure-print"] .m-md-prose .ap-callout,
+  :root[data-skin="pure-print"] .m-md-prose pre,
+  :root[data-skin="pure-print"] .m-md-prose .ap-details-block,
+  :root[data-skin="pure-print"] .m-md-prose .ap-math-block,
+  :root[data-skin="pure-print"] .m-md-prose .ap-frontmatter-card {
+    background: transparent;
+  }
+  :root[data-skin="pure-print"] .m-md-prose .hljs-addition {
+    background: transparent;
+    text-decoration: underline;
+  }
+  :root[data-skin="pure-print"] .m-md-prose .hljs-deletion {
+    background: transparent;
+    text-decoration: line-through;
   }
   .m-md-prose pre {
     margin: 0.85em 0;
@@ -258,16 +304,16 @@
     align-items: center;
     flex-shrink: 0;
   }
-  .m-md-prose .ap-callout-note { background: color-mix(in srgb, var(--status-sky) 9%, transparent); border-left-color: var(--status-sky); }
-  .m-md-prose .ap-callout-note .ap-callout-header { color: var(--status-sky); }
-  .m-md-prose .ap-callout-tip { background: color-mix(in srgb, var(--status-green) 9%, transparent); border-left-color: var(--status-green); }
-  .m-md-prose .ap-callout-tip .ap-callout-header { color: var(--status-green); }
-  .m-md-prose .ap-callout-important { background: color-mix(in srgb, var(--accent) 9%, transparent); border-left-color: var(--accent); }
-  .m-md-prose .ap-callout-important .ap-callout-header { color: var(--accent); }
-  .m-md-prose .ap-callout-warning { background: color-mix(in srgb, var(--status-orange) 9%, transparent); border-left-color: var(--status-orange); }
-  .m-md-prose .ap-callout-warning .ap-callout-header { color: var(--status-orange); }
-  .m-md-prose .ap-callout-caution { background: color-mix(in srgb, var(--status-red) 9%, transparent); border-left-color: var(--status-red); }
-  .m-md-prose .ap-callout-caution .ap-callout-header { color: var(--status-red); }
+  .m-md-prose .ap-callout-note { background: color-mix(in srgb, var(--md-callout-note) 9%, transparent); border-left-color: var(--md-callout-note); }
+  .m-md-prose .ap-callout-note .ap-callout-header { color: var(--md-callout-note); }
+  .m-md-prose .ap-callout-tip { background: color-mix(in srgb, var(--md-callout-tip) 9%, transparent); border-left-color: var(--md-callout-tip); }
+  .m-md-prose .ap-callout-tip .ap-callout-header { color: var(--md-callout-tip); }
+  .m-md-prose .ap-callout-important { background: color-mix(in srgb, var(--md-callout-important) 9%, transparent); border-left-color: var(--md-callout-important); }
+  .m-md-prose .ap-callout-important .ap-callout-header { color: var(--md-callout-important); }
+  .m-md-prose .ap-callout-warning { background: color-mix(in srgb, var(--md-callout-warning) 9%, transparent); border-left-color: var(--md-callout-warning); }
+  .m-md-prose .ap-callout-warning .ap-callout-header { color: var(--md-callout-warning); }
+  .m-md-prose .ap-callout-caution { background: color-mix(in srgb, var(--md-callout-caution) 9%, transparent); border-left-color: var(--md-callout-caution); }
+  .m-md-prose .ap-callout-caution .ap-callout-header { color: var(--md-callout-caution); }
   .m-md-prose .ap-frontmatter-card {
     margin: 0 0 1em;
     padding: 8px 10px;

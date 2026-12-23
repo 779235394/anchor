@@ -808,12 +808,7 @@ export function SettingsView() {
           </div>
 
           <div className="flex items-center justify-between gap-4 pt-3.5" style={{ borderTop: '0.5px solid var(--hairline-soft)' }}>
-            <div>
-              <div className="text-[13.5px] font-medium">{t.qcEnabledLabel}</div>
-              <div className="text-[12px]" style={{ color: 'var(--text-3)' }}>
-                {t.qcEnabledDesc}
-              </div>
-            </div>
+            <div className="text-[13.5px] font-medium">{t.qcEnabledLabel}</div>
             <ToggleSwitch
               checked={config.quickCaptureEnabled}
               onToggle={() =>
@@ -829,12 +824,7 @@ export function SettingsView() {
             className="pt-3.5 space-y-2"
             style={{ borderTop: '0.5px solid var(--hairline-soft)' }}
           >
-            <div>
-              <div className="text-[13.5px] font-medium">{t.qcShortcutLabel}</div>
-              <div className="text-[12px]" style={{ color: 'var(--text-3)' }}>
-                {t.qcShortcutHint}
-              </div>
-            </div>
+            <div className="text-[13.5px] font-medium">{t.qcShortcutLabel}</div>
             <ShortcutRecorder
               value={config.quickCaptureShortcut}
               disabled={!config.quickCaptureEnabled}
@@ -889,12 +879,7 @@ export function SettingsView() {
             </div>
 
             <div className="flex items-center justify-between gap-4">
-              <div>
-                <div className="text-[13.5px] font-medium">{t.stickyShortcutEnabledLabel}</div>
-                <div className="text-[12px]" style={{ color: 'var(--text-3)' }}>
-                  {t.stickyShortcutEnabledDesc}
-                </div>
-              </div>
+              <div className="text-[13.5px] font-medium">{t.stickyShortcutEnabledLabel}</div>
               <ToggleSwitch
                 checked={config.stickyShortcutEnabled}
                 onToggle={() =>
@@ -907,12 +892,7 @@ export function SettingsView() {
             </div>
 
             <div className="space-y-2">
-              <div>
-                <div className="text-[13.5px] font-medium">{t.stickyShortcutLabel}</div>
-                <div className="text-[12px]" style={{ color: 'var(--text-3)' }}>
-                  {t.stickyShortcutHint}
-                </div>
-              </div>
+              <div className="text-[13.5px] font-medium">{t.stickyShortcutLabel}</div>
               <ShortcutRecorder
                 value={config.stickyShortcut}
                 defaultValue={defaultStickyShortcut()}
