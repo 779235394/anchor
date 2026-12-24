@@ -727,6 +727,9 @@ export function buildExportStyles(
   img { display: block; max-width: 100%; ${isPrintPdf ? 'max-height: 220mm;' : ''} height: auto; object-fit: contain; margin: 10px 0; border-radius: 6px; border: 1px solid ${v.border}; break-inside: avoid; page-break-inside: avoid; }
   img[data-align="center"] { margin-left: auto; margin-right: auto; }
   img[data-align="right"] { margin-left: auto; margin-right: 0; }
+  p[data-align="center"] > img:only-child { margin-left: auto; margin-right: auto; }
+  p[data-align="right"] > img:only-child { margin-left: auto; margin-right: 0; }
+  p[data-align] img:not(:only-child), p:has(img + img) img, p:has(a + a) img { display: inline-block; vertical-align: middle; margin: 3px 3px; border-radius: 4px; border: 0; background: transparent; }
   .ap-img-figure { margin: 12px 0; padding: 0; break-inside: avoid; page-break-inside: avoid; }
   .ap-img-figure img { margin-bottom: 4px; }
   .ap-img-figure figcaption { font-size: 12px; color: ${v.text3}; text-align: center; line-height: 1.5; }
@@ -897,8 +900,14 @@ export function buildClipboardRichHtml(
 
   root.querySelectorAll('p').forEach((el) => {
     const inFlowBlock = Boolean(el.closest('blockquote, li, td, th'));
-    const justify = v.justifyBody && !inFlowBlock ? ';text-align:justify;text-justify:inter-character' : '';
-    appendStyle(el, `margin:0 0 11px;color:${v.text1};line-height:${v.lineHeight}${justify}`);
+    const explicitAlign = el.getAttribute('data-align');
+    let alignCss = '';
+    if (explicitAlign === 'left' || explicitAlign === 'center' || explicitAlign === 'right') {
+      alignCss = `;text-align:${explicitAlign}`;
+    } else if (v.justifyBody && !inFlowBlock) {
+      alignCss = ';text-align:justify;text-justify:inter-character';
+    }
+    appendStyle(el, `margin:0 0 11px;color:${v.text1};line-height:${v.lineHeight}${alignCss}`);
   });
 
   root.querySelectorAll('a').forEach((el) => {

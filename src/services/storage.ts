@@ -12,7 +12,19 @@ import {
 } from '@/domain/merge';
 import { todayStr } from '@/domain/date';
 import type { DocEntry, DocFileContent, DocSearchHit } from '@/domain/docs';
-import { computeAttachmentRelPath, getBaseName, normalizeDocRelPath } from '@/domain/docs';
+import {
+  computeAttachmentRelPath,
+  getBaseName,
+  isPdfDocPath,
+  normalizeDocRelPath,
+  stripMdExtension,
+} from '@/domain/docs';
+import {
+  extractMarkdownDocTargets,
+  type KnowledgeGraphEdge,
+  type KnowledgeGraphNode,
+  type KnowledgeGraphPayload,
+} from '@/domain/knowledgeGraph';
 import {
   deriveImageAltFromFileName,
   isReservedExternalPrefixOnly,
@@ -1112,6 +1124,14 @@ export const storageApi = {
     return browserDocsSearch(query);
   },
 
+  /** 获取同一世界多星系文档引用图谱快照（自有工作区 + 全部在线外部根） */
+  async getKnowledgeGraph(): Promise<KnowledgeGraphPayload> {
+    if (isTauriRuntime()) {
+      return invoke<KnowledgeGraphPayload>('get_knowledge_graph_cmd');
+    }
+    return buildBrowserKnowledgeGraph();
+  },
+
   // ================= QUICK CAPTURE FLOATING WINDOW & GLOBAL SHORTCUT =================
   async toggleQuickCapture(): Promise<void> {
     if (isTauriRuntime()) {
@@ -1660,6 +1680,116 @@ function browserDocsRead(relPath: string): DocFileContent {
   const file = s.files[norm];
   if (!file) throw new Error(`Document not found: ${norm}`);
   return { relPath: norm, content: file.content, updatedAt: file.updatedAt };
+}
+
+/** 纯浏览器与官网演示沙箱环境下构建知识星球引用图谱快照 */
+async function buildBrowserKnowledgeGraph(): Promise<KnowledgeGraphPayload> {
+  const roots = isWebsiteDemoMode()
+    ? (await loadDemoBridge()).demoListDocRoots(DEFAULT_WEB_CONFIG)
+    : [];
+  const docLists: Array<{
+    galaxyId: string;
+    name: string;
+    kind: string;
+    rootId: string | null;
+    entries: DocEntry[];
+  }> = [];
+
+  const wsEntries = (await storageApi.listDocsTree()).filter((e) => !e.isDir);
+  if (wsEntries.length > 0) {
+    docLists.push({
+      galaxyId: 'workspace',
+      name: 'workspace',
+      kind: 'workspace',
+      rootId: null,
+      entries: wsEntries,
+    });
+  }
+
+  for (const r of roots) {
+    if (!r.available) continue;
+    const extEntries = (await storageApi.listDocsTree(r.id)).filter((e) => !e.isDir);
+    if (extEntries.length > 0) {
+      docLists.push({
+        galaxyId: r.id,
+        name: r.name,
+        kind: r.kind,
+        rootId: r.id,
+        entries: extEntries,
+      });
+    }
+  }
+
+  const galaxies = docLists.map((g) => ({
+    id: g.galaxyId,
+    name: g.name,
+    kind: g.kind,
+    rootId: g.rootId,
+    docCount: g.entries.length,
+  }));
+  const nodes: KnowledgeGraphNode[] = [];
+  const edges: KnowledgeGraphEdge[] = [];
+
+  for (const g of docLists) {
+    const lowerMap = new Map<string, string>();
+    for (const e of g.entries) {
+      lowerMap.set(e.relPath.toLowerCase(), e.relPath);
+    }
+    const edgeWeights = new Map<string, number>();
+    const outSets = new Map<string, Set<string>>();
+    const inSets = new Map<string, Set<string>>();
+
+    for (const entry of g.entries) {
+      if (isPdfDocPath(entry.relPath)) continue;
+      let content = '';
+      try {
+        content = (await storageApi.readDocFile(entry.relPath)).content;
+      } catch {
+        continue;
+      }
+      const targets = extractMarkdownDocTargets(entry.relPath, content);
+      for (const rawTarget of targets) {
+        const canon = lowerMap.get(rawTarget.toLowerCase());
+        if (!canon || canon === entry.relPath) continue;
+        const edgeKey = `${entry.relPath}\0${canon}`;
+        edgeWeights.set(edgeKey, (edgeWeights.get(edgeKey) ?? 0) + 1);
+        const outSet = outSets.get(entry.relPath) ?? new Set<string>();
+        outSet.add(canon);
+        outSets.set(entry.relPath, outSet);
+        const inSet = inSets.get(canon) ?? new Set<string>();
+        inSet.add(entry.relPath);
+        inSets.set(canon, inSet);
+      }
+    }
+
+    for (const entry of g.entries) {
+      const parsed = parseVirtualDocPath(entry.relPath);
+      const isPdf = isPdfDocPath(entry.relPath);
+      const slashIdx = parsed.relPath.indexOf('/');
+      const folder = slashIdx >= 0 ? parsed.relPath.slice(0, slashIdx) : '';
+      const baseName = getBaseName(entry.relPath);
+      nodes.push({
+        path: entry.relPath,
+        rootId: g.rootId,
+        galaxyId: g.galaxyId,
+        relPath: parsed.relPath,
+        folder,
+        title: isPdf ? baseName : stripMdExtension(baseName),
+        isPdf,
+        updatedAt: entry.updatedAt,
+        size: entry.size,
+        inDegree: inSets.get(entry.relPath)?.size ?? 0,
+        outDegree: outSets.get(entry.relPath)?.size ?? 0,
+      });
+    }
+
+    for (const [key, weight] of edgeWeights.entries()) {
+      const [source, target] = key.split('\0');
+      edges.push({ source, target, weight });
+    }
+  }
+
+  return { galaxies, nodes, edges };
 }
 
 function browserDocsWrite(relPath: string, content: string): DocFileContent {

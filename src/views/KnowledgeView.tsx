@@ -64,7 +64,12 @@ import {
   DocFindReplaceBar,
   type DocFindReplaceState,
 } from '@/components/docEditor/DocFindReplaceBar';
-import { DocTabsBar } from '@/components/docEditor/DocTabsBar';
+import {
+  DocTabsBar,
+  PlanetOrbitIcon,
+  PlanetPreviewSlotIcon,
+} from '@/components/docEditor/DocTabsBar';
+import type { PlanetViewMemory } from '@/components/KnowledgePlanetView';
 import { DocHistoryModal } from '@/components/docEditor/DocHistoryModal';
 import { DocOutlinePanel } from '@/components/docEditor/DocOutlinePanel';
 import { DocCommandPalette, type DocCommandItem } from '@/components/docEditor/DocCommandPalette';
@@ -155,8 +160,20 @@ import {
   type ExternalDropIntent,
   type ExternalDropSection,
 } from '@/domain/docRoots';
+import {
+  KNOWLEDGE_PLANET_TAB_PATH,
+  applyPlanetDocOpenTransition,
+  applySecondaryDocOpenTransition,
+  isKnowledgePlanetTab,
+  prunePlanetPreviewPath,
+  remapPlanetPreviewPath,
+  type KnowledgeGraphPayload,
+} from '@/domain/knowledgeGraph';
 import { formatMarkdownDocument } from '@/domain/markdownFormat';
-import { parseMarkdownImageTarget, toggleMarkdownTaskItem } from '@/domain/markdown';
+import {
+  extractMarkdownImageTargets,
+  toggleMarkdownTaskItem,
+} from '@/domain/markdown';
 import { resolveCurrentThemeMode } from '@/services/mermaidRender';
 import { getDict } from '@/i18n';
 import { isWebsiteDemoMode } from '@/services/demoMode';
@@ -188,6 +205,8 @@ const LazyDocThemeExportModal = lazy(() =>
     default: m.DocThemeExportModal,
   })),
 );
+/** 知识星球三维天体引用图谱独立懒加载拆包（未打开页签时零字节预加载） */
+const LazyKnowledgePlanetView = lazy(() => import('@/components/KnowledgePlanetView'));
 
 type DocDisplayMode = KnowledgeViewModeKey;
 type SaveIndicator = 'saved' | 'dirty' | 'saving';
@@ -558,14 +577,42 @@ export function KnowledgeView() {
   const tabsHidden = knowledgeViewState.tabsHidden;
   const formatSpaceCjkLatin = knowledgeViewState.formatSpaceCjkLatin;
   const zh = lang !== 'en';
-  const isActivePdf = isPdfDocPath(activeDocPath);
+  const isActivePlanet = isKnowledgePlanetTab(activeDocPath);
+  const isActivePdf = !isActivePlanet && isPdfDocPath(activeDocPath);
   const [pdfRefreshTick, setPdfRefreshTick] = useState(0);
+  /** 知识星球临时浏览复用页签状态（编辑正文或固定标签即自动转正为常规页签） */
+  const [planetPreviewTabPath, setPlanetPreviewTabPath] = useState<string | null>(null);
+  const planetPreviewTabPathRef = useRef<string | null>(null);
+  planetPreviewTabPathRef.current = planetPreviewTabPath;
+  /** 知识星球图谱数据快照、加载状态、脏版本号与跨页签会话视口记忆 */
+  const [planetGraph, setPlanetGraph] = useState<KnowledgeGraphPayload | null>(null);
+  const planetGraphRef = useRef<KnowledgeGraphPayload | null>(null);
+  planetGraphRef.current = planetGraph;
+  const [planetGraphLoading, setPlanetGraphLoading] = useState(false);
+  const [planetGraphError, setPlanetGraphError] = useState<string | null>(null);
+  const [planetRefreshTick, setPlanetRefreshTick] = useState(0);
+  const planetDataVersionRef = useRef(0);
+  const planetFetchedKeyRef = useRef<string | null>(null);
+  /** 标记文档或目录树变更；非星图激活态仅递增版本号零重渲染，激活态立即触发静默增量刷新 */
+  const markPlanetGraphDirty = useCallback(() => {
+    planetDataVersionRef.current += 1;
+    if (activePathRef.current === KNOWLEDGE_PLANET_TAB_PATH) {
+      setPlanetRefreshTick((n) => n + 1);
+    }
+  }, []);
+  const planetMemoryRef = useRef<PlanetViewMemory>({
+    camera: null,
+    nodes: new Map(),
+    hideOrphans: false,
+    ambientMotion: null,
+    selectedPath: null,
+  });
   /** 当前文档读盘失败原因（如非 UTF-8 编码或无权限，期间强制只读禁写并收起编辑/分屏栏） */
   const [docReadError, setDocReadError] = useState<string | null>(null);
   const docReadErrorRef = useRef<string | null>(null);
   docReadErrorRef.current = docReadError;
   const [docReloadTick, setDocReloadTick] = useState(0);
-  const isEditableDocBlocked = isActivePdf || Boolean(docReadError);
+  const isEditableDocBlocked = isActivePlanet || isActivePdf || Boolean(docReadError);
   const isVisualEdit = !isEditableDocBlocked && displayMode === 'edit' && !editSourceMode;
   const isSourceEdit = !isEditableDocBlocked && displayMode === 'edit' && editSourceMode;
   const isPreviewMode = !isEditableDocBlocked && displayMode === 'preview';
@@ -972,7 +1019,11 @@ export function KnowledgeView() {
         }
         if (seq === refreshTreeSeqRef.current) {
           lastTreeRefreshAtRef.current = Date.now();
+          const hasTreeDiff = !areDocEntriesEqual(entriesRef.current, merged);
           setEntries((prev) => (areDocEntriesEqual(prev, merged) ? prev : merged));
+          if (hasTreeDiff) {
+            markPlanetGraphDirty();
+          }
         }
         return merged;
       } catch (err) {
@@ -986,7 +1037,7 @@ export function KnowledgeView() {
         }
       }
     },
-    [pushToast],
+    [markPlanetGraphDirty, pushToast],
   );
 
   /** 仅局部重扫单个根（工作区传 `null`，外部根传 `rootId`），原位合并并保持其余外部根零磁盘扫描 */
@@ -1016,8 +1067,9 @@ export function KnowledgeView() {
       latestMerged = next;
       return areDocEntriesEqual(prev, next) ? prev : next;
     });
+    markPlanetGraphDirty();
     return latestMerged;
-  }, []);
+  }, [markPlanetGraphDirty]);
 
   const prevWorkspaceKeyRef = useRef(workspaceSessionKey);
   const prevDocRootsSigRef = useRef(docRootsSig);
@@ -1036,6 +1088,18 @@ export function KnowledgeView() {
       setSelectedText('');
       setLastClosedSecondaryPath(null);
       recentlyClosedTabsRef.current = [];
+      planetPreviewTabPathRef.current = null;
+      setPlanetPreviewTabPath(null);
+      planetFetchedKeyRef.current = null;
+      setPlanetGraph(null);
+      setPlanetGraphError(null);
+      planetMemoryRef.current = {
+        camera: null,
+        nodes: new Map(),
+        hideOrphans: false,
+        ambientMotion: null,
+        selectedPath: null,
+      };
       setSelectedTreePaths([]);
       setBatchDeletePaths(null);
       patchViewState('knowledge', {
@@ -1056,9 +1120,9 @@ export function KnowledgeView() {
       const savedSession = readKnowledgeWorkspaceSession(nextWsKey);
 
       if (savedSession) {
-        // 严格恢复上次折叠/展开态与多标签/对照会话，100% 尊重用户收起状态；离线不可用外部根的标签与目录予以保留以便重新定位后无缝恢复
+        // 严格恢复上次折叠/展开态与多标签/对照会话，100% 尊重用户收起状态；保留 `.planet` 页签与离线外部根标签
         const canKeepDoc = (p: string) =>
-          validFiles.has(p) || isUnavailableExternalPath(p, roots);
+          isKnowledgePlanetTab(p) || validFiles.has(p) || isUnavailableExternalPath(p, roots);
         const canKeepDir = (p: string) =>
           validDirs.has(p) || isUnavailableExternalPath(p, roots);
         const nextExpanded: Record<string, boolean> = {};
@@ -1100,12 +1164,22 @@ export function KnowledgeView() {
           restoredTabs.push(cur);
           while (restoredTabs.length > 24) {
             const dropIdx = restoredTabs.findIndex(
-              (p) => p !== cur && !restoredPinned.includes(p),
+              (p) => p !== cur && !isKnowledgePlanetTab(p) && !restoredPinned.includes(p),
             );
             if (dropIdx < 0) break;
             restoredTabs.splice(dropIdx, 1);
           }
         }
+
+        const restoredPreviewTab =
+          savedSession.planetPreviewTabPath &&
+          !isKnowledgePlanetTab(savedSession.planetPreviewTabPath) &&
+          restoredTabs.includes(savedSession.planetPreviewTabPath) &&
+          !restoredPinned.includes(savedSession.planetPreviewTabPath)
+            ? savedSession.planetPreviewTabPath
+            : null;
+        planetPreviewTabPathRef.current = restoredPreviewTab;
+        setPlanetPreviewTabPath(restoredPreviewTab);
 
         patchViewState('knowledge', {
           openTabs: restoredTabs,
@@ -1210,6 +1284,7 @@ export function KnowledgeView() {
       openTabs,
       pinnedTabs,
       secondaryDocPath: secondaryDocPath || null,
+      planetPreviewTabPath,
     });
   }, [
     workspaceSessionKey,
@@ -1220,6 +1295,7 @@ export function KnowledgeView() {
     openTabs,
     pinnedTabs,
     secondaryDocPath,
+    planetPreviewTabPath,
   ]);
 
   /** 采集当前可见正文视图的垂直滚动比例（0 ~ 1），供模式切换无断层恢复 */
@@ -1493,7 +1569,7 @@ export function KnowledgeView() {
         saveTimerRef.current = null;
       }
       const p = targetPath ?? activePathRef.current;
-      if (!p) return;
+      if (!p || isKnowledgePlanetTab(p)) return;
       if (p === activePathRef.current && docReadErrorRef.current) return;
 
       const hasExplicitContent = targetContent !== undefined;
@@ -1528,6 +1604,7 @@ export function KnowledgeView() {
             e.relPath === p ? { ...e, updatedAt: saved.updatedAt, size: saved.content.length } : e,
           ),
         );
+        markPlanetGraphDirty();
         if (useWorkbenchStore.getState().viewState.knowledge.secondaryDocPath === p) {
           setSecondaryRefreshTick((n) => n + 1);
         }
@@ -1538,7 +1615,7 @@ export function KnowledgeView() {
         pushToast(err instanceof Error ? err.message : String(err), 'err');
       }
     },
-    [pushToast],
+    [markPlanetGraphDirty, pushToast],
   );
 
   // 注册全局刷盘钩子，并在离开知识库视图卸载前自动强制刷盘当前草稿
@@ -1573,6 +1650,8 @@ export function KnowledgeView() {
         pinnedTabs: nextPinnedTabs,
         secondaryDocPath: nextSecondary,
       });
+      setPlanetPreviewTabPath((prev) => remapPlanetPreviewPath(prev, oldRelPath, newRelPath, isDir));
+      markPlanetGraphDirty();
       if (recentlyClosedTabsRef.current.length > 0) {
         recentlyClosedTabsRef.current = remapPinnedDocsOnRename(
           recentlyClosedTabsRef.current,
@@ -1613,7 +1692,7 @@ export function KnowledgeView() {
         return unchanged ? prev : { stack: mapped, idx: prev.idx };
       });
     },
-    [patchViewState, updateConfig],
+    [markPlanetGraphDirty, patchViewState, updateConfig],
   );
 
   /** 文档或文件夹删除后同步清理收藏列表、打开标签栏、导航历史与右侧对照文档路径 */
@@ -1637,6 +1716,8 @@ export function KnowledgeView() {
         pinnedTabs: nextPinnedTabs,
         secondaryDocPath: nextSecondary,
       });
+      setPlanetPreviewTabPath((prev) => prunePlanetPreviewPath(prev, relPath, isDir));
+      markPlanetGraphDirty();
       if (recentlyClosedTabsRef.current.length > 0) {
         recentlyClosedTabsRef.current = prunePinnedDocsOnDelete(
           recentlyClosedTabsRef.current,
@@ -1736,6 +1817,18 @@ export function KnowledgeView() {
       return;
     }
 
+    if (isKnowledgePlanetTab(activeDocPath)) {
+      docDirtyRef.current = false;
+      docReadErrorRef.current = null;
+      setDocReadError(null);
+      setContent('');
+      setDiskContent('');
+      setContentDocKey(null);
+      setTitleDraft(t.kbPlanetTitle);
+      setSaveState('saved');
+      return;
+    }
+
     const targetScopeKey = buildDocScopeKey(storageMode, dataDir, activeDocPath);
 
     setTitleDraft(stripDocExtension(getBaseName(activeDocPath)));
@@ -1776,7 +1869,40 @@ export function KnowledgeView() {
     return () => {
       cancelled = true;
     };
-  }, [activeDocPath, dataDir, docReloadTick, storageMode, zh]);
+  }, [activeDocPath, dataDir, docReloadTick, storageMode, t.kbPlanetTitle, zh]);
+
+  // 仅当激活「知识星球」页签且图谱版本号尚未对齐时按需拉取，未变更切回页签时 0ms 零扫盘直接恢复
+  useEffect(() => {
+    if (!isActivePlanet) return;
+    const targetFetchKey = `${storageMode}:${dataDir}:${docRootsSig}:${planetDataVersionRef.current}`;
+    if (planetFetchedKeyRef.current === targetFetchKey && planetGraphRef.current !== null) {
+      setPlanetGraphLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setPlanetGraphLoading(planetGraphRef.current === null);
+    setPlanetGraphError(null);
+    void storageApi
+      .getKnowledgeGraph()
+      .then((payload) => {
+        if (cancelled) return;
+        planetFetchedKeyRef.current = targetFetchKey;
+        setPlanetGraph(payload);
+        setPlanetGraphError(null);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setPlanetGraphError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setPlanetGraphLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [dataDir, docRootsSig, isActivePlanet, planetRefreshTick, storageMode]);
 
   const printHtmlFallback = useCallback((html: string) => {
     const iframe = document.createElement('iframe');
@@ -1829,18 +1955,17 @@ export function KnowledgeView() {
     async (latestMd: string): Promise<Record<string, string>> => {
       const resolvedImages: Record<string, string> = { ...imageDataMap };
       const curPath = activePathRef.current;
-      if (!curPath || !isTauriRuntime() || !latestMd.includes('![')) {
+      if (!curPath || !isTauriRuntime()) {
+        return resolvedImages;
+      }
+      const imageTargets = extractMarkdownImageTargets(latestMd);
+      if (imageTargets.length === 0) {
         return resolvedImages;
       }
       const rootId = getDocRootId(curPath);
-      const regex = /!\[[^\]]*\]\(([^)\n]+)\)/g;
-      let match: RegExpExecArray | null;
       const missing: Array<{ mdSrc: string; cacheKey: string; attRel?: string }> = [];
-      const seen = new Set<string>();
-      while ((match = regex.exec(latestMd)) !== null) {
-        const mdSrc = parseMarkdownImageTarget(match[1]);
-        if (!mdSrc || resolvedImages[mdSrc] || seen.has(mdSrc)) continue;
-        seen.add(mdSrc);
+      for (const mdSrc of imageTargets) {
+        if (!mdSrc || resolvedImages[mdSrc]) continue;
         if (rootId) {
           const ref = classifyDocAssetRef(mdSrc);
           if (ref.kind === 'local' && ref.target) {
@@ -2347,7 +2472,8 @@ export function KnowledgeView() {
           // 同步裁剪已被外部程序删除的工作区目录展开态、打开标签、导航历史与右侧对照面板路径（绝不误清外部根及离线根标签）
           const validDocSet = new Set(list.filter((e) => !e.isDir).map((e) => e.relPath));
           const validDirSet = new Set(list.filter((e) => e.isDir).map((e) => e.relPath));
-          const keepDocForWsChange = (p: string) => isExternalVirtualPath(p) || validDocSet.has(p);
+          const keepDocForWsChange = (p: string) =>
+            isKnowledgePlanetTab(p) || isExternalVirtualPath(p) || validDocSet.has(p);
           const keepDirForWsChange = (k: string) => isExternalVirtualPath(k) || validDirSet.has(k);
           setExpandedDirs((prev) => {
             const keys = Object.keys(prev);
@@ -2398,6 +2524,10 @@ export function KnowledgeView() {
               pinnedTabs: prunedPinned,
               secondaryDocPath: prunedSecondary,
             });
+            if (planetPreviewTabPathRef.current && !prunedTabs.includes(planetPreviewTabPathRef.current)) {
+              planetPreviewTabPathRef.current = null;
+              setPlanetPreviewTabPath(null);
+            }
           }
 
           const cur = activePathRef.current;
@@ -2546,6 +2676,10 @@ export function KnowledgeView() {
               pinnedTabs: prunedPinned,
               secondaryDocPath: prunedSecondary,
             });
+            if (planetPreviewTabPathRef.current && !prunedTabs.includes(planetPreviewTabPathRef.current)) {
+              planetPreviewTabPathRef.current = null;
+              setPlanetPreviewTabPath(null);
+            }
           }
           if (kv.secondaryDocPath && getDocRootId(kv.secondaryDocPath) === changedRootId) {
             setSecondaryRefreshTick((n) => n + 1);
@@ -2639,21 +2773,17 @@ export function KnowledgeView() {
   useEffect(() => {
     if (!isTauriRuntime() || !activeDocScopeKey || contentDocKey !== activeDocScopeKey) return;
     const curPath = activePathRef.current;
-    if (!curPath || !content || !content.includes('![')) {
+    const imageTargets = curPath && content ? extractMarkdownImageTargets(content) : [];
+    if (!curPath || imageTargets.length === 0) {
       setImageDataMap((prev) => (Object.keys(prev).length > 0 ? {} : prev));
       return;
     }
     let cancelled = false;
     const rootId = getDocRootId(curPath);
-    const regex = /!\[[^\]]*\]\(([^)\n]+)\)/g;
     const needed: Array<{ mdSrc: string; cacheKey: string; attRel?: string }> = [];
     const currentCachedMap: Record<string, string> = {};
-    const seenSrc = new Set<string>();
-    let match: RegExpExecArray | null;
-    while ((match = regex.exec(content)) !== null) {
-      const mdSrc = parseMarkdownImageTarget(match[1]);
-      if (!mdSrc || seenSrc.has(mdSrc)) continue;
-      seenSrc.add(mdSrc);
+    const seenSrc = new Set<string>(imageTargets);
+    for (const mdSrc of imageTargets) {
       if (rootId) {
         const ref = classifyDocAssetRef(mdSrc);
         if (ref.kind !== 'local' || !ref.target) continue;
@@ -2813,11 +2943,16 @@ export function KnowledgeView() {
       if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
       const targetPath = activePathRef.current;
       if (!targetPath || !isModified) return;
+      if (planetPreviewTabPathRef.current === targetPath) {
+        planetPreviewTabPathRef.current = null;
+        setPlanetPreviewTabPath(null);
+        pushToast(t.kbPlanetPromotedToast(stripDocExtension(getBaseName(targetPath))), 'ok');
+      }
       saveTimerRef.current = setTimeout(() => {
         void flushSave(targetPath, nextMd);
       }, 500);
     },
-    [flushSave],
+    [flushSave, pushToast, t],
   );
 
   /** 切换当前打开文档（先安全刷盘旧文档挂起草稿，稳定引用供热键与目录回调复用） */
@@ -2828,6 +2963,75 @@ export function KnowledgeView() {
       setActiveDocPath(relPath);
     },
     [flushSave, setActiveDocPath],
+  );
+
+  /** 打开或聚焦全局唯一的「知识星球」虚拟页签（若顶部页签栏已隐藏则自动展开） */
+  const handleOpenPlanet = useCallback(async () => {
+    await flushSave();
+    const kv = useWorkbenchStore.getState().viewState.knowledge;
+    const patch: { openTabs?: string[]; tabsHidden?: boolean } = {};
+    if (kv.tabsHidden) {
+      patch.tabsHidden = false;
+    }
+    if (!kv.openTabs.includes(KNOWLEDGE_PLANET_TAB_PATH)) {
+      patch.openTabs = [...kv.openTabs, KNOWLEDGE_PLANET_TAB_PATH];
+    }
+    if (patch.openTabs !== undefined || patch.tabsHidden !== undefined) {
+      patchViewState('knowledge', patch);
+    }
+    setActiveDocPath(KNOWLEDGE_PLANET_TAB_PATH);
+  }, [flushSave, patchViewState, setActiveDocPath]);
+
+  /** 从「知识星球」双击节点打开文档：单槽覆盖、编辑/固定自动转正与同文件后开覆盖前开 */
+  const handleOpenDocFromPlanet = useCallback(
+    async (targetPath: string) => {
+      await flushSave();
+      const kv = useWorkbenchStore.getState().viewState.knowledge;
+      const transition = applyPlanetDocOpenTransition({
+        openTabs: kv.openTabs,
+        pinnedTabs: kv.pinnedTabs,
+        planetPreviewTabPath: planetPreviewTabPathRef.current,
+        secondaryDocPath: kv.secondaryDocPath,
+        targetPath,
+      });
+      planetPreviewTabPathRef.current = transition.planetPreviewTabPath;
+      setPlanetPreviewTabPath(transition.planetPreviewTabPath);
+      skipHistoryPushRef.current = false;
+      patchViewState('knowledge', {
+        openTabs: transition.openTabs,
+        secondaryDocPath: transition.secondaryDocPath,
+      });
+      setActiveDocPath(transition.activeDocPath);
+      if (transition.clearedDuplicateSecondary) {
+        pushToast(t.kbPlanetTakeoverCompareToast, 'info');
+      } else if (transition.reusedSlot) {
+        pushToast(t.kbPlanetReusedToast(stripDocExtension(getBaseName(targetPath))), 'info');
+      }
+    },
+    [flushSave, patchViewState, pushToast, setActiveDocPath, t],
+  );
+
+  /** 统一打开右侧双文档对照副栏（若非激活处存在同文件未编辑星球临时槽，后打开覆盖前打开） */
+  const openSecondaryCompareDoc = useCallback(
+    (targetPath: string) => {
+      const kv = useWorkbenchStore.getState().viewState.knowledge;
+      const res = applySecondaryDocOpenTransition({
+        openTabs: kv.openTabs,
+        pinnedTabs: kv.pinnedTabs,
+        planetPreviewTabPath: planetPreviewTabPathRef.current,
+        activeDocPath: activePathRef.current,
+        targetPath,
+      });
+      if (res.removedPreviewSlot) {
+        planetPreviewTabPathRef.current = res.planetPreviewTabPath;
+        setPlanetPreviewTabPath(res.planetPreviewTabPath);
+      }
+      patchViewState('knowledge', {
+        openTabs: res.openTabs,
+        secondaryDocPath: res.secondaryDocPath,
+      });
+    },
+    [patchViewState],
   );
 
   /** 关闭右侧双文档对照面板，并记忆上次对照路径以便下次空选面板一键恢复 */
@@ -3114,6 +3318,8 @@ export function KnowledgeView() {
           pinnedTabs: nextPinnedTabs,
           secondaryDocPath: nextSecondary,
         });
+        setPlanetPreviewTabPath((prev) => (belongsToRoot(prev) ? null : prev));
+        markPlanetGraphDirty();
 
         recentlyClosedTabsRef.current = recentlyClosedTabsRef.current.filter(
           (p) => !belongsToRoot(p),
@@ -3221,6 +3427,8 @@ export function KnowledgeView() {
         pinnedTabs: nextPinnedTabs,
         secondaryDocPath: nextSecondary,
       });
+      setPlanetPreviewTabPath((prev) => (isExternalVirtualPath(prev) ? null : prev));
+      markPlanetGraphDirty();
 
       recentlyClosedTabsRef.current = recentlyClosedTabsRef.current.filter(
         (p) => !isExternalVirtualPath(p),
@@ -5605,7 +5813,13 @@ export function KnowledgeView() {
       }
       const idx = kv.openTabs.indexOf(relPath);
       const nextTabs = kv.openTabs.filter((p) => p !== relPath);
-      pushClosedTabs([relPath]);
+      if (!isKnowledgePlanetTab(relPath)) {
+        pushClosedTabs([relPath]);
+      }
+      if (planetPreviewTabPathRef.current === relPath) {
+        planetPreviewTabPathRef.current = null;
+        setPlanetPreviewTabPath(null);
+      }
       patchViewState('knowledge', { openTabs: nextTabs });
       if (activePathRef.current === relPath) {
         await flushSave();
@@ -5853,7 +6067,7 @@ export function KnowledgeView() {
       }
 
       if (!e.shiftKey && physicalCode === 'KeyF') {
-        if (isPdfDocPath(activePathRef.current)) return;
+        if (isKnowledgePlanetTab(activePathRef.current) || isPdfDocPath(activePathRef.current)) return;
         e.preventDefault();
         openFindBar(false);
         return;
@@ -5872,7 +6086,7 @@ export function KnowledgeView() {
       }
       // Windows Typora 原生：Ctrl+H 打开文内查找与替换（macOS 使用 ⌥⌘F，保留 ⌘H 给系统）
       if (!isMac && !e.shiftKey && physicalCode === 'KeyH') {
-        if (isPdfDocPath(activePathRef.current)) return;
+        if (isKnowledgePlanetTab(activePathRef.current) || isPdfDocPath(activePathRef.current)) return;
         e.preventDefault();
         openFindBar(true);
         return;
@@ -5901,7 +6115,12 @@ export function KnowledgeView() {
 
       // Cmd/Ctrl+Shift+E：查看 ⇄ 编辑快速切换
       if (e.shiftKey && physicalCode === 'KeyE') {
-        if (e.defaultPrevented || !activePathRef.current || isPdfDocPath(activePathRef.current)) {
+        if (
+          e.defaultPrevented ||
+          !activePathRef.current ||
+          isKnowledgePlanetTab(activePathRef.current) ||
+          isPdfDocPath(activePathRef.current)
+        ) {
           return;
         }
         if (target?.closest('[data-secondary-doc-pane="1"]')) return;
@@ -5916,7 +6135,7 @@ export function KnowledgeView() {
       }
       // Cmd/Ctrl+Shift+\：开关右侧双文档对照栏（彻底释放 Cmd/Ctrl+\ 给 Typora 清除格式）
       if (e.shiftKey && (e.key === '\\' || e.key === '|' || physicalCode === 'Backslash')) {
-        if (!activePathRef.current) return;
+        if (!activePathRef.current || isKnowledgePlanetTab(activePathRef.current)) return;
         e.preventDefault();
         const curSecondary = useWorkbenchStore.getState().viewState.knowledge.secondaryDocPath;
         if (curSecondary !== null) {
@@ -5927,7 +6146,7 @@ export function KnowledgeView() {
         return;
       }
       if (!e.shiftKey && (e.key === '/' || physicalCode === 'Slash')) {
-        if (isPdfDocPath(activePathRef.current)) return;
+        if (isKnowledgePlanetTab(activePathRef.current) || isPdfDocPath(activePathRef.current)) return;
         e.preventDefault();
         if (displayMode === 'edit' || displayMode === 'preview') {
           switchDocDisplayMode(displayMode, !editSourceMode);
@@ -6327,8 +6546,8 @@ export function KnowledgeView() {
               lastTreeAnchorPathRef.current = entry.relPath;
               if (entry.isDir) {
                 setExpandedDirs((prev) => ({ ...prev, [entry.relPath]: !prev[entry.relPath] }));
-              } else if (e.altKey && activeDocPath) {
-                patchViewState('knowledge', { secondaryDocPath: entry.relPath });
+              } else if (e.altKey && activeDocPath && !isActivePlanet) {
+                openSecondaryCompareDoc(entry.relPath);
               } else {
                 void selectDoc(entry.relPath);
               }
@@ -6529,7 +6748,7 @@ export function KnowledgeView() {
   /** 仅在命令面板开启时按需组装知识库专属命令列表，面板关闭时零额外开销 */
   const docCommands = useMemo<DocCommandItem[]>(() => {
     if (!docCommandPaletteOpen) return [];
-    const hasActiveDoc = Boolean(activeDocPath);
+    const hasActiveDoc = Boolean(activeDocPath && !isActivePlanet);
     const isPinnedActive = Boolean(activeDocPath && pinnedDocs.includes(activeDocPath));
     const canFoldVisual = hasActiveDoc && hasVisualEditor;
     const canFoldSource = hasActiveDoc && (isSourceEdit || isPreviewSource);
@@ -6643,6 +6862,15 @@ export function KnowledgeView() {
       },
 
       // 视图与专注模式
+      {
+        id: 'open-knowledge-planet',
+        category: 'view',
+        label: zh ? '打开知识星球（引用图谱）' : 'Open Knowledge Planet Graph',
+        keywords: ['planet', 'graph', 'link', 'zsxq', 'xq', '星图', '知识星球', '关系图谱', '双链'],
+        icon: <PlanetOrbitIcon className="w-3.5 h-3.5" />,
+        active: isActivePlanet,
+        run: () => void handleOpenPlanet(),
+      },
       {
         id: 'toggle-view-edit',
         category: 'view',
@@ -7096,7 +7324,21 @@ export function KnowledgeView() {
                 </div>
 
                 <div className="flex items-center gap-1 shrink-0" data-tauri-drag-region="false">
-                  {activeDocPath && (
+                  <button
+                    type="button"
+                    title={t.kbPlanetOpenTip}
+                    aria-label={t.kbPlanetTitle}
+                    onClick={() => void handleOpenPlanet()}
+                    className="h-6 px-2 rounded-[7px] inline-flex items-center gap-1 text-[11px] font-medium shrink-0 ap-ease hover:bg-[var(--bg-subtle-hover)]"
+                    style={{
+                      background: isActivePlanet ? 'var(--accent-soft)' : 'var(--bg-subtle)',
+                      color: isActivePlanet ? 'var(--accent)' : 'var(--text-2)',
+                    }}
+                  >
+                    <PlanetOrbitIcon className="w-3.5 h-3.5 shrink-0" />
+                    <span>{t.kbPlanetShort}</span>
+                  </button>
+                  {activeDocPath && !isActivePlanet && (
                     <button
                       type="button"
                       title={t.kbTreeLocateActive}
@@ -7293,8 +7535,8 @@ export function KnowledgeView() {
                                 key={`ft:${hit.relPath}`}
                                 type="button"
                                 onClick={(e) => {
-                                  if (e.altKey && activeDocPath) {
-                                    patchViewState('knowledge', { secondaryDocPath: hit.relPath });
+                                  if (e.altKey && activeDocPath && !isActivePlanet) {
+                                    openSecondaryCompareDoc(hit.relPath);
                                   } else {
                                     void handleOpenFullTextHit(hit);
                                   }
@@ -7427,8 +7669,8 @@ export function KnowledgeView() {
                               type="button"
                               title={formatDisplayRelPath(entry.relPath)}
                               onClick={(e) => {
-                                if (e.altKey && activeDocPath) {
-                                  patchViewState('knowledge', { secondaryDocPath: entry.relPath });
+                                if (e.altKey && activeDocPath && !isActivePlanet) {
+                                  openSecondaryCompareDoc(entry.relPath);
                                 } else {
                                   void selectDoc(entry.relPath);
                                 }
@@ -7878,10 +8120,8 @@ export function KnowledgeView() {
                                     }
                                     if (selectedTreePaths.length > 0) setSelectedTreePaths([]);
                                     lastTreeAnchorPathRef.current = fileEntry.relPath;
-                                    if (e.altKey && activeDocPath) {
-                                      patchViewState('knowledge', {
-                                        secondaryDocPath: fileEntry.relPath,
-                                      });
+                                    if (e.altKey && activeDocPath && !isActivePlanet) {
+                                      openSecondaryCompareDoc(fileEntry.relPath);
                                     } else {
                                       void selectDoc(fileEntry.relPath);
                                     }
@@ -8312,6 +8552,14 @@ export function KnowledgeView() {
                         <FolderPlus className="w-3.5 h-3.5" />
                         {t.kbNewFolder}
                       </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleOpenPlanet()}
+                        className="ap-btn ap-btn-sm"
+                      >
+                        <PlanetOrbitIcon className="w-3.5 h-3.5" />
+                        {t.kbPlanetTitle}
+                      </button>
                       {isTauriRuntime() && (
                         <button
                           type="button"
@@ -8370,6 +8618,112 @@ export function KnowledgeView() {
                   </div>
                 }
               />
+            </div>
+          </div>
+        ) : isActivePlanet ? (
+          <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+            <DocTabsBar
+              openTabs={openTabs}
+              activeDocPath={activeDocPath}
+              secondaryDocPath={secondaryDocPath}
+              dirtyDocPath={null}
+              pinnedTabs={pinnedTabs}
+              planetPreviewTabPath={planetPreviewTabPath}
+              canGoBack={navHistoryState.idx > 0}
+              canGoForward={
+                navHistoryState.idx >= 0 && navHistoryState.idx < navHistoryState.stack.length - 1
+              }
+              lang={lang}
+              onSelectTab={(relPath) => void selectDoc(relPath)}
+              onCloseTab={(relPath) => void handleCloseTab(relPath)}
+              onCloseOtherTabs={(keepRelPath) => {
+                const closed = openTabs.filter(
+                  (p) => p !== keepRelPath && !pinnedTabs.includes(p),
+                );
+                pushClosedTabs(closed.filter((p) => !isKnowledgePlanetTab(p)));
+                const kept = openTabs.filter(
+                  (p) => p === keepRelPath || pinnedTabs.includes(p),
+                );
+                if (planetPreviewTabPathRef.current && !kept.includes(planetPreviewTabPathRef.current)) {
+                  planetPreviewTabPathRef.current = null;
+                  setPlanetPreviewTabPath(null);
+                }
+                patchViewState('knowledge', { openTabs: kept });
+                if (activeDocPath && !kept.includes(activeDocPath)) {
+                  void selectDoc(keepRelPath);
+                }
+              }}
+              onCloseRightTabs={(pivotRelPath) => {
+                const idx = openTabs.indexOf(pivotRelPath);
+                if (idx < 0) return;
+                const closed = openTabs.filter(
+                  (p, i) => i > idx && !pinnedTabs.includes(p),
+                );
+                pushClosedTabs(closed.filter((p) => !isKnowledgePlanetTab(p)));
+                const kept = openTabs.filter(
+                  (p, i) => i <= idx || pinnedTabs.includes(p),
+                );
+                if (planetPreviewTabPathRef.current && !kept.includes(planetPreviewTabPathRef.current)) {
+                  planetPreviewTabPathRef.current = null;
+                  setPlanetPreviewTabPath(null);
+                }
+                patchViewState('knowledge', { openTabs: kept });
+                if (activeDocPath && !kept.includes(activeDocPath)) {
+                  void selectDoc(pivotRelPath);
+                }
+              }}
+              onTogglePinTab={(relPath) => {
+                const isAlreadyPinned = pinnedTabs.includes(relPath);
+                const next = isAlreadyPinned
+                  ? pinnedTabs.filter((p) => p !== relPath)
+                  : [...pinnedTabs, relPath];
+                if (!isAlreadyPinned && planetPreviewTabPathRef.current === relPath) {
+                  planetPreviewTabPathRef.current = null;
+                  setPlanetPreviewTabPath(null);
+                  pushToast(t.kbPlanetPromotedToast(stripDocExtension(getBaseName(relPath))), 'ok');
+                }
+                patchViewState('knowledge', { pinnedTabs: next });
+              }}
+              onOpenSideBySide={(relPath) => openSecondaryCompareDoc(relPath)}
+              onReorderTabs={(nextOrder) =>
+                patchViewState('knowledge', { openTabs: nextOrder })
+              }
+              onGoBack={() => void navigateHistory(-1)}
+              onGoForward={() => void navigateHistory(1)}
+              onHideTabs={() => patchViewState('knowledge', { tabsHidden: true })}
+            />
+            <div className="flex-1 min-h-0 relative overflow-hidden">
+              <Suspense
+                fallback={
+                  <div
+                    className="h-full flex items-center justify-center text-[13px]"
+                    style={{ color: 'var(--text-3)' }}
+                  >
+                    {t.kbPlanetLoading}
+                  </div>
+                }
+              >
+                <LazyKnowledgePlanetView
+                  key={workspaceSessionKey}
+                  graph={planetGraph}
+                  loading={planetGraphLoading}
+                  error={planetGraphError}
+                  docRoots={docRoots}
+                  openTabs={openTabs}
+                  lang={lang}
+                  memoryRef={planetMemoryRef}
+                  onOpenDoc={(path) => void handleOpenDocFromPlanet(path)}
+                  onCreateDoc={() => startInlineNewDoc('', 'blank')}
+                  onOpenFolder={
+                    isTauriRuntime() ? () => void handleOpenDocRoot('folder') : undefined
+                  }
+                  onExpandSidebar={focusMode ? () => setFocusMode(false) : undefined}
+                  onRetry={() => {
+                    planetFetchedKeyRef.current = null;
+                    markPlanetGraphDirty();
+                  }}
+                />
+              </Suspense>
             </div>
           </div>
         ) : (
@@ -8915,6 +9269,7 @@ export function KnowledgeView() {
                 secondaryDocPath={secondaryDocPath}
                 dirtyDocPath={saveState === 'dirty' ? activeDocPath : null}
                 pinnedTabs={pinnedTabs}
+                planetPreviewTabPath={planetPreviewTabPath}
                 canGoBack={navHistoryState.idx > 0}
                 canGoForward={
                   navHistoryState.idx >= 0 && navHistoryState.idx < navHistoryState.stack.length - 1
@@ -8926,10 +9281,14 @@ export function KnowledgeView() {
                   const closed = openTabs.filter(
                     (p) => p !== keepRelPath && !pinnedTabs.includes(p),
                   );
-                  pushClosedTabs(closed);
+                  pushClosedTabs(closed.filter((p) => !isKnowledgePlanetTab(p)));
                   const kept = openTabs.filter(
                     (p) => p === keepRelPath || pinnedTabs.includes(p),
                   );
+                  if (planetPreviewTabPathRef.current && !kept.includes(planetPreviewTabPathRef.current)) {
+                    planetPreviewTabPathRef.current = null;
+                    setPlanetPreviewTabPath(null);
+                  }
                   patchViewState('knowledge', { openTabs: kept });
                   if (activeDocPath && !kept.includes(activeDocPath)) {
                     void selectDoc(keepRelPath);
@@ -8941,24 +9300,32 @@ export function KnowledgeView() {
                   const closed = openTabs.filter(
                     (p, i) => i > idx && !pinnedTabs.includes(p),
                   );
-                  pushClosedTabs(closed);
+                  pushClosedTabs(closed.filter((p) => !isKnowledgePlanetTab(p)));
                   const kept = openTabs.filter(
                     (p, i) => i <= idx || pinnedTabs.includes(p),
                   );
+                  if (planetPreviewTabPathRef.current && !kept.includes(planetPreviewTabPathRef.current)) {
+                    planetPreviewTabPathRef.current = null;
+                    setPlanetPreviewTabPath(null);
+                  }
                   patchViewState('knowledge', { openTabs: kept });
                   if (activeDocPath && !kept.includes(activeDocPath)) {
                     void selectDoc(pivotRelPath);
                   }
                 }}
                 onTogglePinTab={(relPath) => {
-                  const next = pinnedTabs.includes(relPath)
+                  const isAlreadyPinned = pinnedTabs.includes(relPath);
+                  const next = isAlreadyPinned
                     ? pinnedTabs.filter((p) => p !== relPath)
                     : [...pinnedTabs, relPath];
+                  if (!isAlreadyPinned && planetPreviewTabPathRef.current === relPath) {
+                    planetPreviewTabPathRef.current = null;
+                    setPlanetPreviewTabPath(null);
+                    pushToast(t.kbPlanetPromotedToast(stripDocExtension(getBaseName(relPath))), 'ok');
+                  }
                   patchViewState('knowledge', { pinnedTabs: next });
                 }}
-                onOpenSideBySide={(relPath) =>
-                  patchViewState('knowledge', { secondaryDocPath: relPath })
-                }
+                onOpenSideBySide={(relPath) => openSecondaryCompareDoc(relPath)}
                 onReorderTabs={(nextOrder) =>
                   patchViewState('knowledge', { openTabs: nextOrder })
                 }
@@ -9173,9 +9540,7 @@ export function KnowledgeView() {
                           pinnedDocs={pinnedDocs}
                           lastClosedSecondaryPath={lastClosedSecondaryPath}
                           lang={lang}
-                          onSelectDoc={(relPath) =>
-                            patchViewState('knowledge', { secondaryDocPath: relPath })
-                          }
+                          onSelectDoc={(relPath) => openSecondaryCompareDoc(relPath)}
                           onSwapWithPrimary={handleSwapPrimarySecondary}
                           onNavigateDocLink={(href, baseRel) =>
                             void handleNavigateDocLink(href, baseRel)
@@ -9402,6 +9767,19 @@ export function KnowledgeView() {
                                     onDirty={() => {
                                       docDirtyRef.current = true;
                                       setSaveState('dirty');
+                                      if (
+                                        activeDocPath &&
+                                        planetPreviewTabPathRef.current === activeDocPath
+                                      ) {
+                                        planetPreviewTabPathRef.current = null;
+                                        setPlanetPreviewTabPath(null);
+                                        pushToast(
+                                          t.kbPlanetPromotedToast(
+                                            stripDocExtension(getBaseName(activeDocPath)),
+                                          ),
+                                          'ok',
+                                        );
+                                      }
                                     }}
                                     onManualSave={(latestMd) => {
                                       if (latestMd !== undefined) {
@@ -9624,6 +10002,31 @@ export function KnowledgeView() {
                     {formatDisplayRelPath(activeDocPath)}
                   </span>
                 )}
+                {activeDocPath &&
+                  !isActivePlanet &&
+                  !pinnedTabs.includes(activeDocPath) &&
+                  activeDocPath === planetPreviewTabPath && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        planetPreviewTabPathRef.current = null;
+                        setPlanetPreviewTabPath(null);
+                        pushToast(
+                          t.kbPlanetPromotedToast(stripDocExtension(getBaseName(activeDocPath))),
+                          'ok',
+                        );
+                      }}
+                      title={t.kbPlanetPreviewKeepTip}
+                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10.5px] font-medium shrink-0 hover:opacity-90 ap-ease"
+                      style={{
+                        background: 'var(--accent-soft)',
+                        color: 'var(--accent)',
+                      }}
+                    >
+                      <PlanetPreviewSlotIcon className="w-2.5 h-2.5 shrink-0" />
+                      <span>{t.kbPlanetPreviewBadge}</span>
+                    </button>
+                  )}
               </div>
 
               <div className="flex items-center gap-3 shrink-0 ap-din relative" style={{ color: 'var(--text-4)' }}>
@@ -9921,13 +10324,13 @@ export function KnowledgeView() {
           )}
           {!contextMenu.entry.isDir && (
             <>
-              {activeDocPath && (
+              {activeDocPath && !isActivePlanet && (
                 <button
                   type="button"
                   onClick={() => {
                     const p = contextMenu.entry.relPath;
                     setContextMenu(null);
-                    patchViewState('knowledge', { secondaryDocPath: p });
+                    openSecondaryCompareDoc(p);
                   }}
                   className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[var(--bg-subtle)] flex items-center gap-2"
                 >
@@ -10618,7 +11021,7 @@ export function KnowledgeView() {
       )}
 
       {/* 单篇文档本地历史版本与 Diff 对比恢复弹窗 */}
-      {activeDocPath && (
+      {activeDocPath && !isActivePlanet && (
         <DocHistoryModal
           open={historyModalOpen}
           docRelPath={activeDocPath}

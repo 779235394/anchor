@@ -9,7 +9,60 @@ import {
 } from 'lucide-react';
 import { getBaseName, isPdfDocPath, stripDocExtension } from '@/domain/docs';
 import { buildRootDisplayNameMap, parseVirtualDocPath } from '@/domain/docRoots';
+import { isKnowledgePlanetTab } from '@/domain/knowledgeGraph';
+import { getDict } from '@/i18n';
 import { useWorkbenchStore } from '@/store/workbenchStore';
+
+/** 几何行星环图标（供左侧入口、页签与知识星球画布共享，保持画布组件独立按需拆包） */
+export function PlanetOrbitIcon({
+  className = 'w-3.5 h-3.5',
+  style,
+}: {
+  className?: string;
+  style?: React.CSSProperties;
+}) {
+  return (
+    <svg
+      className={className}
+      style={style}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.95}
+      strokeLinecap="round"
+      aria-hidden="true"
+    >
+      <circle cx="12" cy="12" r="3.1" />
+      <ellipse cx="12" cy="12" rx="9.5" ry="4" transform="rotate(-26 12 12)" />
+      <circle cx="18.8" cy="8" r="1.4" fill="currentColor" stroke="none" />
+    </svg>
+  );
+}
+
+/** 星球临时浏览页签专属小星轨圆点图标 */
+export function PlanetPreviewSlotIcon({
+  className = 'w-3 h-3',
+  style,
+}: {
+  className?: string;
+  style?: React.CSSProperties;
+}) {
+  return (
+    <svg
+      className={className}
+      style={style}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.95}
+      aria-hidden="true"
+    >
+      <circle cx="12" cy="12" r="3.2" fill="currentColor" stroke="none" />
+      <circle cx="12" cy="12" r="8.4" strokeDasharray="3.2 2.6" />
+      <circle cx="18.2" cy="6.2" r="1.7" fill="currentColor" stroke="none" />
+    </svg>
+  );
+}
 
 interface DocTabsBarProps {
   openTabs: string[];
@@ -17,6 +70,8 @@ interface DocTabsBarProps {
   secondaryDocPath: string | null;
   dirtyDocPath: string | null;
   pinnedTabs: string[];
+  /** 由知识星球单击打开、尚未编辑或固定的单个临时浏览槽位路径 */
+  planetPreviewTabPath?: string | null;
   canGoBack: boolean;
   canGoForward: boolean;
   lang: 'zh' | 'en';
@@ -41,6 +96,7 @@ export function DocTabsBar({
   secondaryDocPath,
   dirtyDocPath,
   pinnedTabs,
+  planetPreviewTabPath = null,
   canGoBack,
   canGoForward,
   lang,
@@ -56,6 +112,7 @@ export function DocTabsBar({
   onHideTabs,
 }: DocTabsBarProps) {
   const zh = lang !== 'en';
+  const t = getDict(lang);
   const docRoots = useWorkbenchStore((s) => s.docRoots);
   const rootDisplayNames = useMemo(() => buildRootDisplayNameMap(docRoots), [docRoots]);
   const [ctxMenu, setCtxMenu] = useState<{ relPath: string; x: number; y: number } | null>(null);
@@ -266,16 +323,26 @@ export function DocTabsBar({
           >
           {openTabs.map((tabPath, tabIdx) => {
             const active = tabPath === activeDocPath;
-            const isSecondary = Boolean(secondaryDocPath && tabPath === secondaryDocPath);
+            const isPlanet = isKnowledgePlanetTab(tabPath);
+            const isSecondary =
+              !isPlanet &&
+              !isKnowledgePlanetTab(activeDocPath) &&
+              Boolean(secondaryDocPath && tabPath === secondaryDocPath);
             const isPinned = pinnedTabs.includes(tabPath);
-            const isDirty = tabPath === dirtyDocPath;
-            const isPdf = isPdfDocPath(tabPath);
-            const label = stripDocExtension(getBaseName(tabPath));
+            const isPreviewSlot = !isPlanet && !isPinned && tabPath === planetPreviewTabPath;
+            const isDirty = !isPlanet && tabPath === dirtyDocPath;
+            const isPdf = !isPlanet && isPdfDocPath(tabPath);
+            const label = isPlanet ? t.kbPlanetTitle : stripDocExtension(getBaseName(tabPath));
             const parsedTab = parseVirtualDocPath(tabPath);
             let tabTitle = tabPath;
-            if (parsedTab.rootId) {
+            if (isPlanet) {
+              tabTitle = t.kbPlanetTabTip;
+            } else if (parsedTab.rootId) {
               const rootLabel = rootDisplayNames[parsedTab.rootId] ?? parsedTab.rootId;
               tabTitle = parsedTab.relPath ? `${rootLabel}/${parsedTab.relPath}` : rootLabel;
+            }
+            if (isPreviewSlot) {
+              tabTitle = `${tabTitle}\n${t.kbPlanetPreviewSlotTip}`;
             }
             const isDraggingThis = dragState?.srcPath === tabPath;
             const showInsertBefore = dragState !== null && dragState.targetIndex === tabIdx;
@@ -289,6 +356,28 @@ export function DocTabsBar({
               tabClass += ' ap-lg ap-lg-lens';
             } else {
               tabClass += ' hover:bg-[var(--bg-subtle)]';
+            }
+            let tabIcon: React.ReactNode;
+            if (isPinned) {
+              tabIcon = <Pin className="w-3 h-3 shrink-0" style={{ color: 'var(--accent)' }} />;
+            } else if (isPlanet) {
+              tabIcon = (
+                <PlanetOrbitIcon className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--accent)' }} />
+              );
+            } else if (isPreviewSlot) {
+              tabIcon = (
+                <PlanetPreviewSlotIcon
+                  className="w-3 h-3 shrink-0"
+                  style={{ color: 'var(--accent)' }}
+                />
+              );
+            } else {
+              tabIcon = (
+                <FileText
+                  className="w-3 h-3 shrink-0 opacity-75"
+                  style={isPdf ? { color: 'var(--status-red)' } : undefined}
+                />
+              );
             }
             return (
               <div
@@ -332,15 +421,10 @@ export function DocTabsBar({
                     style={{ background: 'var(--accent)' }}
                   />
                 )}
-                {isPinned ? (
-                  <Pin className="w-3 h-3 shrink-0" style={{ color: 'var(--accent)' }} />
-                ) : (
-                  <FileText
-                    className="w-3 h-3 shrink-0 opacity-75"
-                    style={isPdf ? { color: 'var(--status-red)' } : undefined}
-                  />
-                )}
-                <span className="truncate text-[12px] font-medium">{label}</span>
+                {tabIcon}
+                <span className={`truncate text-[12px] font-medium${isPreviewSlot ? ' italic pr-0.5' : ''}`}>
+                  {label}
+                </span>
                 {isPdf && (
                   <span
                     className="text-[9.5px] px-1 rounded-[4px] shrink-0 font-semibold ap-din"
@@ -438,16 +522,18 @@ export function DocTabsBar({
                 return zh ? '固定标签' : 'Pin tab';
               })()}
             </button>
-            <button
-              type="button"
-              onClick={() => {
-                onOpenSideBySide(ctxMenu.relPath);
-                setCtxMenu(null);
-              }}
-              className="w-full px-3 py-1.5 text-left text-[12px] hover:bg-[var(--bg-subtle)]"
-            >
-              {zh ? '在右侧并排对照打开' : 'Open in side pane'}
-            </button>
+            {!isKnowledgePlanetTab(ctxMenu.relPath) && (
+              <button
+                type="button"
+                onClick={() => {
+                  onOpenSideBySide(ctxMenu.relPath);
+                  setCtxMenu(null);
+                }}
+                className="w-full px-3 py-1.5 text-left text-[12px] hover:bg-[var(--bg-subtle)]"
+              >
+                {zh ? '在右侧并排对照打开' : 'Open in side pane'}
+              </button>
+            )}
             <div className="my-1" style={{ borderTop: '1px solid var(--hairline-soft)' }} />
             <button
               type="button"

@@ -232,6 +232,8 @@ export interface SavedKnowledgeWorkspaceSession {
   openTabs: string[];
   pinnedTabs: string[];
   secondaryDocPath: string | null;
+  /** 知识星球临时浏览复用页签路径（跨重启恢复与重启前一致的临时卡槽状态） */
+  planetPreviewTabPath?: string | null;
 }
 
 const KB_SESSIONS_STORAGE_KEY = 'anchor_kb_sessions_v1';
@@ -278,6 +280,8 @@ export function readKnowledgeWorkspaceSession(
         ? hit.pinnedTabs.filter((x): x is string => typeof x === 'string')
         : [],
       secondaryDocPath: typeof hit.secondaryDocPath === 'string' ? hit.secondaryDocPath : null,
+      planetPreviewTabPath:
+        typeof hit.planetPreviewTabPath === 'string' ? hit.planetPreviewTabPath : null,
     };
   } catch {
     return null;
@@ -316,6 +320,7 @@ export function writeKnowledgeWorkspaceSession(
       openTabs: session.openTabs.slice(0, 24),
       pinnedTabs: session.pinnedTabs.slice(0, 24),
       secondaryDocPath: session.secondaryDocPath,
+      planetPreviewTabPath: session.planetPreviewTabPath ?? null,
     };
     const keys = Object.keys(all);
     if (keys.length > MAX_SAVED_KB_SESSIONS) {

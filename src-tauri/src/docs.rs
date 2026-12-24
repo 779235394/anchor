@@ -1,6 +1,6 @@
 use crate::doc_roots::{
-    doc_stem_for_assets, is_external_markdown_name, normalize_path_for_compare, paths_overlap,
-    ResolvedDocRoot,
+    build_doc_root_info, doc_stem_for_assets, is_external_markdown_name,
+    normalize_path_for_compare, paths_overlap, DocRootConfig, ResolvedDocRoot,
 };
 use crate::storage::{atomic_write_bytes, atomic_write_text, SelfWriteTracker};
 use serde::{Deserialize, Serialize};
@@ -37,9 +37,71 @@ struct CachedDocIndexEntry {
 static DOCS_SEARCH_INDEX: OnceLock<Mutex<HashMap<PathBuf, HashMap<String, CachedDocIndexEntry>>>> =
     OnceLock::new();
 
+/// 知识星球单篇文档的增量出链缓存条目（按修改时间戳与字节大小判定失效）
+#[derive(Debug, Clone)]
+struct CachedDocLinks {
+    modified_ms: u64,
+    byte_len: u64,
+    raw_targets: Vec<String>,
+}
+
+static DOCS_GRAPH_INDEX: OnceLock<Mutex<HashMap<PathBuf, HashMap<String, CachedDocLinks>>>> =
+    OnceLock::new();
+
 /// 获取全局知识库增量搜索内存索引的互斥锁引用
 fn docs_search_index() -> &'static Mutex<HashMap<PathBuf, HashMap<String, CachedDocIndexEntry>>> {
     DOCS_SEARCH_INDEX.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 获取全局知识星球增量引用图谱内存索引的互斥锁引用
+fn docs_graph_index() -> &'static Mutex<HashMap<PathBuf, HashMap<String, CachedDocLinks>>> {
+    DOCS_GRAPH_INDEX.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 知识星球星系元信息（对应自有工作区或单个当前在线外部挂载根）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct KnowledgeGraphGalaxy {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub root_id: Option<String>,
+    pub doc_count: usize,
+}
+
+/// 知识星球节点（严格以真实文档为唯一维度）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct KnowledgeGraphNode {
+    pub path: String,
+    pub root_id: Option<String>,
+    pub galaxy_id: String,
+    pub rel_path: String,
+    pub folder: String,
+    pub title: String,
+    pub is_pdf: bool,
+    pub updated_at: u64,
+    pub size: u64,
+    pub in_degree: usize,
+    pub out_degree: usize,
+}
+
+/// 知识星球有向引用边（按源文档与目标文档去重聚合，weight 记录出现次数）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct KnowledgeGraphEdge {
+    pub source: String,
+    pub target: String,
+    pub weight: usize,
+}
+
+/// 知识星球后端图谱快照载荷
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct KnowledgeGraphPayload {
+    pub galaxies: Vec<KnowledgeGraphGalaxy>,
+    pub nodes: Vec<KnowledgeGraphNode>,
+    pub edges: Vec<KnowledgeGraphEdge>,
 }
 
 pub const DOCS_DIR_NAME: &str = "docs";
@@ -483,8 +545,12 @@ fn split_md_link_target_and_title(raw_inside: &str) -> (&str, Option<&str>) {
     (trimmed, None)
 }
 
-/// 将单篇文档所在目录与相对链接合并解析为 `<dataDir>/docs/` 内的规范相对路径（支持 `%20` 等 URL 编码）
-fn resolve_relative_md_target(from_doc_rel: &str, raw_path: &str) -> Option<String> {
+/// 将单篇文档所在目录与相对链接合并解析为根内规范相对路径（支持 `%20` 等 URL 编码与可选 `.markdown` 扩展名）
+fn resolve_relative_doc_target(
+    from_doc_rel: &str,
+    raw_path: &str,
+    allow_markdown_ext: bool,
+) -> Option<String> {
     let decoded = percent_decode_utf8(raw_path.trim()).replace('\\', "/");
     let trimmed = decoded.trim();
     if trimmed.is_empty()
@@ -495,7 +561,10 @@ fn resolve_relative_md_target(from_doc_rel: &str, raw_path: &str) -> Option<Stri
         return None;
     }
     let lower = trimmed.to_lowercase();
-    if !lower.ends_with(".md") && !lower.ends_with(".pdf") {
+    let is_valid_ext = lower.ends_with(".md")
+        || lower.ends_with(".pdf")
+        || (allow_markdown_ext && lower.ends_with(".markdown"));
+    if !is_valid_ext {
         return None;
     }
     let parent_dir = match from_doc_rel.rsplit_once('/') {
@@ -521,6 +590,118 @@ fn resolve_relative_md_target(from_doc_rel: &str, raw_path: &str) -> Option<Stri
         return None;
     }
     Some(stack.join("/"))
+}
+
+/// 从闭合右方括号反向按方括号深度匹配对应的开方括号，判断是否为 `![...](...)` 图片语法（支持嵌套方括号）
+fn is_markdown_image_link_prefix(bytes: &[u8], close_bracket_idx: usize) -> bool {
+    let mut depth = 1usize;
+    let mut idx = close_bracket_idx;
+    while idx > 0 {
+        idx -= 1;
+        if bytes[idx] == b']' {
+            depth += 1;
+        } else if bytes[idx] == b'[' {
+            depth -= 1;
+            if depth == 0 {
+                return idx > 0 && bytes[idx - 1] == b'!';
+            }
+        }
+    }
+    false
+}
+
+/// 将单篇文档所在目录与相对链接合并解析为 `<dataDir>/docs/` 内的规范相对路径（支持 `%20` 等 URL 编码）
+fn resolve_relative_md_target(from_doc_rel: &str, raw_path: &str) -> Option<String> {
+    resolve_relative_doc_target(from_doc_rel, raw_path, false)
+}
+
+/// 提取单篇 Markdown 正文内的全部同根相对文档目标路径（严格跳过围栏代码块、行内反引号与图片语法）
+fn extract_doc_outbound_targets(
+    from_doc_rel: &str,
+    content: &str,
+    allow_markdown_ext: bool,
+) -> Vec<String> {
+    let mut targets: Vec<String> = Vec::new();
+    let mut in_fence: Option<(char, usize)> = None;
+
+    for line in content.split('\n') {
+        let trimmed = line.trim_start();
+        if let Some((f_char, f_len)) = in_fence {
+            let marker_len = trimmed.chars().take_while(|c| *c == f_char).count();
+            if marker_len >= f_len && trimmed[marker_len..].trim().is_empty() {
+                in_fence = None;
+            }
+            continue;
+        }
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            let f_char = trimmed.chars().next().unwrap_or('`');
+            let f_len = trimmed.chars().take_while(|c| *c == f_char).count();
+            let info_rest = &trimmed[f_len..];
+            if f_len >= 3 && !(f_char == '`' && info_rest.contains('`')) {
+                in_fence = Some((f_char, f_len));
+                continue;
+            }
+        }
+
+        let bytes = line.as_bytes();
+        let mut cursor = 0usize;
+        while cursor < bytes.len() {
+            // 跳过行内单/多反引号代码，避免误将代码示例中的 `[a](b.md)` 识别为引用关系
+            if bytes[cursor] == b'`' {
+                let mut tick_count = 0usize;
+                while cursor + tick_count < bytes.len() && bytes[cursor + tick_count] == b'`' {
+                    tick_count += 1;
+                }
+                let mut search = cursor + tick_count;
+                let mut found_end: Option<usize> = None;
+                while search < bytes.len() {
+                    if bytes[search] == b'`' {
+                        let mut close_ticks = 0usize;
+                        while search + close_ticks < bytes.len()
+                            && bytes[search + close_ticks] == b'`'
+                        {
+                            close_ticks += 1;
+                        }
+                        if close_ticks == tick_count {
+                            found_end = Some(search + close_ticks);
+                            break;
+                        }
+                        search += close_ticks;
+                        continue;
+                    }
+                    search += 1;
+                }
+                cursor = found_end.unwrap_or(cursor + tick_count);
+                continue;
+            }
+            if bytes[cursor] == b']' && cursor + 1 < bytes.len() && bytes[cursor + 1] == b'(' {
+                let is_img = is_markdown_image_link_prefix(bytes, cursor);
+                if !is_img {
+                    if let Some(close_rel) = find_md_link_close_paren(&line[cursor + 2..]) {
+                        let raw_inside = &line[cursor + 2..cursor + 2 + close_rel];
+                        let (inner_unwrapped, _) = split_md_link_target_and_title(raw_inside);
+                        let path_part = match inner_unwrapped.find('#') {
+                            Some(idx) => &inner_unwrapped[..idx],
+                            None => inner_unwrapped,
+                        };
+                        if let Some(target_rel) = resolve_relative_doc_target(
+                            from_doc_rel,
+                            path_part,
+                            allow_markdown_ext,
+                        ) {
+                            targets.push(target_rel);
+                        }
+                        cursor += 2 + close_rel + 1;
+                        continue;
+                    }
+                }
+            }
+            let ch = line[cursor..].chars().next().unwrap();
+            cursor += ch.len_utf8();
+        }
+    }
+
+    targets
 }
 
 /// 根据源文档路径与目标文档路径计算便携相对 `.md` 路径（对空格与括号执行安全编码）
@@ -2907,7 +3088,7 @@ pub fn search_docs_in_root(
     Ok(scored.into_iter().take(limit).map(|(_, _, hit)| hit).collect())
 }
 
-/// 卸载外部根时清理对应的全文搜索内存索引条目，避免常驻内存泄漏
+/// 卸载外部根时清理对应的全文搜索与引用图谱内存索引条目，避免常驻内存泄漏
 pub fn purge_search_index_for_path(path: &Path) {
     let key_raw = path.to_path_buf();
     let key_canon = fs::canonicalize(path).unwrap_or_else(|_| key_raw.clone());
@@ -2916,6 +3097,346 @@ pub fn purge_search_index_for_path(path: &Path) {
         .unwrap_or_else(|e| e.into_inner());
     all_ws.remove(&key_raw);
     all_ws.remove(&key_canon);
+    drop(all_ws);
+
+    let mut all_graph = docs_graph_index()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    all_graph.remove(&key_raw);
+    all_graph.remove(&key_canon);
+}
+
+/// 生成知识星球节点展示标题（Markdown 剥离扩展名，PDF 保留 `.pdf` 便于直观识别）
+fn graph_node_display_title(file_name: &str, is_pdf: bool) -> String {
+    if is_pdf {
+        return file_name.to_string();
+    }
+    let lower = file_name.to_lowercase();
+    if lower.ends_with(".markdown") && file_name.len() > 9 {
+        return file_name[..file_name.len() - 9].to_string();
+    }
+    if lower.ends_with(".md") && file_name.len() > 3 {
+        return file_name[..file_name.len() - 3].to_string();
+    }
+    file_name.to_string()
+}
+
+/// 构造前端统一使用的虚拟路径（工作区直接返回相对路径，外部根附加 `.ext/<rootId>/` 前缀）
+fn to_virtual_graph_path(root_id: Option<&str>, rel_path: &str) -> String {
+    match root_id {
+        Some(rid) => format!(".ext/{rid}/{rel_path}"),
+        None => rel_path.to_string(),
+    }
+}
+
+/// 解析单篇变更 Markdown 文档的出链列表（无共享可变状态，供单线程或多线程并发调用）
+fn parse_stale_doc_entry(
+    root: &ResolvedDocRoot,
+    base_dir: &Path,
+    allow_markdown_ext: bool,
+    entry: DocEntry,
+) -> (String, CachedDocLinks) {
+    let can_parse_md = if allow_markdown_ext {
+        is_external_markdown_name(&entry.rel_path)
+    } else {
+        is_md_path(&entry.rel_path)
+    };
+    let raw_targets = if can_parse_md && entry.size <= MAX_INDEXED_DOC_BYTES {
+        let full = match root {
+            ResolvedDocRoot::ExternalFile { file_path, .. } => file_path.clone(),
+            _ => base_dir.join(entry.rel_path.replace('/', std::path::MAIN_SEPARATOR_STR)),
+        };
+        match fs::read_to_string(&full) {
+            Ok(text) => extract_doc_outbound_targets(
+                &entry.rel_path,
+                &text.replace("\r\n", "\n").replace('\r', "\n"),
+                allow_markdown_ext,
+            ),
+            Err(_) => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+    (
+        entry.rel_path,
+        CachedDocLinks {
+            modified_ms: entry.updated_at,
+            byte_len: entry.size,
+            raw_targets,
+        },
+    )
+}
+
+/// 独立采集单个知识库根的星系元信息、文档节点与同根引用边（大目录冷启动自动启用多线程并行读盘）
+fn collect_single_root_graph(
+    root: &ResolvedDocRoot,
+    galaxy_id: &str,
+    galaxy_name: &str,
+    galaxy_kind: &str,
+) -> Result<Option<(KnowledgeGraphGalaxy, Vec<KnowledgeGraphNode>, Vec<KnowledgeGraphEdge>)>, String>
+{
+    let (all_entries, _) = list_docs_tree_in_root(root)?;
+    let doc_entries: Vec<DocEntry> = all_entries.into_iter().filter(|e| !e.is_dir).collect();
+    if doc_entries.is_empty() {
+        return Ok(None);
+    }
+
+    let allow_markdown_ext = root.is_external();
+    let root_id_owned = root.root_id().map(|s| s.to_string());
+    let base_dir = root.base_dir();
+    let cache_key_raw = match root {
+        ResolvedDocRoot::ExternalFile { file_path, .. } => file_path.as_path(),
+        _ => base_dir,
+    };
+    let cache_key = fs::canonicalize(cache_key_raw).unwrap_or_else(|_| cache_key_raw.to_path_buf());
+    let live_paths: HashSet<String> = doc_entries.iter().map(|e| e.rel_path.clone()).collect();
+
+    let stale_entries: Vec<DocEntry> = {
+        let mut all_graph = docs_graph_index()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !all_graph.contains_key(&cache_key) && all_graph.len() >= MAX_INDEXED_WORKSPACES {
+            all_graph.clear();
+        }
+        let bucket = all_graph.entry(cache_key.clone()).or_default();
+        bucket.retain(|rel, _| live_paths.contains(rel));
+        doc_entries
+            .iter()
+            .filter(|entry| match bucket.get(&entry.rel_path) {
+                Some(cached) => {
+                    cached.modified_ms != entry.updated_at || cached.byte_len != entry.size
+                }
+                None => true,
+            })
+            .cloned()
+            .collect()
+    };
+
+    if !stale_entries.is_empty() {
+        let refreshed: Vec<(String, CachedDocLinks)> = if stale_entries.len() >= 48 {
+            let worker_count = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .clamp(2, 8);
+            let chunk_size = stale_entries.len().div_ceil(worker_count);
+            std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for chunk in stale_entries.chunks(chunk_size) {
+                    handles.push(scope.spawn(move || {
+                        chunk
+                            .iter()
+                            .cloned()
+                            .map(|entry| {
+                                parse_stale_doc_entry(root, base_dir, allow_markdown_ext, entry)
+                            })
+                            .collect::<Vec<_>>()
+                    }));
+                }
+                let mut merged = Vec::with_capacity(stale_entries.len());
+                for handle in handles {
+                    if let Ok(mut part) = handle.join() {
+                        merged.append(&mut part);
+                    }
+                }
+                merged
+            })
+        } else {
+            stale_entries
+                .into_iter()
+                .map(|entry| parse_stale_doc_entry(root, base_dir, allow_markdown_ext, entry))
+                .collect()
+        };
+
+        let mut all_graph = docs_graph_index()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let bucket = all_graph.entry(cache_key.clone()).or_default();
+        for (rel, item) in refreshed {
+            bucket.insert(rel, item);
+        }
+    }
+
+    // 在单个根内部构建大小写不敏感索引，仅链接真实存在的同根文档且严禁跨根串线
+    let mut lower_to_canonical: HashMap<String, String> = HashMap::with_capacity(doc_entries.len());
+    for entry in &doc_entries {
+        lower_to_canonical.insert(entry.rel_path.to_lowercase(), entry.rel_path.clone());
+    }
+
+    let mut edge_weights: HashMap<(String, String), usize> = HashMap::new();
+    let mut out_neighbors: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut in_neighbors: HashMap<String, HashSet<String>> = HashMap::new();
+
+    {
+        let all_graph = docs_graph_index()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(bucket) = all_graph.get(&cache_key) {
+            for entry in &doc_entries {
+                let Some(cached) = bucket.get(&entry.rel_path) else {
+                    continue;
+                };
+                for raw_target in &cached.raw_targets {
+                    let Some(canon_target) = lower_to_canonical.get(&raw_target.to_lowercase())
+                    else {
+                        continue;
+                    };
+                    if canon_target == &entry.rel_path {
+                        continue;
+                    }
+                    let src_virtual =
+                        to_virtual_graph_path(root_id_owned.as_deref(), &entry.rel_path);
+                    let dst_virtual =
+                        to_virtual_graph_path(root_id_owned.as_deref(), canon_target);
+                    *edge_weights
+                        .entry((src_virtual.clone(), dst_virtual.clone()))
+                        .or_insert(0) += 1;
+                    out_neighbors
+                        .entry(src_virtual.clone())
+                        .or_default()
+                        .insert(dst_virtual.clone());
+                    in_neighbors
+                        .entry(dst_virtual)
+                        .or_default()
+                        .insert(src_virtual);
+                }
+            }
+        }
+    }
+
+    let galaxy = KnowledgeGraphGalaxy {
+        id: galaxy_id.to_string(),
+        name: galaxy_name.to_string(),
+        kind: galaxy_kind.to_string(),
+        root_id: root_id_owned.clone(),
+        doc_count: doc_entries.len(),
+    };
+
+    let mut root_nodes = Vec::with_capacity(doc_entries.len());
+    for entry in doc_entries {
+        let is_pdf = is_pdf_path(&entry.rel_path);
+        let virtual_path = to_virtual_graph_path(root_id_owned.as_deref(), &entry.rel_path);
+        let folder = match entry.rel_path.split_once('/') {
+            Some((first, _)) => first.to_string(),
+            None => String::new(),
+        };
+        let in_degree = in_neighbors.get(&virtual_path).map(|s| s.len()).unwrap_or(0);
+        let out_degree = out_neighbors
+            .get(&virtual_path)
+            .map(|s| s.len())
+            .unwrap_or(0);
+        root_nodes.push(KnowledgeGraphNode {
+            path: virtual_path,
+            root_id: root_id_owned.clone(),
+            galaxy_id: galaxy_id.to_string(),
+            folder,
+            title: graph_node_display_title(&entry.name, is_pdf),
+            rel_path: entry.rel_path,
+            is_pdf,
+            updated_at: entry.updated_at,
+            size: entry.size,
+            in_degree,
+            out_degree,
+        });
+    }
+
+    let mut root_edges: Vec<KnowledgeGraphEdge> = edge_weights
+        .into_iter()
+        .map(|((source, target), weight)| KnowledgeGraphEdge {
+            source,
+            target,
+            weight,
+        })
+        .collect();
+    root_edges.sort_by(|a, b| a.source.cmp(&b.source).then_with(|| a.target.cmp(&b.target)));
+    Ok(Some((galaxy, root_nodes, root_edges)))
+}
+
+/// 汇总自有工作区与全部当前在线的外部挂载根，按多根并发构建同一世界引用图谱（离线根自动跳过）
+pub fn build_knowledge_graph(
+    data_dir: &Path,
+    doc_roots: &[DocRootConfig],
+) -> Result<KnowledgeGraphPayload, String> {
+    let mut root_jobs: Vec<(ResolvedDocRoot, String, String, String)> = Vec::new();
+    root_jobs.push((
+        ResolvedDocRoot::Workspace {
+            data_dir: data_dir.to_path_buf(),
+            docs_root: docs_root(data_dir),
+        },
+        "workspace".to_string(),
+        "workspace".to_string(),
+        "workspace".to_string(),
+    ));
+
+    for cfg_root in doc_roots {
+        let info = build_doc_root_info(cfg_root);
+        if !info.available {
+            continue;
+        }
+        let pb = PathBuf::from(&cfg_root.path);
+        let resolved = if cfg_root.kind == "file" {
+            let Some(parent_dir) = pb.parent().map(|p| p.to_path_buf()) else {
+                continue;
+            };
+            let Some(file_name) = pb.file_name().and_then(|n| n.to_str()).map(|s| s.to_string())
+            else {
+                continue;
+            };
+            ResolvedDocRoot::ExternalFile {
+                id: cfg_root.id.clone(),
+                parent_dir,
+                file_name,
+                file_path: pb,
+            }
+        } else {
+            ResolvedDocRoot::ExternalFolder {
+                id: cfg_root.id.clone(),
+                root_dir: pb,
+            }
+        };
+        root_jobs.push((resolved, cfg_root.id.clone(), info.name, cfg_root.kind.clone()));
+    }
+
+    let results: Vec<
+        Result<Option<(KnowledgeGraphGalaxy, Vec<KnowledgeGraphNode>, Vec<KnowledgeGraphEdge>)>, String>,
+    > = if root_jobs.len() >= 2 {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = root_jobs
+                .iter()
+                .map(|(root, gid, gname, gkind)| {
+                    scope.spawn(move || collect_single_root_graph(root, gid, gname, gkind))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err("知识星球图谱并发扫描任务异常中断".to_string()))
+                })
+                .collect()
+        })
+    } else {
+        root_jobs
+            .iter()
+            .map(|(root, gid, gname, gkind)| collect_single_root_graph(root, gid, gname, gkind))
+            .collect()
+    };
+
+    let mut galaxies = Vec::new();
+    let mut nodes = Vec::new();
+    let mut edges = Vec::new();
+    for item in results {
+        if let Some((g, mut r_nodes, mut r_edges)) = item? {
+            galaxies.push(g);
+            nodes.append(&mut r_nodes);
+            edges.append(&mut r_edges);
+        }
+    }
+
+    Ok(KnowledgeGraphPayload {
+        galaxies,
+        nodes,
+        edges,
+    })
 }
 
 /// 按所属根计算单篇文档历史快照目录（工作区沿用原哈希路径；外部根按 `ext-<rootId>` 子目录分组便于卸载整桶清理）
@@ -3487,5 +4008,128 @@ mod tests {
 
         let _ = fs::remove_dir_all(&ext);
         let _ = fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn builds_multi_galaxy_knowledge_graph_with_incremental_cache_and_syntax_guards() {
+        let ws = temp_dir("graph_ws");
+        let ext_dir = temp_dir("graph_ext");
+        let ext_file_dir = temp_dir("graph_file");
+        let missing_dir = temp_dir("graph_missing");
+        let _ = fs::remove_dir_all(&missing_dir);
+        let tracker = SelfWriteTracker::default();
+
+        // 工作区文档：包含有效相对链接、%20 空格编码、成对括号路径、#章节锚点、自环、重复引用、PDF 引用、围栏/行内代码伪链接与图片
+        write_doc_file(
+            &ws,
+            "架构/总览.md",
+            concat!(
+                "# 总览\n\n",
+                "参考 [设计 (v1)](./设计%20(v1).md#核心) 与 [设计再引](./设计 (v1).md)。\n",
+                "查阅 [白皮书](../白皮书.pdf) 与 [自环](./总览.md)。\n",
+                "![图](../attachments/a.md)\n",
+                "![外层[内]](../孤星.md)\n",
+                "行内代码 `[忽略](../孤星.md)` 不应建立连线。\n",
+                "```markdown\n",
+                "[围栏忽略](../孤星.md)\n",
+                "```\n",
+                "跨根尝试 [越界](../../graph_ext/guide.markdown) 不应串线。\n"
+            ),
+            &tracker,
+        )
+        .unwrap();
+        write_doc_file(
+            &ws,
+            "架构/设计 (v1).md",
+            "回链 [总览](./总览.md) 与大小写 [总览小写](./总览.MD)\n",
+            &tracker,
+        )
+        .unwrap();
+        write_doc_file(&ws, "孤星.md", "# 孤立文档\n", &tracker).unwrap();
+        fs::write(docs_root(&ws).join("白皮书.pdf"), b"%PDF-1.4 mock").unwrap();
+
+        // 外部文件夹根：验证 .markdown 扩展名与同根隔离
+        let ext_root = ResolvedDocRoot::ExternalFolder {
+            id: "r_ext".to_string(),
+            root_dir: ext_dir.clone(),
+        };
+        write_doc_file_in_root(&ext_root, "guide.markdown", "参见 [细节](./detail.md)\n", &tracker)
+            .unwrap();
+        write_doc_file_in_root(&ext_root, "detail.md", "# 细节\n", &tracker).unwrap();
+
+        // 外部单文件根：作为独立单星系出现
+        let single_path = ext_file_dir.join("单篇计划.md");
+        fs::write(&single_path, "# 计划\n").unwrap();
+
+        let roots = vec![
+            DocRootConfig {
+                id: "r_ext".to_string(),
+                path: ext_dir.to_string_lossy().to_string(),
+                kind: "folder".to_string(),
+                added_at: 1,
+            },
+            DocRootConfig {
+                id: "r_single".to_string(),
+                path: single_path.to_string_lossy().to_string(),
+                kind: "file".to_string(),
+                added_at: 2,
+            },
+            DocRootConfig {
+                id: "r_offline".to_string(),
+                path: missing_dir.to_string_lossy().to_string(),
+                kind: "folder".to_string(),
+                added_at: 3,
+            },
+        ];
+
+        let graph = build_knowledge_graph(&ws, &roots).unwrap();
+        // 离线根自动跳过，仅保留工作区 + 在线外部文件夹 + 在线单文件 3 个星系
+        assert_eq!(graph.galaxies.len(), 3);
+        assert!(graph.galaxies.iter().all(|g| g.id != "r_offline"));
+
+        // 重复引用合并为 weight=2，自环/代码/图片/越界全部排除，孤星无连线
+        assert!(graph.edges.iter().any(|e| e.source == "架构/总览.md"
+            && e.target == "架构/设计 (v1).md"
+            && e.weight == 2));
+        assert!(graph
+            .edges
+            .iter()
+            .any(|e| e.source == "架构/总览.md" && e.target == "白皮书.pdf" && e.weight == 1));
+        assert!(graph.edges.iter().any(|e| e.source == "架构/设计 (v1).md"
+            && e.target == "架构/总览.md"
+            && e.weight == 2));
+        assert!(graph.edges.iter().all(|e| e.target != "孤星.md"));
+        assert!(graph.edges.iter().all(|e| e.source != e.target));
+        assert!(graph.edges.iter().any(|e| e.source == ".ext/r_ext/guide.markdown"
+            && e.target == ".ext/r_ext/detail.md"
+            && e.weight == 1));
+        assert_eq!(
+            graph
+                .nodes
+                .iter()
+                .find(|n| n.path == ".ext/r_single/单篇计划.md")
+                .map(|n| n.galaxy_id.as_str()),
+            Some("r_single")
+        );
+
+        let pdf_node = graph.nodes.iter().find(|n| n.path == "白皮书.pdf").unwrap();
+        assert!(pdf_node.is_pdf);
+        assert_eq!(pdf_node.title, "白皮书.pdf");
+        assert_eq!(pdf_node.in_degree, 1);
+
+        // 更新文件并确保增量缓存按时间戳/字节数失效刷新
+        write_doc_file(&ws, "孤星.md", "新增引用 [总览](./架构/总览.md)\n", &tracker).unwrap();
+        let refreshed = build_knowledge_graph(&ws, &roots).unwrap();
+        assert!(refreshed
+            .edges
+            .iter()
+            .any(|e| e.source == "孤星.md" && e.target == "架构/总览.md"));
+
+        purge_search_index_for_path(&docs_root(&ws));
+        purge_search_index_for_path(&ext_dir);
+        purge_search_index_for_path(&single_path);
+        let _ = fs::remove_dir_all(&ws);
+        let _ = fs::remove_dir_all(&ext_dir);
+        let _ = fs::remove_dir_all(&ext_file_dir);
     }
 }

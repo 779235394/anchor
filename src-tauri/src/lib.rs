@@ -57,14 +57,14 @@ use doc_roots::{
     SystemOpenPathResult,
 };
 use docs::{
-    create_doc_folder_in_root, delete_doc_entry_in_root, import_doc_paths_in_root,
-    import_md_file_in_root, import_md_folder_in_root, list_doc_history_in_root,
-    list_docs_tree_in_root, migrate_doc_history_on_rename_in_root,
+    build_knowledge_graph, create_doc_folder_in_root, delete_doc_entry_in_root,
+    import_doc_paths_in_root, import_md_file_in_root, import_md_folder_in_root,
+    list_doc_history_in_root, list_docs_tree_in_root, migrate_doc_history_on_rename_in_root,
     purge_doc_history_for_external_root, purge_search_index_for_path, read_doc_file_in_root,
     read_doc_history_snapshot_in_root, read_doc_pdf_bytes_in_root,
     record_doc_history_snapshot_in_root, rename_doc_entry_in_root, resolve_doc_path_in_root,
     search_docs_in_root, write_doc_file_in_root, DocEntry, DocFileContent, DocHistoryEntry,
-    DocSearchHit, FolderImportResult, PathsImportResult,
+    DocSearchHit, FolderImportResult, KnowledgeGraphPayload, PathsImportResult,
 };
 
 use git_sync::{
@@ -3175,6 +3175,21 @@ async fn search_docs_cmd(
     .map_err(|e| format!("Failed to search docs: {e}"))?
 }
 
+/// 异步汇总自有工作区与全部在线外部根的文档引用图谱（供知识星球使用，离线根跳过）
+#[tauri::command]
+async fn get_knowledge_graph_cmd(app: AppHandle) -> Result<KnowledgeGraphPayload, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppRuntime>();
+        let (data_dir, roots) = {
+            let cfg = state.config.lock().unwrap();
+            (cfg.active_data_dir(), cfg.doc_roots.clone())
+        };
+        build_knowledge_graph(&data_dir, &roots)
+    })
+    .await
+    .map_err(|e| format!("构建知识星球图谱失败: {e}"))?
+}
+
 // ================= ATTACHMENT COMMANDS =================
 
 #[tauri::command]
@@ -4378,6 +4393,7 @@ pub fn run() {
             ocr_image_bytes_cmd,
             reveal_doc_entry_cmd,
             search_docs_cmd,
+            get_knowledge_graph_cmd,
             get_mobile_server_status_cmd,
             start_mobile_server_cmd,
             stop_mobile_server_cmd,

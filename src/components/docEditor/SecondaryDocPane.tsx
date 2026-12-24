@@ -19,7 +19,10 @@ import {
 } from '@/domain/docs';
 
 const LazyDocPdfViewer = lazy(() => import('@/components/DocPdfViewer'));
-import { parseMarkdownImageTarget, toggleMarkdownTaskItem } from '@/domain/markdown';
+import {
+  extractMarkdownImageTargets,
+  toggleMarkdownTaskItem,
+} from '@/domain/markdown';
 import {
   buildExternalAssetCacheKey,
   buildRootDisplayNameMap,
@@ -441,17 +444,18 @@ export function SecondaryDocPane({
 
   // 解析副文档中的工作区附件或外部挂载根本地图片（仅在正文已匹配当前副文档路径时解析）
   useEffect(() => {
-    if (!docRelPath || !isTauriRuntime() || loadedPath !== docRelPath || !content.includes('![')) {
+    if (!docRelPath || !isTauriRuntime() || loadedPath !== docRelPath) {
+      return;
+    }
+    const imageTargets = extractMarkdownImageTargets(content);
+    if (imageTargets.length === 0) {
       return;
     }
     let cancelled = false;
     const rootId = getDocRootId(docRelPath);
-    const regex = /!\[[^\]]*\]\(([^)\n]+)\)/g;
     const needed: Array<{ mdSrc: string; cacheKey: string; attRel?: string }> = [];
     const hits: Record<string, string> = {};
-    let m: RegExpExecArray | null;
-    while ((m = regex.exec(content)) !== null) {
-      const mdSrc = parseMarkdownImageTarget(m[1]);
+    for (const mdSrc of imageTargets) {
       if (!mdSrc || hits[mdSrc]) continue;
       if (rootId) {
         const ref = classifyDocAssetRef(mdSrc);

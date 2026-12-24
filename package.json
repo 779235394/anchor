@@ -2,7 +2,7 @@
   "name": "anchor",
   "private": true,
   "license": "UNLICENSED",
-  "version": "1.8.2",
+  "version": "1.8.3",
   "description": "Anchor (锚点) — Local-first personal desktop workspace with dark & light modes and multiple themes: tasks, Kanban, lunar schedule, local Markdown & PDF knowledge base with direct multi-folder editing, clipboard history, screenshot OCR & offline translation, stickies, multi-range reviews, Git sync & QR mobile companion.",
   "homepage": "https://779235394.github.io/anchor/",
   "type": "module",

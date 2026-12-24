@@ -1020,6 +1020,25 @@
     margin-left: 0;
     margin-right: auto;
   }
+  .ap-prose-doc p[data-align="center"] > img:only-child {
+    margin-left: auto;
+    margin-right: auto;
+  }
+  .ap-prose-doc p[data-align="right"] > img:only-child {
+    margin-left: auto;
+    margin-right: 0;
+  }
+  /* 对齐段落或同一段落内的多张行内徽章/图片自动横向并排展示 */
+  .ap-prose-doc p[data-align] img:not(:only-child),
+  .ap-prose-doc p:has(img + img) img,
+  .ap-prose-doc p:has(a + a) img {
+    display: inline-block;
+    vertical-align: middle;
+    margin: 3px 3px;
+    border-radius: 4px;
+    border: 0;
+    background: transparent;
+  }
   .ap-prose-doc .ap-img-figure {
     margin: 0.9em 0;
   }
