@@ -87,7 +87,7 @@
   background-clip: content-box;
 }
 
-/* 桌面端与移动端共享基础玻璃控件（严格留在 @layer components，避免覆盖 Tailwind 工具类） */
+/* 桌面主窗与独立轻量浮窗共享基础玻璃控件（严格留在 @layer components，避免覆盖 Tailwind 工具类） */
 @layer components {
   .ap-ease {
     transition:
@@ -236,6 +236,18 @@
     border: 1px solid var(--hairline);
     border-radius: 14px;
     box-shadow: var(--shadow-card);
+  }
+
+  /* 设置中心分组面板内缩柔和分割线（首项无顶线，后续相邻项左内缩 16px，消除卡片套卡片） */
+  .ap-settings-surface > .ap-settings-item + .ap-settings-item::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: 16px;
+    right: 0;
+    height: 0.5px;
+    background: var(--hairline-soft);
+    pointer-events: none;
   }
 
   /* 长列表单项原生视口跳过优化 */

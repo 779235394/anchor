@@ -14,11 +14,84 @@
   }
 }
 
-/* 桌面端独有玻璃控件与富文本排版样式（移动端不加载此文件） */
+/* 桌面主窗口玻璃控件与富文本排版样式 */
 @layer components {
   /* L1 静态侧栏与看板/项目列（移除嵌套 backdrop-filter 降低合成层负载，保留通透底色与高光描边） */
   .ap-glass-l1 {
     background: var(--bg-sidebar);
+  }
+
+  /* 左侧常驻水波凹湾窄轨与同心正圆独立岛（自动适配十一套古典诗境、深浅外观与淡墨留白降噪态） */
+  .ap-wave-rail {
+    --ap-wave-stroke: color-mix(in srgb, var(--text-1) 11%, var(--line));
+    --ap-wave-cove-glow: color-mix(in srgb, var(--accent) 44%, var(--line));
+    --ap-wave-hover-pad: var(--hover);
+    filter: drop-shadow(0 10px 24px rgba(15, 35, 43, 0.11));
+  }
+  :root[data-theme="dark"] .ap-wave-rail {
+    --ap-wave-stroke: color-mix(in srgb, var(--text-1) 15%, transparent);
+    --ap-wave-cove-glow: color-mix(in srgb, var(--accent) 52%, transparent);
+    filter: drop-shadow(0 14px 30px rgba(3, 8, 14, 0.48));
+  }
+  .ap-wave-rail-glass {
+    background: color-mix(in srgb, var(--bg-sidebar) 94%, var(--surface));
+    -webkit-backdrop-filter: var(--lg-blur);
+    backdrop-filter: var(--lg-blur);
+  }
+  .ap-wave-pod {
+    border-radius: 9999px;
+    background:
+      radial-gradient(85% 85% at 50% 85%, color-mix(in srgb, var(--accent) 13%, transparent) 0%, transparent 70%),
+      linear-gradient(165deg, var(--surface) 0%, color-mix(in srgb, var(--thick) 92%, var(--canvas)) 100%);
+    border: 1px solid color-mix(in srgb, var(--text-1) 11%, var(--line));
+    box-shadow:
+      -3px 0 12px color-mix(in srgb, var(--accent) 11%, transparent),
+      0 6px 16px rgba(15, 35, 43, 0.12),
+      inset 0 1.5px 0 rgba(255, 255, 255, 0.92);
+    -webkit-backdrop-filter: var(--lg-blur);
+    backdrop-filter: var(--lg-blur);
+  }
+  :root[data-theme="dark"] .ap-wave-pod {
+    background:
+      radial-gradient(90% 90% at 32% 24%, rgba(255, 255, 255, 0.11) 0%, transparent 60%),
+      radial-gradient(85% 85% at 50% 85%, color-mix(in srgb, var(--accent) 17%, transparent) 0%, transparent 70%),
+      linear-gradient(
+        165deg,
+        color-mix(in srgb, var(--surface) 80%, var(--text-1) 10%) 0%,
+        color-mix(in srgb, var(--bg-sidebar) 92%, #000000) 100%
+      );
+    border-color: color-mix(in srgb, var(--text-1) 18%, transparent);
+    box-shadow:
+      -4px 0 14px color-mix(in srgb, var(--accent) 14%, transparent),
+      0 8px 20px rgba(2, 7, 13, 0.44),
+      inset 0 1.2px 1px rgba(255, 255, 255, 0.20);
+  }
+  html[data-skin="pure-print"] .ap-wave-rail {
+    filter: none;
+  }
+  html[data-skin="pure-print"] .ap-wave-rail-glass {
+    background: var(--surface);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+  html[data-skin="pure-print"] .ap-wave-pod {
+    background: var(--surface);
+    border: 1px solid var(--accent);
+    box-shadow: none;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+  @media (prefers-reduced-transparency: reduce) {
+    .ap-wave-rail {
+      filter: none;
+    }
+    .ap-wave-rail-glass,
+    .ap-wave-pod {
+      background: var(--surface);
+      -webkit-backdrop-filter: none;
+      backdrop-filter: none;
+      box-shadow: none;
+    }
   }
 
   .ap-glass-col {

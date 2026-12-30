@@ -71,7 +71,7 @@ pub struct StickyState {
     bounds_dirty: Arc<AtomicBool>,
     bounds_flush_lock: Arc<Mutex<()>>,
     open_ids: Mutex<HashSet<String>>,
-    /// 与 `AppRuntime.shard_lock` 共享同一进程级分片写锁，消除便签与主窗/移动端并发写盘隔离
+    /// 与 `AppRuntime.shard_lock` 共享同一进程级分片写锁，消除便签与主窗/本地 MCP 并发写盘隔离
     pub shard_lock: Arc<Mutex<()>>,
 }
 

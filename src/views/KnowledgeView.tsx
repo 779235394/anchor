@@ -137,7 +137,6 @@ import {
 import {
   buildEnhancedDocHtml,
   renderDocToLongPngBytes,
-  type ExportPngLayout,
 } from '@/domain/docExport';
 import { normalizePoeticSkinId, type PoeticSkinId } from '@/domain/types';
 import {
@@ -468,7 +467,6 @@ export function KnowledgeView() {
     focusedDocDirPath,
     focusedDocDirSeq,
     commandPaletteOpen,
-    mobileModalOpen,
     updateModalOpen,
     knowledgeViewState,
     patchViewState,
@@ -497,7 +495,6 @@ export function KnowledgeView() {
       focusedDocDirPath: s.focusedDocDirPath,
       focusedDocDirSeq: s.focusedDocDirSeq,
       commandPaletteOpen: s.commandPaletteOpen,
-      mobileModalOpen: s.mobileModalOpen,
       updateModalOpen: s.updateModalOpen,
       knowledgeViewState: s.viewState.knowledge,
       patchViewState: s.patchViewState,
@@ -2237,12 +2234,11 @@ export function KnowledgeView() {
     [activeSkin, exportingAsset, lang, pushToast, resolveDocImagesForExport, uiAccent, zh],
   );
 
-  /** 导出高清长图 PNG（支持全部 11 套诗境以及桌面宽版 820px / 手机竖版 480px 双画幅） */
+  /** 导出桌面宽版高清长图 PNG（支持全部 11 套古典诗境，820px · 2×） */
   const handleExportLongPng = useCallback(
     async (
       pngTheme?: 'light' | 'dark',
       targetSkin?: PoeticSkinId,
-      targetLayout: ExportPngLayout = 'desktop',
     ) => {
       const curPath = activePathRef.current;
       if (!curPath || exportingAsset) return;
@@ -2259,7 +2255,6 @@ export function KnowledgeView() {
           theme: pngTheme ?? resolveCurrentThemeMode(),
           uiSkin: targetSkin ?? activeSkin,
           uiAccent,
-          layout: targetLayout,
           lang,
         });
         const dest = await storageApi.exportDocPng(`${docTitle}.png`, pngBytes);
@@ -5981,7 +5976,6 @@ export function KnowledgeView() {
       shortcutsModalOpen ||
       docCommandPaletteOpen ||
       commandPaletteOpen ||
-      mobileModalOpen ||
       updateModalOpen,
   );
   const findOpenRef = useRef(false);
@@ -7148,20 +7142,11 @@ export function KnowledgeView() {
       {
         id: 'export-png-desktop',
         category: 'export',
-        label: zh ? '导出高清长图（当前主题 · 桌面宽版）' : 'Export Long PNG (Desktop)',
+        label: zh ? '导出高清长图（当前主题）' : 'Export Long PNG',
         keywords: ['export', 'png', 'image', 'desktop', 'ct', '长图', '图片'],
         icon: <ImageIcon className="w-3.5 h-3.5" />,
         disabled: !hasActiveDoc || isActivePdf || exportingPdf || exportingAsset,
-        run: () => void handleExportLongPng(resolveCurrentThemeMode(), activeSkin, 'desktop'),
-      },
-      {
-        id: 'export-png-mobile',
-        category: 'export',
-        label: zh ? '导出高清长图（当前主题 · 手机竖版）' : 'Export Long PNG (Mobile)',
-        keywords: ['export', 'png', 'image', 'mobile', 'phone', 'ct', '长图', '手机'],
-        icon: <ImageIcon className="w-3.5 h-3.5" />,
-        disabled: !hasActiveDoc || isActivePdf || exportingPdf || exportingAsset,
-        run: () => void handleExportLongPng(resolveCurrentThemeMode(), activeSkin, 'mobile'),
+        run: () => void handleExportLongPng(resolveCurrentThemeMode(), activeSkin),
       },
 
       // 全局古典诗境一键切换（11 套）
@@ -11081,7 +11066,7 @@ export function KnowledgeView() {
             }}
             onExportPdf={(skin, polarity) => handleExportPdf(skin, polarity)}
             onExportHtml={(skin, polarity) => handleExportHtml(skin, polarity)}
-            onExportPng={(skin, polarity, layout) => handleExportLongPng(polarity, skin, layout)}
+            onExportPng={(skin, polarity) => handleExportLongPng(polarity, skin)}
             onCopyRichText={(skin, polarity) => handleCopyRichText(skin, polarity)}
             onClose={() => setExportPreviewOpen(false)}
           />

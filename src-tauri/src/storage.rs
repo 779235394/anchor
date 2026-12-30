@@ -113,9 +113,6 @@ pub fn default_clipboard_max_size_mb() -> u32 {
 pub fn default_screenshot_shortcut() -> String {
     "Alt+Shift+A".to_string()
 }
-fn default_mobile_auto_stop_minutes() -> u32 {
-    120
-}
 
 /// 默认本地智能体协议（MCP）监听端口
 pub fn default_mcp_port() -> u16 {
@@ -204,8 +201,6 @@ pub struct AppConfig {
     pub docs_sidebar_width: Option<u32>,
     #[serde(default)]
     pub docs_sort_by: Option<String>,
-    #[serde(default = "default_mobile_auto_stop_minutes")]
-    pub mobile_auto_stop_minutes: u32,
     #[serde(default)]
     pub doc_roots: Vec<crate::doc_roots::DocRootConfig>,
     #[serde(default)]
@@ -275,7 +270,6 @@ impl AppConfig {
             pinned_docs: Vec::new(),
             docs_sidebar_width: None,
             docs_sort_by: None,
-            mobile_auto_stop_minutes: default_mobile_auto_stop_minutes(),
             doc_roots: Vec::new(),
             auto_move_doc_assets_on_rename: false,
             mcp_enabled: false,
@@ -1032,7 +1026,7 @@ fn merge_array_shard_with_disk(full_path: &Path, incoming: Value) -> Value {
         }
     }
 
-    // 保留仅存在于磁盘上的记录（如移动端、便签或快捷小窗刚并发写入的新条目）
+    // 保留仅存在于磁盘上的记录（如本地 MCP、便签或快捷小窗刚并发写入的新条目）
     for id in disk_order {
         if seen.contains(&id) {
             continue;

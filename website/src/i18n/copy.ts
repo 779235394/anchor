@@ -7,7 +7,7 @@ export const REPO_SLUG = '779235394/anchor';
 export const REPO_URL = `https://github.com/${REPO_SLUG}`;
 export const RELEASES_URL = `${REPO_URL}/releases`;
 export const CHANGELOG_URL = `${REPO_URL}/blob/main/CHANGELOG.md`;
-export const FALLBACK_VERSION = '1.8.0';
+export const FALLBACK_VERSION = '1.8.4';
 
 export interface SiteCopy {
   nav: {
@@ -47,7 +47,7 @@ export interface SiteCopy {
     autoPlayPaused: string;
     interactiveTip: string;
     tabs: Array<{
-      id: 'kanban' | 'schedule' | 'capture' | 'knowledge' | 'mobile' | 'review';
+      id: 'kanban' | 'schedule' | 'capture' | 'knowledge' | 'mcp' | 'review';
       label: string;
       shortLabel: string;
       summary: string;
@@ -150,12 +150,12 @@ export const SITE_COPY: Record<Lang, SiteCopy> = {
     hero: {
       titleLine1: '锚定每天最重要的一件事',
       titleLine2: '本地优先的个人工作台',
-      subtext: '内置十一套古典诗意全局主题与本地智能体接入（MCP）中枢：融合单框待办、四列看板、农历排期、无缝整面 Markdown 与 PDF 知识库、原地直开本机多文件夹、顶部剪贴板历史、窗口截图与离线 OCR 原位翻译、多维复盘及手机扫码直连，数据以纯文本保存在你的电脑上。',
+      subtext: '内置十一套古典诗意全局主题与本地智能体接入（MCP）中枢：融合单框待办、四列看板、农历排期、无缝整面 Markdown 与 PDF 知识库（含知识星球引用图谱与原地直开多文件夹）、顶部剪贴板历史、窗口截图与离线 OCR 原位翻译、多维复盘及通用 Git 同步，数据以纯文本保存在你的电脑上。',
       stageTodoTitle: '今天推进',
       stageTodoItems: [
         { id: 'h1', text: '评审 Q4 核心接口方案并确认边界', prio: 'P1', done: false },
         { id: 'h2', text: '通过 MCP 把修复计划沉淀到知识库', prio: 'P2', done: true },
-        { id: 'h3', text: '验收 Anchor v1.8.0 智能体接入与无缝画布体验', prio: 'P1', done: false },
+        { id: 'h3', text: '验收 Anchor v1.8.4 水波窄轨侧栏与全新设置中心', prio: 'P1', done: false },
       ],
       stageQuickLabel: '全局快速记录',
       stageQuickHint: '在任何全屏应用上方按快捷键即刻记下',
@@ -166,7 +166,7 @@ export const SITE_COPY: Record<Lang, SiteCopy> = {
     },
     showcase: {
       heading: '每一项核心能力，现在就能动手体验',
-      subtext: '这不是静态截图。点击切换六大高频工作流，直接勾选待办、推进看板、弹出快捷小窗或触发手机实时同步。',
+      subtext: '这不是静态截图。点击切换六大高频工作流，直接勾选待办、推进看板、弹出快捷小窗或体验多目录知识库。',
       autoPlayOn: '自动演示中',
       autoPlayPaused: '互动接管中',
       interactiveTip: '点击任意控件即可接管操作',
@@ -175,7 +175,7 @@ export const SITE_COPY: Record<Lang, SiteCopy> = {
           id: 'kanban',
           label: '待办与四列看板',
           shortLabel: '待办看板',
-          summary: '今日进度表盘、细腻完成反馈与四态进度条，卡片在四列看板间自然流转。',
+          summary: '水波弧形窄轨与同心圆形浮岛释放宽阔视野，配合细腻完成反馈与四态进度条，卡片在四列看板间自然流转。',
         },
         {
           id: 'schedule',
@@ -196,10 +196,10 @@ export const SITE_COPY: Record<Lang, SiteCopy> = {
           summary: '阅读、编辑、源码、分屏四平级模式：双模式自适应柔和纸面，分屏支持可视化或源码对照预览与光标联动，配悬浮大纲与 .pdf 预览。',
         },
         {
-          id: 'mobile',
-          label: '手机扫码跨网协作',
-          shortLabel: '手机扫码',
-          summary: '电脑作为本地主机，内置加密通道，手机免装 App 扫码实时双向同步，与桌面端保持统一的多主题界面。',
+          id: 'mcp',
+          label: '本地智能体 MCP 接入',
+          shortLabel: '智能体接入',
+          summary: '仅绑定本机回环地址，一步配置接入主流智能体客户端，一句话沉淀计划文档并实时联动桌面工作台。',
         },
         {
           id: 'review',
@@ -223,7 +223,7 @@ export const SITE_COPY: Record<Lang, SiteCopy> = {
           id: 'git',
           title: '任意 Git 同步与无损合并',
           body: '不绑定任何云厂商。支持 Gitee、GitLab、GitHub 与自建私有 Git，多端离线修改冲突时按记录级 LWW 自动合并，绝不丢一条数据。',
-          points: ['自动推送默认关闭，掌控感在线', '临时 ASKPASS 本机凭据隔离', '30 天软删除墓碑防误复活'],
+          points: ['自动推送默认关闭，掌控感在线', '临时 ASKPASS 本机凭据隔离', '3 天软删除墓碑防误复活'],
         },
         {
           id: 'native',
@@ -233,9 +233,9 @@ export const SITE_COPY: Record<Lang, SiteCopy> = {
         },
         {
           id: 'glass',
-          title: '深浅双模式与多种主题视觉体系',
-          body: '支持深色与浅色双模式及多套主题配色，按清晰层级划分基础画布、原生半透明侧栏、交互控件与悬浮面板。拖动下方滑杆，现场对比真实桌面端深浅双态质感。',
-          points: ['深浅双模式与多种主题配色一键切换', '严守长列表零模糊 60fps 流畅滚动边界', '桌面端、独立小窗与移动端界面同源'],
+          title: '十一套古典诗意主题与水波液态玻璃体系',
+          body: '内置十一套古典诗意全局主题与深浅双模式，左侧采用常驻水波弧形窄轨与同心圆形浮岛，左下角随时一键切换全局主题。拖动下方滑杆，现场对比真实桌面端深浅双态质感。',
+          points: ['十一套古典诗意全局主题，左下角任意模块一键速切', '常驻水波弧形窄轨与长列表零模糊 60fps 流畅滚动', '桌面主窗口与五类独立悬浮小窗视觉令牌同源'],
         },
       ],
       compareObsidian: '深色模式',
@@ -250,8 +250,8 @@ export const SITE_COPY: Record<Lang, SiteCopy> = {
       spotlightTitle: 'Spotlight 跨模块瞬搜',
       spotlightDesc: '按下 ⌘K，毫秒直达全部待办、项目、工作区知识库、本机外部目录与 .pdf 附件。试试输入关键词：',
       spotlightPlaceholder: '试试输入「外部」「排期」「PDF」…',
-      accentTitle: '多主题与配色自由切换',
-      accentDesc: '支持深色与浅色双模式及多种主题配色，点击即可实时预览整页与内嵌桌面端联动效果。',
+      accentTitle: '十一套诗意主题与强调色切换',
+      accentDesc: '桌面端内置十一套古典诗意全局主题（左侧栏左下角一键速切）；此处点击即可实时预览深浅双模式与五档强调色联动效果。',
       accentNames: {
         brass: '主题配色 1',
         blue: '主题配色 2',
@@ -273,9 +273,9 @@ export const SITE_COPY: Record<Lang, SiteCopy> = {
       clotheslineDesc: '全透明弧形悬链挂卡，跳过文件与密码隐私且独立缓存不入 Git；支持给图片与文本重命名与关键词检索。',
       clotheslinePlaceholder: '试试搜索「发票」「色值」「API」…',
       screenshotTitle: '窗口截图、离线 OCR 翻译与屏幕贴图',
-      screenshotDesc: '零编码冻结当前屏，自动预选窗口并提供 5 项标注；内置双端离线 OCR 划选提字、9 语种离线原位覆盖翻译及锁等比跨全屏贴图。',
-      markdownTitle: '无缝整面 Markdown 创作与出版级阅读',
-      markdownDesc: '阅读、编辑、源码、分屏全模式升级为整块无缝纸面画布（保留标准居中与宽版铺满切换）；配十一套古典诗意主题排版、Typora 快捷键、KaTeX 公式、Mermaid 图表、历史 Diff 与统一排版导出预览。',
+      screenshotDesc: '零编码冻结当前屏，自动预选窗口并提供 5 项标注（标注后在选区空白处双击可直接确认复制）；内置双端离线 OCR 划选提字、9 语种离线原位覆盖翻译及锁等比跨全屏贴图。',
+      markdownTitle: '无缝整面 Markdown 创作与知识星球图谱',
+      markdownDesc: '阅读、编辑、源码、分屏全模式采用整块无缝纸面画布并内嵌立体多星系「知识星球」引用图谱；配十一套古典诗意主题排版、Typora 快捷键、KaTeX 公式、Mermaid 图表、历史 Diff 与桌面高清长图/A4 矢量 PDF 导出。',
       multiFolderTitle: '直开本机任意文件夹与实时增量热刷新',
       multiFolderDesc: '像独立编辑器一样原地打开电脑上任意项目目录，新建文档与空文件夹实时同步呈现、单根增量扫描零卡顿、同名 .assets/ 自动迁移，误删统一移入系统回收站。',
       sovereigntyTitle: '本地优先，无账号绑定',
@@ -300,8 +300,8 @@ export const SITE_COPY: Record<Lang, SiteCopy> = {
       stepsTitle: '三步开始今天的工作',
       steps: [
         { title: '安装后打开即用', detail: '无需注册账号，首次打开自动创建干净的本地工作区目录。' },
-        { title: '一步直连外部智能体', detail: '在「设置 → 智能体接入」开启本地 MCP 服务，复制配置即可接入主流智能体沉淀文档与任务。' },
-        { title: '随时跨端衔接', detail: '按 ⌥ Space 在任何应用中记录，离开电脑时手机扫码或用私有 Git 同步继续推进。' },
+        { title: '一步直连外部智能体', detail: '在「设置与数据 → 智能体接入」开启本地 MCP 服务，复制配置即可接入主流智能体沉淀文档与任务。' },
+        { title: '随时跨机明文同步', detail: '按 ⌥ Space 在任何全屏应用中记录，多台电脑协同时绑定任意私有 Git 仓库即可无损合并同步。' },
       ],
     },
     footer: {
@@ -335,12 +335,12 @@ export const SITE_COPY: Record<Lang, SiteCopy> = {
       titleLine1: 'Anchor what matters most',
       titleLine2: 'Local-first personal workspace',
       subtext:
-        'Eleven poetic global themes paired with a built-in local MCP Agent Hub: daily progress tasks, Kanban, lunar schedule, seamless full-bleed Markdown & PDF knowledge base with direct multi-folder editing, clipboard history, offline OCR screenshot translation, personal reviews, and QR mobile sync.',
+        'Eleven poetic global themes, a sculpted wave-rail dock, and a built-in local MCP Agent Hub: single-box tasks, Kanban, lunar schedule, seamless full-bleed Markdown & PDF knowledge base with direct multi-folder editing & knowledge graph, clipboard history, offline OCR screenshot translation, personal reviews, 7-section searchable Settings, and Git sync.',
       stageTodoTitle: 'Today Focus',
       stageTodoItems: [
         { id: 'h1', text: 'Finalize Q4 API schema boundaries', prio: 'P1', done: false },
         { id: 'h2', text: 'Archive refactoring plan via local MCP hub', prio: 'P2', done: true },
-        { id: 'h3', text: 'Verify Anchor v1.8.0 Agent Hub & seamless canvas', prio: 'P1', done: false },
+        { id: 'h3', text: 'Verify Anchor v1.8.4 wave-rail dock & redesigned Settings', prio: 'P1', done: false },
       ],
       stageQuickLabel: 'Quick Capture',
       stageQuickHint: 'Open above any fullscreen app via shortcut',
@@ -352,7 +352,7 @@ export const SITE_COPY: Record<Lang, SiteCopy> = {
     showcase: {
       heading: 'Try every workflow right here',
       subtext:
-        'No static mockups. Switch across six live mini workspaces to check tasks, drag cards, trigger quick capture, or watch mobile sync fire.',
+        'No static mockups. Switch across six live mini workspaces to check tasks, drag cards, trigger quick capture, or explore multi-folder docs.',
       autoPlayOn: 'Auto touring',
       autoPlayPaused: 'Interactive mode',
       interactiveTip: 'Click any control to take over',
@@ -361,7 +361,7 @@ export const SITE_COPY: Record<Lang, SiteCopy> = {
           id: 'kanban',
           label: 'Tasks & Kanban',
           shortLabel: 'Kanban',
-          summary: 'Daily progress gauge, crisp completion feedback, four-state status bar, and spring-physics Kanban flow.',
+          summary: 'Wave-rail dock with concentric active island, crisp completion feedback, four-state status bar, and spring-physics Kanban flow.',
         },
         {
           id: 'schedule',
@@ -382,10 +382,10 @@ export const SITE_COPY: Record<Lang, SiteCopy> = {
           summary: 'Four peer modes (Read, Edit, Source, Split): adaptive frosted paper across themes, visual or source live split preview with cursor sync, floating outline, and inline PDF preview.',
         },
         {
-          id: 'mobile',
-          label: 'QR Mobile Companion',
-          shortLabel: 'Mobile',
-          summary: 'Your desktop serves as a private host over an encrypted tunnel. Scan once to edit from any network with the same multi-theme UI.',
+          id: 'mcp',
+          label: 'Local MCP Agent Hub',
+          shortLabel: 'MCP Hub',
+          summary: 'Loopback-only MCP endpoint connecting 8 frontier AI clients in one step to archive plans and update tasks live.',
         },
         {
           id: 'review',
@@ -409,7 +409,7 @@ export const SITE_COPY: Record<Lang, SiteCopy> = {
           id: 'git',
           title: 'Bring-Your-Own Git with LWW Healing',
           body: 'Connect Gitee, GitLab, GitHub, or self-hosted Git. When offline edits collide across macOS and Windows, record-level LWW merges safely without losing a line.',
-          points: ['Auto-push stays off by default', 'Ephemeral ASKPASS credential isolation', '30-day soft-delete tombstones'],
+          points: ['Auto-push stays off by default', 'Ephemeral ASKPASS credential isolation', '3-day soft-delete tombstones'],
         },
         {
           id: 'native',
@@ -419,9 +419,9 @@ export const SITE_COPY: Record<Lang, SiteCopy> = {
         },
         {
           id: 'glass',
-          title: 'Dark & Light Modes with Multiple Themes',
-          body: 'Supports dark and light modes plus multiple theme palettes built across clear native surface tiers—base canvas, translucent sidebar, interactive controls, and floating panels. Drag the divider below to compare real desktop modes.',
-          points: ['Instant switching across dark/light & multiple theme palettes', 'Zero-blur long lists for steady 60fps scrolling', 'Shared visual tokens across desktop, overlays & mobile'],
+          title: '11 Poetic Global Themes & Wave-Rail Liquid Glass',
+          body: 'Eleven classical poetic global themes with dark & light modes, paired with a sculpted wave-rail sidebar and one-click bottom-left theme switcher. Drag the divider below to compare real desktop modes.',
+          points: ['11 poetic global themes switchable from any view via bottom-left popover', 'Wave-rail dock & zero-blur long lists for steady 60fps scrolling', 'Shared visual tokens across main desktop window & all 5 floating overlays'],
         },
       ],
       compareObsidian: 'Dark Mode',
@@ -436,8 +436,8 @@ export const SITE_COPY: Record<Lang, SiteCopy> = {
       spotlightTitle: 'Instant Spotlight Search',
       spotlightDesc: 'Press ⌘K to jump across tasks, projects, Markdown docs, and attachments. Try typing below:',
       spotlightPlaceholder: 'Try "Calendar", "Docs", "PDF"…',
-      accentTitle: 'Multiple Themes & Palettes',
-      accentDesc: 'Includes dark/light modes and 5 theme palettes. Click to preview live across both the page and embedded desktop sandbox.',
+      accentTitle: '11 Poetic Themes & Live Accent Preview',
+      accentDesc: 'Desktop ships with 11 classical poetic themes (switchable anytime from the bottom-left dock); preview dark/light modes and 5 accents live across the page and sandbox.',
       accentNames: {
         brass: 'Theme 1',
         blue: 'Theme 2',
@@ -459,9 +459,9 @@ export const SITE_COPY: Record<Lang, SiteCopy> = {
       clotheslineDesc: 'Transparent catenary rope overlay stored in local cache (never in Git). Skips file copies and passwords, and supports inline card naming for fast image search.',
       clotheslinePlaceholder: 'Try "Invoice", "#D69838", "API"…',
       screenshotTitle: 'Window Screenshot, Offline OCR & Screen Pins',
-      screenshotDesc: 'Zero-encode screen freeze with window auto-snap, 5 annotations, native offline OCR selection, 9-language in-place translation, and fullscreen aspect-locked pins.',
-      markdownTitle: 'Seamless Full-Bleed Markdown & Publishing',
-      markdownDesc: 'Read, Edit, Source, and Split modes use one seamless paper canvas with standard/wide toggles, 11 poetic themes, Typora shortcuts, KaTeX math, Mermaid diagrams, local diffs, and unified export preview.',
+      screenshotDesc: 'Zero-encode screen freeze with window auto-snap, 5 annotations (double-click empty area anytime to confirm & copy), native offline OCR selection, 9-language in-place translation, and fullscreen aspect-locked pins.',
+      markdownTitle: 'Seamless Markdown & Knowledge Planet Graph',
+      markdownDesc: 'Full-bleed Read, Edit, Source, and Split paper canvas plus an embedded 3D multi-galaxy Knowledge Planet link graph, 11 poetic themes, Typora shortcuts, KaTeX, Mermaid, local diffs, and desktop PNG/A4 vector PDF export.',
       multiFolderTitle: 'Open Any Local Folder & Live Incremental Sync',
       multiFolderDesc: 'Open local project folders in place via ⌘O / ⌘⇧O with live refresh for new files and empty folders, single-root incremental scans, sibling .assets/ migration, and OS Trash safety.',
       sovereigntyTitle: 'Local-first, zero accounts',
@@ -486,8 +486,8 @@ export const SITE_COPY: Record<Lang, SiteCopy> = {
       stepsTitle: 'Up and running in three steps',
       steps: [
         { title: 'Open and work immediately', detail: 'Zero login gates. Anchor creates a clean local folder on first launch.' },
-        { title: 'Connect AI agents in 1 step', detail: 'Enable MCP in Settings → Agent Hub and paste one preset into your favorite AI client.' },
-        { title: 'Capture anywhere', detail: 'Hit ⌥ Space on desktop, scan the QR code on mobile, or sync via your private Git repo.' },
+        { title: 'Connect AI agents in 1 step', detail: 'Enable MCP in Settings & Data → Agent Hub and paste one preset into your favorite AI client.' },
+        { title: 'Capture & sync across Macs/PCs', detail: 'Hit ⌥ Space over any fullscreen app, and connect any private Git repo for lossless multi-computer sync.' },
       ],
     },
     footer: {

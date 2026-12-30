@@ -55,8 +55,8 @@ function resolveShotStageCopy(stage: ShotStageKey, lang: Lang): string {
   }
   if (stage === 'annotate') {
     return lang === 'zh'
-      ? '支持 8× 像素放大镜按 C 取色、3 档画笔马赛克，以及支持原地二次编辑的高精度文字标注。'
-      : '8× pixel magnifier with C color pick, 3-size brush mosaic, and IME-safe re-editable text annotations.';
+      ? '支持 8× 像素放大镜按 C 取色、3 档画笔马赛克与可二次编辑文字标注；标注后在选区空白处双击即可直接确认复制。'
+      : '8× pixel magnifier with C color pick, 3-size brush mosaic, and re-editable text; double-click empty space inside selection anytime to confirm & copy.';
   }
   if (stage === 'translate') {
     return lang === 'zh'
@@ -83,7 +83,7 @@ function resolveShotBadge(stage: ShotStageKey, lang: Lang): string {
 const SEARCH_CORPUS = [
   { id: 's0', kindZh: '外部目录', kindEn: 'External', zh: 'product-docs / release-plan-v2.md', en: 'product-docs / release-plan-v2.md' },
   { id: 's1', kindZh: '日程排期', kindEn: 'Schedule', zh: '十二月迭代排期与农历视图', en: 'December sprint calendar & lunar view' },
-  { id: 's2', kindZh: '知识库', kindEn: 'Docs', zh: 'v1.6 多文件夹直开与多主题使用指南.md', en: 'v1.6 multi-folder & multi-theme guide.md' },
+  { id: 's2', kindZh: '知识库', kindEn: 'Docs', zh: '十一套古典诗意主题与知识星球图谱指南.md', en: '11 poetic themes & knowledge planet guide.md' },
   { id: 's3', kindZh: 'PDF', kindEn: 'PDF', zh: '产品架构评审与接口规范手册.pdf', en: 'Architecture review & API specification.pdf' },
   { id: 's4', kindZh: '待办', kindEn: 'Task', zh: '核查 Git 同步记录级 LWW 合并用例', en: 'Verify Git record-level LWW merge suite' },
 ];
@@ -201,7 +201,7 @@ export function FeatureBento({
           </p>
         </motion.div>
 
-        {/* v1.4.0 & v1.6.0 Flagship Row (7+5): Markdown Engine + Direct Multi-Folder */}
+        {/* Flagship Row (7+5): Seamless Markdown & Knowledge Planet + Direct Multi-Folder */}
         <div className="mt-10 grid grid-cols-1 gap-5 lg:grid-cols-12">
           <motion.div
             initial={reduceMotion ? false : { opacity: 0, y: 20 }}
@@ -286,12 +286,15 @@ export function FeatureBento({
                       {lang === 'zh' ? 'KaTeX 公式、Mermaid 图表、40 门语言高亮与 A4 矢量 PDF 导出' : 'KaTeX math, Mermaid diagrams, 40-lang code & A4 vector PDF export'}
                     </div>
                     <div className="mt-2.5 flex flex-wrap gap-1.5 text-[11px]" style={{ color: 'var(--text-3)' }}>
+                      <span className="rounded-full px-2 py-0.5" style={{ background: 'var(--bg-subtle)' }}>
+                        {lang === 'zh' ? '知识星球图谱' : 'Planet Graph'}
+                      </span>
+                      <span className="rounded-full px-2 py-0.5" style={{ background: 'var(--bg-subtle)' }}>
+                        {lang === 'zh' ? '11 套诗境排版' : '11 Poetic Themes'}
+                      </span>
                       <span className="rounded-full px-2 py-0.5" style={{ background: 'var(--bg-subtle)' }}>A4 PDF</span>
                       <span className="rounded-full px-2 py-0.5" style={{ background: 'var(--bg-subtle)' }}>HTML</span>
                       <span className="rounded-full px-2 py-0.5" style={{ background: 'var(--bg-subtle)' }}>2× PNG</span>
-                      <span className="rounded-full px-2 py-0.5" style={{ background: 'var(--bg-subtle)' }}>
-                        {lang === 'zh' ? '近 20 份历史 Diff' : '20 Local Diffs'}
-                      </span>
                     </div>
                   </div>
                 )}
@@ -537,8 +540,8 @@ export function FeatureBento({
 
               <p className="text-[12px]" style={{ color: 'var(--text-3)' }}>
                 {lang === 'zh'
-                  ? '支持深浅双模式与 5 组主题配色，点击实时同步整页与桌面端沙箱'
-                  : 'Dark/light modes + 5 palettes synced live across page and desktop sandbox'}
+                  ? '桌面端内置 11 套古典诗意主题（侧栏左下角随时速切）；此处实时预览深浅模式与 5 档海月强调色'
+                  : '11 classical poetic themes on desktop (switchable from bottom-left dock); live dark/light & 5-accent preview here'}
               </p>
             </div>
           </motion.div>

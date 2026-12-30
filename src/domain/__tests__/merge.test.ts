@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   createEmptyWorkspace,
   mergeEntityArrays,
+  mergeShardItems,
   mergeWorkspaces,
   removeProjectFromWorkspace,
 } from '../merge';
@@ -154,5 +155,18 @@ describe('workspace merge & cascade rules', () => {
     expect(merged.meta.docOrder?.['']).toEqual(['B.md', 'A.md']);
     expect(merged.meta.docOrder?.['工作']).toEqual(['方案.md', '纪要.md']);
     expect(merged.meta.docOrder?.['归档']).toEqual(['2025.md']);
+  });
+
+  it('merges incremental shard items with LWW semantics while preserving list order', () => {
+    const existing = [mkTask('t1', 'Old', 1000), mkTask('t2', 'LocalNewer', 3000)];
+    const incoming = [
+      mkTask('t1', 'UpdatedByAgent', 2000),
+      mkTask('t2', 'StaleByAgent', 2500),
+      mkTask('t3', 'BrandNewByAgent', 2200),
+    ];
+    const merged = mergeShardItems(existing, incoming);
+    expect(merged.map((t) => t.id)).toEqual(['t3', 't1', 't2']);
+    expect(merged.find((t) => t.id === 't1')?.title).toBe('UpdatedByAgent');
+    expect(merged.find((t) => t.id === 't2')?.title).toBe('LocalNewer');
   });
 });

@@ -6,7 +6,6 @@ import { getDemoQueryParams } from '@/services/demoMode';
 import type {
   AppConfig,
   Lang,
-  MobileServerStatus,
   WorkspaceData,
   WorkspaceLoadResult,
 } from '@/domain/types';
@@ -35,8 +34,8 @@ function buildDemoWorkspace(lang: Lang): WorkspaceData {
       id: 'demo_t1',
       title: zh ? '评审 Q4 同步协议边界与冲突自愈用例' : 'Audit Q4 Git LWW sync edge cases',
       note: zh
-        ? '评审 Q4 同步协议边界与冲突自愈用例\n\n- [x] 验证 macOS 与 Windows 双端离线分片合并\n- [x] 核对 30 天软删除墓碑防复活规则\n- [ ] 补充断网重连提示文案与重试策略'
-        : 'Audit Q4 Git LWW sync edge cases\n\n- [x] Verify macOS & Windows offline shard merge\n- [x] Confirm 30-day soft-delete tombstone rules\n- [ ] Polish reconnect retry copy',
+        ? '评审 Q4 同步协议边界与冲突自愈用例\n\n- [x] 验证 macOS 与 Windows 双端离线分片合并\n- [x] 核对 3 天软删除墓碑防复活规则\n- [ ] 补充断网重连提示文案与重试策略'
+        : 'Audit Q4 Git LWW sync edge cases\n\n- [x] Verify macOS & Windows offline shard merge\n- [x] Confirm 3-day soft-delete tombstone rules\n- [ ] Polish reconnect retry copy',
       prio: 1 as const,
       status: 'doing' as const,
       startDate: today,
@@ -124,10 +123,10 @@ function buildDemoWorkspace(lang: Lang): WorkspaceData {
     },
     {
       id: 'demo_t5',
-      title: zh ? '完善深浅双模式与多种主题配色联动' : 'Refine dark & light modes and multi-theme sync',
+      title: zh ? '打磨水波弧形窄轨侧栏与左下角 11 套诗境速切' : 'Polish wave-rail dock & bottom-left 11-theme switcher',
       note: zh
-        ? '完善深浅双模式与多种主题配色联动\n\n- [x] 深色与浅色双模式高对比细节精修\n- [x] 多套主题配色全端联动与右侧常驻详情面板'
-        : 'Refine dark & light modes and multi-theme sync\n\n- [x] High-contrast dark & light mode polish\n- [x] Multi-theme palette sync & persistent inspector',
+        ? '打磨水波弧形窄轨侧栏与左下角 11 套诗境速切\n\n- [x] 常驻水波凹湾窄轨、同心圆形浮岛与波浪展字联动\n- [x] 左下角全局主题快捷切换浮层与七大分类可搜索设置中心'
+        : 'Polish wave-rail dock & bottom-left 11-theme switcher\n\n- [x] Sculpted wave-rail dock, concentric active island & wave hover labels\n- [x] Bottom-left 11-theme quick switcher & 7-section searchable Settings center',
       prio: 2 as const,
       status: 'done' as const,
       startDate: shiftDate(today, -3),
@@ -144,10 +143,10 @@ function buildDemoWorkspace(lang: Lang): WorkspaceData {
     },
     {
       id: 'demo_t6',
-      title: zh ? '完成移动端 5-Tab 扫码协作实时 SSE 联调' : 'Ship QR Mobile Companion 5-Tab live SSE sync',
+      title: zh ? '打通本地智能体 MCP 中枢与会话级计划文档沉淀' : 'Ship Local MCP Agent Hub & session-scoped plan archiving',
       note: zh
-        ? '完成移动端 5-Tab 扫码协作实时 SSE 联调\n\n手机 4G/5G 扫码一次性配对，待办勾选毫秒同步回桌面托盘。'
-        : 'Ship QR Mobile Companion 5-Tab live SSE sync\n\nOne-time QR pairing over encrypted tunnel with live desktop tray updates.',
+        ? '打通本地智能体 MCP 中枢与会话级计划文档沉淀\n\n仅绑定本机回环地址，一句话沉淀计划并实时刷新桌面端视图。'
+        : 'Ship Local MCP Agent Hub & session-scoped plan archiving\n\nLoopback-only MCP endpoint with instant live desktop workspace updates.',
       prio: 1 as const,
       status: 'done' as const,
       due: today,
@@ -206,9 +205,9 @@ function buildDemoWorkspace(lang: Lang): WorkspaceData {
     {
       id: 'demo_n3',
       text: zh
-        ? '移动端扫码打开后无需安装 App，地铁上随时补一条灵感或拍白板插图，回到工位电脑上已经静默同步完毕。'
-        : 'Zero-install mobile web: capture whiteboard photos on the commute and see them synced straight into your desktop workspace.',
-      tags: zh ? ['移动端', '场景灵感'] : ['Mobile', 'Workflow'],
+        ? '知识库直接挂载外部项目目录（`⌘⇧O`）后，代码仓里的设计文档可以和个人待办排期放在同一个桌面工作台里对照推进，删除还有系统回收站兜底。'
+        : 'Mounting external project folders (`⌘⇧O`) keeps repo design docs right next to daily tasks and schedules, backed by OS Trash safety.',
+      tags: zh ? ['知识库', '外部目录'] : ['Knowledge Base', 'Workflow'],
       attachments: [],
       createdAt: now - 2 * day,
       updatedAt: now - 2 * day,
@@ -244,8 +243,8 @@ function buildDemoWorkspace(lang: Lang): WorkspaceData {
       id: 'demo_s3',
       title: '',
       content: zh
-        ? '本周重点推进目标\n1. 官网融合旧版互动体验与 v1.6.0 桌面端实景\n2. 验证多文件夹外部目录热刷新与 PDF 对照'
-        : 'Weekly Focus\n1. Align official website with v1.6.0 desktop visuals\n2. Verify external folder hot-reload & PDF split view',
+        ? '本周重点推进目标\n1. 验收 v1.8.4 水波弧形窄轨侧栏与 7 栏可搜索设置中心\n2. 体验知识星球引用图谱与多文件夹热刷新'
+        : 'Weekly Focus\n1. Verify v1.8.4 wave-rail sidebar & 7-tab searchable Settings\n2. Explore Knowledge Planet graph & multi-folder hot reload',
       color: 'green' as const,
       pinned: false,
       autoOpen: false,
@@ -294,16 +293,16 @@ function buildDemoDocs(lang: Lang): DemoDocsStore {
       files: {
         'Guide/Workspace-Overview.md': {
           updatedAt: now - 1800_000,
-          content: `# Anchor Workspace Overview (v1.6)
+          content: `# Anchor Workspace Overview (v1.8.4)
 
 > [!TIP]
-> Anchor v1.6 supports **dark and light modes with multiple theme palettes** across macOS and Windows, plus direct editing of any external local folder.
+> Anchor v1.8.4 pairs **11 classical poetic global themes** (switchable anytime from the bottom-left dock), a **sculpted wave-rail sidebar**, a **7-section searchable Settings center**, and a **local MCP Agent Hub** across macOS and Windows.
 
 ## Core Capabilities & Markdown Engine
 
-- **Multi-Theme UI**: Switch effortlessly between dark/light modes and multiple theme palettes with native window vibrancy.
-- **Four Peer Modes**: Instant switching across \`Read | Edit | Source | Split\` with live cursor synchronization.
-- **Fullscreen Overlays**: Global hotkeys for quick capture (\`⌥ Space\`), clipboard history (\`⌥V\`), and OCR screenshot (\`⌥⇧A\`).
+- **11 Poetic Themes & Wave-Rail Dock**: Switch themes globally from the bottom-left popover; the compact wave-rail sidebar keeps a concentric active island and wave-magnified hover labels.
+- **Four Peer Modes & Knowledge Planet**: Instant switching across \`Read | Edit | Source | Split\` plus the embedded 3D multi-galaxy Knowledge Planet link graph.
+- **Fullscreen Overlays**: Global hotkeys for quick capture (\`⌥ Space\`), clipboard history (\`⌥V\`), and OCR screenshot (\`⌥⇧A\`, double-click empty area to confirm even after annotating).
 
 | Capability | Experience | Underlying File |
 | :--- | :--- | :--- |
@@ -320,10 +319,15 @@ export async function saveDocument(file: string, content: string) {
 
 ## Interactive Checklist (Try clicking)
 
-- [x] Dark & light modes with multiple theme palettes
+- [x] 11 classical poetic global themes & bottom-left quick switcher
 - [x] Open arbitrary local folders alongside workspace docs
-- [x] Instant real-time theme sync across desktop & overlays
-- [ ] Export crisp A4 vector PDF or 2x long image
+- [x] Redesigned 7-section searchable Settings & Data center
+- [ ] Export crisp A4 vector PDF or desktop high-res PNG
+
+## Related Notes (Try Knowledge Planet)
+
+- [[Engineering/Local-First-Git-Sync]]
+- [[Review/2026-W48-Summary]]
 `,
         },
         'Engineering/Local-First-Git-Sync.md': {
@@ -336,7 +340,7 @@ Every task, project, note, and sticky lives in plain UTF-8 JSON alongside real \
 {
   "storageMode": "git",
   "atomicWrite": "tmp -> sync_all -> rename",
-  "conflictResolution": "record-level LWW + 30d tombstones"
+  "conflictResolution": "record-level LWW + 3d tombstones"
 }
 \`\`\`
 
@@ -351,8 +355,8 @@ Every task, project, note, and sticky lives in plain UTF-8 JSON alongside real \
           content: `# Weekly Review · 2026-W48
 
 ## Highlights
-- Completed multi-theme UI refresh across all 9 desktop views.
-- Shipped QR mobile companion with encrypted tunnel and live SSE updates.
+- Completed multi-theme UI refresh across all 9 desktop views and 5 floating overlays.
+- Connected local MCP Agent Hub with multi-folder in-place Markdown editing.
 `,
         },
       },
@@ -368,16 +372,16 @@ Every task, project, note, and sticky lives in plain UTF-8 JSON alongside real \
     files: {
       '产品指南/工作台核心能力一览.md': {
         updatedAt: now - 1800_000,
-        content: `# Anchor 核心功能与多主题体验（v1.6）
+        content: `# Anchor 核心功能与诗境工作台体验（v1.8.4）
 
 > [!TIP]
-> Anchor v1.6 在 macOS 与 Windows 上均支持**深浅双模式与多种主题配色**，并支持原地直开本机任意外部文件夹。
+> Anchor v1.8.4 在 macOS 与 Windows 上内置**十一套古典诗意全局主题（左侧栏左下角随时速切）**、全新**水波弧形窄轨导航**、**顶栏七大分类可搜索设置中心**与**本地智能体（MCP）中枢**，专注纯粹桌面端深度工作。
 
 ## 核心特性与本地知识库引擎
 
-- **多主题自适应界面**：内置深色与浅色模式及多套主题配色，配合系统原生半透明材质与清晰层级。
-- **四平级写作模式**：支持 \`阅读 | 编辑 | 源码 | 分屏\` 一键切换，分屏可实时联动滚动与预览。
-- **跨全屏效率浮窗**：提供 \`⌥ Space\` 快捷速记、\`⌥V\` 顶部剪贴板与 \`⌥⇧A\` 窗口截图离线翻译。
+- **水波窄轨与十一套诗意主题**：常驻轻巧水波弧形窄轨搭配同心圆形浮岛与悬停波浪展字，左下角随时一键切换全工作台主题。
+- **四平级写作模式与知识星球**：支持 \`阅读 | 编辑 | 源码 | 分屏\` 无缝整面纸面画布，内嵌立体多星系「知识星球」引用图谱。
+- **跨全屏效率浮窗**：提供 \`⌥ Space\` 快捷速记、\`⌥V\` 顶部剪贴板与 \`⌥⇧A\` 窗口截图（支持标注后空白处双击直接确认及离线原位翻译）。
 
 | 核心能力 | 实际体验 | 底层文件 |
 | :--- | :--- | :--- |
@@ -394,10 +398,15 @@ export async function saveDocument(file: string, content: string) {
 
 ## 阅读态交互验收（试试直接勾选）
 
-- [x] 深色与浅色双模式及多套主题配色自由切换
-- [x] 工作区与外部项目文件夹（如左侧 \`product-docs\`）并列原地编辑
-- [x] 整站与桌面端沙箱实时联动预览
-- [ ] 一键导出标准 A4 矢量 PDF、独立网页或双主题高清长图
+- [x] 十一套古典诗意全局主题与左下角快捷切换面板
+- [x] 工作区与外部项目文件夹（如左侧 \`product-docs\`）上下双分区原地编辑
+- [x] 顶栏七大分类「设置与数据」控制中心与跨板块实时检索
+- [ ] 一键导出标准 A4 矢量 PDF、独立网页或桌面宽版高清长图
+
+## 关联文档（点顶部「星球」体验关系图谱）
+
+- [[工程架构/本地明文与Git自愈同步]]
+- [[复盘归档/2026-W48-周复盘]]
 `,
       },
       '工程架构/本地明文与Git自愈同步.md': {
@@ -410,7 +419,7 @@ export async function saveDocument(file: string, content: string) {
 {
   "storageMode": "local | git",
   "atomicWrite": "tmp -> sync_all -> rename",
-  "conflictHealing": "记录级 LWW 合并 + 30 天墓碑保护"
+  "conflictHealing": "记录级 LWW 合并 + 3 天墓碑保护"
 }
 \`\`\`
 
@@ -426,8 +435,8 @@ export async function saveDocument(file: string, content: string) {
         content: `# 2026-W48 个人复盘报告
 
 ## 本周核心交付
-- 落地深浅双模式与多主题全端界面升级（9 大视图 + 移动端 5 Tab）。
-- 打通手机 4G/5G 扫码直连与知识库阅读态勾选清单回写。
+- 落地十一套古典诗意主题全桌面界面升级（9 大视图 + 5 类独立悬浮小窗）。
+- 打通本地智能体 MCP 接入中枢与知识库阅读态勾选清单回写。
 `,
       },
     },
@@ -436,7 +445,7 @@ export async function saveDocument(file: string, content: string) {
 
 const DEMO_EXT_ROOT_ID = 'ext_product_docs';
 
-/** 构建官网演示模式下的外部挂载文件夹文档集（展示 v1.6.0 多文件夹直开能力） */
+/** 构建官网演示模式下的外部挂载文件夹文档集（展示多文件夹原地直开能力） */
 function buildDemoExternalDocs(lang: Lang): DemoDocsStore {
   const now = Date.now();
   if (lang === 'en') {
@@ -450,7 +459,7 @@ function buildDemoExternalDocs(lang: Lang): DemoDocsStore {
 > [!NOTE]
 > This document lives in an **external local directory** (\`~/Projects/product-docs\`), edited in place without copying into your workspace or polluting Git sync.
 
-## v1.6.0 Highlights
+## Direct Multi-Folder Highlights
 - Open any local folder (\`⌘⇧O\`) or single Markdown file (\`⌘O\`) via OS Open With or Dock drop.
 - Automatic hot-reload when switching Git branches in your terminal.
 - Pasted images archive into sibling \`release-plan-v2.assets/\` and migrate automatically on rename.
@@ -477,7 +486,7 @@ function buildDemoExternalDocs(lang: Lang): DemoDocsStore {
 > [!NOTE]
 > 这篇文档直接位于本机外部目录（\`~/Projects/product-docs\`），无需拷贝导入，原地编辑且完全不污染工作区同步仓库。
 
-## v1.6.0 多文件夹核心能力
+## 多文件夹原地编辑核心能力
 - 通过 \`⌘⇧O\` / \`⌘O\`、系统右键「打开方式」或拖到程序坞图标直开本机文档与目录。
 - 外部仓库切分支或修改文件时自动静默热刷新，完整保留原 \`CRLF\` 与 \`UTF-8 BOM\`。
 - 粘贴图片按同名 \`release-plan-v2.assets/\` 规则相对归档，重命名文档时同步联动迁移。
@@ -749,33 +758,4 @@ export function demoDocsSearch(
     }
   }
   return hits;
-}
-
-export function getDemoMobileServerStatus(): MobileServerStatus {
-  const now = Date.now();
-  return {
-    running: true,
-    port: 21890,
-    baseUrl: 'https://anchor-demo.trycloudflare.com',
-    pairUrl: 'https://779235394.github.io/anchor/',
-    pairExpiresAt: now + 5 * 60 * 1000,
-    pairConsumed: false,
-    tunnel: {
-      state: 'connected',
-      publicUrl: 'https://anchor-demo.trycloudflare.com',
-      error: null,
-      binaryPath: 'embedded/cloudflared',
-    },
-    sessions: [
-      {
-        id: 'sess_demo_1',
-        deviceName: 'iPhone 16 Pro · Safari',
-        clientIp: '100.64.0.12',
-        pairedAt: now - 14 * 60 * 1000,
-        lastSeenAt: now - 8000,
-      },
-    ],
-    autoStopMinutes: 120,
-    lastActivityAt: now - 8000,
-  };
 }

@@ -22,7 +22,7 @@ interface StickyDesktopCinemaProps {
 }
 
 type DemoViewKey = 'tasks' | 'kanban' | 'schedule' | 'knowledge' | 'stickies' | 'review';
-type DemoOverlay = 'none' | 'quick-capture' | 'spotlight' | 'mobile';
+type DemoOverlay = 'none' | 'quick-capture' | 'spotlight';
 
 interface CinemaAct {
   id: string;
@@ -35,7 +35,7 @@ interface CinemaAct {
   enDesc: string;
   zhHint: string;
   enHint: string;
-  mobileImage: string;
+  posterImage: string;
 }
 
 const ACTS: CinemaAct[] = [
@@ -44,15 +44,15 @@ const ACTS: CinemaAct[] = [
     view: 'tasks',
     overlay: 'none',
     icon: CheckSquare,
-    zhTitle: '单框待办、今日进度表盘与四态进度条',
-    enTitle: 'Single-box tasks, daily gauge & status bar',
+    zhTitle: '单框待办、水波窄轨导航与四态进度条',
+    enTitle: 'Single-box tasks, wave-rail dock & status bar',
     zhDesc:
-      '侧栏顶部 24 刻度今日进度表盘直观呈现推进节奏，完成待办时触发柔和反馈；右侧详情面板内嵌四态进度条，将富文本、图片与附件合二为一。',
+      '左侧水波弧形窄轨与圆形独立浮岛释放宽阔视野，左下角随时一键切换十一套诗意主题；完成待办触发柔和反馈，右侧详情内嵌四态进度条与富文本附件。',
     enDesc:
-      'A 24-tick daily gauge tracks progress with crisp completion feedback, while the inspector pairs a four-state status bar with rich notes and attachments.',
+      'A sculpted wave-rail sidebar with a concentric active island and bottom-left 11-theme quick switcher frees horizontal space, while the inspector pairs a four-state bar with rich notes.',
     zhHint: '左栏按项目分组，支持跨天自动结转',
     enHint: 'Grouped by project with automatic rollover',
-    mobileImage: 'images/app-tasks-dark.webp',
+    posterImage: 'images/app-tasks-dark.webp',
   },
   {
     id: 'act-kanban',
@@ -67,7 +67,7 @@ const ACTS: CinemaAct[] = [
       'Move tasks across To Do, In Progress, Confirm, and Done with drag sorting and a floating inspector drawer.',
     zhHint: '多维筛选与子清单进度实时同步',
     enHint: 'Multi-axis filters & live checklist counts',
-    mobileImage: 'images/app-kanban-dark.webp',
+    posterImage: 'images/app-kanban-dark.webp',
   },
   {
     id: 'act-schedule',
@@ -82,22 +82,22 @@ const ACTS: CinemaAct[] = [
       'Schedule single days, multi-day project bars, or hourly blocks. Drag tasks straight from the unscheduled pool onto the grid.',
     zhHint: '月视图、周时间轴与日视图即时切换',
     enHint: 'Month grid, week timeline & daily journal',
-    mobileImage: 'images/app-tasks-dark.webp',
+    posterImage: 'images/app-tasks-dark.webp',
   },
   {
     id: 'act-knowledge',
     view: 'knowledge',
     overlay: 'none',
     icon: BookOpen,
-    zhTitle: '本地 Markdown、PDF 与直开本机多文件夹',
-    enTitle: 'Local Markdown, PDF & Direct Multi-Folder Editing',
+    zhTitle: '本地 Markdown、知识星球图谱与多文件夹直开',
+    enTitle: 'Markdown, Knowledge Planet Graph & Multi-Folder Editing',
     zhDesc:
-      '支持 ⌘O / ⌘⇧O 原地直开本机任意外部文件夹（如右侧沙箱中的 product-docs）并与工作区并列编辑，保留原编码、外部热刷新且删除统一移入系统回收站；阅读、编辑、源码、分屏四模式配 KaTeX 公式、Mermaid 图表、历史 Diff 与出版级导出。',
+      '支持 ⌘O / ⌘⇧O 原地直开本机任意外部文件夹并与工作区上下双分区隔离编辑，内嵌立体多星系「知识星球」引用图谱；四平级无缝整面画布配十一套诗境排版、KaTeX、Mermaid、PDF 预览与桌面高清导出。',
     enDesc:
-      'Open arbitrary external folders in place (try product-docs inside the live sandbox) alongside workspace docs with hot-reload and OS Trash safety; four equal Markdown modes with KaTeX, Mermaid, PDF split preview, and vector export.',
+      'Open arbitrary external folders in place alongside workspace docs with hot-reload and OS Trash safety, explore links in the embedded 3D Knowledge Planet tab, and write across four full-bleed Markdown modes with 11 poetic themes.',
     zhHint: '零私有格式锁定，支持外部目录热重载与回收站防误删',
     enHint: 'Zero lock-in, external folder hot-reload & OS Trash safety',
-    mobileImage: 'images/app-knowledge-dark.webp',
+    posterImage: 'images/app-knowledge-dark.webp',
   },
   {
     id: 'act-capture',
@@ -107,27 +107,27 @@ const ACTS: CinemaAct[] = [
     zhTitle: '跨全屏悬浮速记、便签、剪贴板与离线 OCR 截图',
     enTitle: 'Fullscreen Quick Capture, Stickies, Clipboard & OCR Screenshot',
     zhDesc:
-      '四组全局热键覆盖高频桌面动作：⌥ Space 速记浮岛、⌥⇧N 六色置顶便签、⌥V 顶部自然悬链剪贴板（支持给图片命名秒搜），以及 ⌥⇧A 智能窗口截图、离线 OCR 划选提字、原位覆盖翻译与等比屏幕贴图。',
+      '四组全局热键覆盖高频桌面动作：⌥ Space 速记浮岛、⌥⇧N 六色置顶便签、⌥V 顶部自然悬链剪贴板，以及 ⌥⇧A 窗口截图、标注后直接双击确认、离线 OCR 划选提字与九语种原位覆盖翻译。',
     enDesc:
-      'Four fullscreen overlays at your fingertips: ⌥ Space quick capture, ⌥⇧N frosted stickies, ⌥V top clothesline clipboard with searchable image naming, and ⌥⇧A smart window screenshot with offline OCR, in-place translation & pins.',
+      'Four fullscreen overlays at your fingertips: ⌥ Space quick capture, ⌥⇧N frosted stickies, ⌥V top clothesline clipboard, and ⌥⇧A smart window screenshot with double-click confirm after annotating, offline OCR & 9-language translation.',
     zhHint: 'macOS 原生 NSPanel 跨全屏稳定置顶，零延迟响应',
     enHint: 'Native macOS NSPanel floats over fullscreen apps instantly',
-    mobileImage: 'images/app-tasks-dark.webp',
+    posterImage: 'images/app-tasks-dark.webp',
   },
   {
     id: 'act-review',
     view: 'review',
     overlay: 'none',
     icon: ChartBar,
-    zhTitle: '多维个人复盘与手机扫码跨网协作',
-    enTitle: 'Multi-range review & QR mobile companion',
+    zhTitle: '多维个人复盘、七栏可搜索设置与 Git 同步',
+    enTitle: 'Multi-Range Review, 7-Tab Searchable Settings & Git Sync',
     zhDesc:
-      '按日、周、月、年与自定义范围聚合推进数据，横向数据条、完成率统计仪表与 5 级热力日历一目了然；离开电脑时手机扫码实时同步。',
+      '按日、周、月、年与自定义范围聚合推进节奏与热力日历；全新顶栏七大分类「设置与数据」控制中心支持跨板块实时检索，配合任意私有 Git 仓库无损合并同步。',
     enDesc:
-      'Slice progress by day, week, month, or year with horizontal bars, a completion meter, a 5-level heatmap calendar, and live QR mobile sync.',
-    zhHint: '内置加密通道，数据 100% 留在本机',
-    enHint: 'Encrypted tunnel, 100% local host data',
-    mobileImage: 'images/app-tasks-light.webp',
+      'Slice progress by day, week, month, or year with a 5-level heatmap calendar; manage everything in the redesigned 7-section searchable Settings center backed by lossless bring-your-own Git sync.',
+    zhHint: '纯文本无锁定，数据 100% 留在本机',
+    enHint: 'Plain-text files, 100% local ownership',
+    posterImage: 'images/app-tasks-light.webp',
   },
 ];
 
@@ -148,7 +148,6 @@ export function StickyDesktopCinema({
   const [interactive, setInteractive] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
   const [frameScale, setFrameScale] = useState(0.66);
-  const [mobileOverlayDemo, setMobileOverlayDemo] = useState<'none' | 'quick-capture' | 'mobile'>('none');
 
   // Keep the real 1280x800 Anchor desktop app proportionally scaled inside the sticky stage
   useEffect(() => {
@@ -255,12 +254,7 @@ export function StickyDesktopCinema({
   const posterSrc =
     theme === 'light' && activeIdx === 0
       ? `${import.meta.env.BASE_URL}images/app-tasks-light.webp`
-      : `${import.meta.env.BASE_URL}${currentAct.mobileImage}`;
-
-  const triggerOverlayPreview = (overlay: 'quick-capture' | 'mobile' | 'spotlight' | 'none') => {
-    setMobileOverlayDemo(overlay === 'quick-capture' || overlay === 'mobile' ? overlay : 'none');
-    postToFrame(iframeRef.current, { type: 'ANCHOR_DEMO_OPEN_OVERLAY', overlay });
-  };
+      : `${import.meta.env.BASE_URL}${currentAct.posterImage}`;
 
   return (
     <section id="showcase" className="relative py-20 sm:py-28">
@@ -402,24 +396,6 @@ export function StickyDesktopCinema({
                 </div>
 
                 <div className="flex items-center gap-2">
-                  {activeIdx === 5 && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        triggerOverlayPreview(mobileOverlayDemo === 'mobile' ? 'none' : 'mobile')
-                      }
-                      className="rounded-full border px-2.5 py-1 text-[11.5px] font-medium transition-colors"
-                      style={{
-                        background:
-                          mobileOverlayDemo === 'mobile' ? 'var(--accent-soft)' : 'var(--bg-subtle)',
-                        borderColor: 'var(--hairline)',
-                        color: mobileOverlayDemo === 'mobile' ? 'var(--accent)' : 'var(--text-2)',
-                      }}
-                    >
-                      {lang === 'zh' ? '弹出扫码面板' : 'Toggle QR Modal'}
-                    </button>
-                  )}
-
                   <button
                     type="button"
                     onClick={() => setInteractive((v) => !v)}

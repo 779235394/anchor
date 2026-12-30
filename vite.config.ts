@@ -48,7 +48,7 @@ const LAZY_HLJS_LANG_RE =
   /\/node_modules\/highlight\.js\/(?:lib|es)\/languages\/(latex|lua|dart|powershell|nginx|graphql|r|scala|perl|elixir|haskell|objectivec|makefile|groovy|protobuf|cmake)\.js(?:$|\?)/;
 
 /**
- * 为多窗口、知识库重引擎与移动端配置稳定的三级按需分包策略：
+ * 为桌面多窗口与知识库重引擎配置稳定的三级按需分包策略：
  * - 第 0 级（待办/看板/小窗/便签/剪贴板/截图）零预载重型编辑器依赖；
  * - 第 1/2 级（CodeMirror 6 / lowlight / KaTeX）拆为独立异步分包；
  * - 16 门冷门高亮语言与 Mermaid 保留原生动态拆分特性，避免打包成单一大文件。
@@ -89,9 +89,6 @@ function resolveManualChunk(id: string): string | undefined {
   if (normalized.includes('/node_modules/lucide-react/')) {
     return 'vendor-icons';
   }
-  if (normalized.includes('/node_modules/qrcode/')) {
-    return 'vendor-qrcode';
-  }
   if (normalized.includes('/node_modules/pdfjs-dist/')) {
     return 'vendor-pdf';
   }
@@ -115,7 +112,6 @@ export default defineConfig({
     rollupOptions: {
       input: {
         main: path.resolve(__dirname, 'index.html'),
-        mobile: path.resolve(__dirname, 'mobile.html'),
       },
       output: {
         manualChunks: resolveManualChunk,

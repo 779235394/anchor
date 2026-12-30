@@ -33,7 +33,7 @@ export function createEmptyWorkspace(today: string = todayStr()): WorkspaceData 
 
 /**
  * Record-level Last-Write-Wins merge by `id` + `updatedAt`.
- * Preserves soft-delete tombstones (`deletedAt`) for 30 days so deletions on one
+ * Preserves soft-delete tombstones (`deletedAt`) for 3 days so deletions on one
  * machine don't resurrect when synced via OneDrive / Nutstore / Git.
  */
 export function mergeEntityArrays<T extends BaseEntity>(
@@ -68,6 +68,50 @@ export function pruneExpiredTombstones<T extends BaseEntity>(
     if (!item.deletedAt) return true;
     return nowTs - item.deletedAt < TOMBSTONE_TTL_MS;
   });
+}
+
+/**
+ * 记录级增量最后写入优先（LWW）合并：
+ * 用于本地智能体（MCP）服务修改分片后，将增量记录无损合并入桌面端内存状态树，避免整片覆盖。
+ */
+export function mergeShardItems<T extends BaseEntity>(
+  existing: T[],
+  incoming: T[],
+  normalize?: (item: T) => T,
+): T[] {
+  if (!incoming.length) return existing;
+  const next = [...existing];
+  const indexById = new Map<string, number>();
+  next.forEach((item, idx) => indexById.set(item.id, idx));
+
+  const prepends: T[] = [];
+  // 记录同一批次中新增记录在 `prepends` 数组中的下标，防止批内同编号更新丢失后到记录
+  const prependIndexById = new Map<string, number>();
+
+  for (const raw of incoming) {
+    const item = normalize ? normalize(raw) : raw;
+    if (!item || !item.id) continue;
+    const existingIdx = indexById.get(item.id);
+    if (existingIdx !== undefined) {
+      const prev = next[existingIdx];
+      if ((item.updatedAt || 0) >= (prev.updatedAt || 0)) {
+        next[existingIdx] = item;
+      }
+      continue;
+    }
+    const prependIdx = prependIndexById.get(item.id);
+    if (prependIdx !== undefined) {
+      const prev = prepends[prependIdx];
+      if ((item.updatedAt || 0) >= (prev.updatedAt || 0)) {
+        prepends[prependIdx] = item;
+      }
+    } else {
+      prependIndexById.set(item.id, prepends.length);
+      prepends.push(item);
+    }
+  }
+
+  return prepends.length > 0 ? [...prepends, ...next] : next;
 }
 
 function normalizeDocOrder(raw: unknown): Record<string, string[]> | undefined {

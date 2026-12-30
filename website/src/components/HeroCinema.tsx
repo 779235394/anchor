@@ -8,10 +8,10 @@ import {
   useTransform,
 } from 'motion/react';
 import {
-  DeviceMobile,
   DownloadSimple,
   Lightning,
   Play,
+  PlugsConnected,
   PushPin,
   ShieldCheck,
 } from '@phosphor-icons/react';
@@ -206,7 +206,7 @@ export function HeroCinema({ copy, lang, theme, version, primaryCtaLabel }: Hero
                 </a>
               </div>
 
-              {/* Authentic 16:10 Real Anchor v1.6.0 Desktop Frame */}
+              {/* Authentic 16:10 Real Anchor v1.8.4 Desktop Frame */}
               <div className="relative aspect-[16/10] w-full overflow-hidden">
                 <img
                   src={desktopFrameSrc}
@@ -280,31 +280,31 @@ export function HeroCinema({ copy, lang, theme, version, primaryCtaLabel }: Hero
             </p>
           </motion.div>
 
-          {/* Satellite 3 (Bottom-Right, Slow Parallax): Mobile QR Companion Sync Card */}
+          {/* Satellite 3 (Bottom-Right, Slow Parallax): Local MCP Agent Hub Card */}
           <motion.div
             style={reduceMotion ? undefined : { y: slowSatelliteY }}
             initial={reduceMotion ? false : { opacity: 0, y: 24 }}
             animate={{ opacity: 1, y: 0 }}
             transition={{ duration: 0.65, delay: 0.34, ease: [0.22, 1, 0.36, 1] }}
-            className="site-float pointer-events-none absolute -right-3 -bottom-6 z-30 hidden w-[246px] rounded-[18px] p-3.5 xl:block"
+            className="site-float pointer-events-none absolute -right-3 -bottom-6 z-30 hidden w-[252px] rounded-[18px] p-3.5 xl:block"
           >
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-1.5 text-[12px] font-semibold">
-                <DeviceMobile size={15} weight="duotone" style={{ color: 'var(--accent)' }} />
-                <span>Anchor Mobile</span>
+                <PlugsConnected size={15} weight="duotone" style={{ color: 'var(--accent)' }} />
+                <span>{lang === 'zh' ? '本地智能体接入' : 'Local MCP Hub'}</span>
               </div>
               <span
-                className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-semibold"
+                className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-mono text-[10.5px] font-semibold"
                 style={{ background: 'var(--status-green-soft)', color: 'var(--status-green)' }}
               >
                 <ShieldCheck size={11} weight="fill" />
-                <span>HTTPS</span>
+                <span>127.0.0.1</span>
               </span>
             </div>
             <p className="mt-2 text-[11.5px] leading-[1.45]" style={{ color: 'var(--text-2)' }}>
               {lang === 'zh'
-                ? '手机 4G/5G 扫码直连电脑本地主机，毫秒双向同步'
-                : 'Scan QR over any network to sync live with your desktop'}
+                ? '一步接入主流智能体客户端，一句话沉淀计划并实时刷新桌面端'
+                : 'Connect AI agents locally in one step to archive plans & manage tasks'}
             </p>
           </motion.div>
         </div>

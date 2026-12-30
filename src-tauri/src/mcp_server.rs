@@ -9,7 +9,6 @@ use crate::docs::{
     record_doc_history_snapshot_in_root, rename_doc_entry_in_root, resolve_doc_path_in_root,
     search_docs_in_root, write_doc_file_in_root, DocEntry,
 };
-use crate::mobile_server::MobileShardUpdateEvent;
 use crate::screenshot::decode_base64;
 use crate::sticky::{generate_sticky_id, normalize_sticky_color, upsert_sticky_in_file};
 use crate::storage::{
@@ -80,6 +79,14 @@ pub struct McpAuditEntry {
     pub target_path: Option<String>,
 }
 
+/// 本地 MCP 中枢写入分片后通知桌面主窗增量合并的事件载荷
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShardUpdateEvent {
+    pub shard: String,
+    pub items: Vec<Value>,
+}
+
 /// 返回前端设置页展示的本地 MCP 服务状态快照
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -103,7 +110,7 @@ pub struct McpHostHooks {
     pub tracker: SelfWriteTracker,
     pub shard_lock: Arc<Mutex<()>>,
     pub cache_dir: PathBuf,
-    pub on_shard_update: Arc<dyn Fn(MobileShardUpdateEvent) + Send + Sync>,
+    pub on_shard_update: Arc<dyn Fn(ShardUpdateEvent) + Send + Sync>,
     pub on_docs_update: Arc<dyn Fn(Option<String>) + Send + Sync>,
     pub on_docs_links_rewritten: Arc<dyn Fn(Vec<String>) + Send + Sync>,
     pub on_external_root_removed: Arc<dyn Fn(DocRootConfig) + Send + Sync>,
@@ -1415,7 +1422,7 @@ fn resolve_named_doc_root(
     Ok((resolved, canonical_id, display_name))
 }
 
-/// 读取分片 JSON 数组（与移动端共享同一分片磁盘契约）
+/// 读取分片 JSON 数组（与桌面工作区共享同一分片磁盘契约）
 fn read_shard_array(data_dir: &Path, filename: &str) -> Result<Vec<Value>, String> {
     let full = data_dir.join(filename);
     if !full.is_file() {
@@ -3803,7 +3810,7 @@ fn handle_upsert_tasks(ctx: &McpHttpContext, client_name: &str, args: Value) -> 
         changed
     };
 
-    (ctx.hooks.on_shard_update)(MobileShardUpdateEvent {
+    (ctx.hooks.on_shard_update)(ShardUpdateEvent {
         shard: "tasks".to_string(),
         items: updated_items.clone(),
     });
@@ -3909,7 +3916,7 @@ fn handle_upsert_project(ctx: &McpHttpContext, client_name: &str, args: Value) -
         item
     };
 
-    (ctx.hooks.on_shard_update)(MobileShardUpdateEvent {
+    (ctx.hooks.on_shard_update)(ShardUpdateEvent {
         shard: "projects".to_string(),
         items: vec![saved.clone()],
     });
@@ -4048,7 +4055,7 @@ fn handle_notes(ctx: &McpHttpContext, client_name: &str, args: Value) -> Value {
                 }
                 item
             };
-            (ctx.hooks.on_shard_update)(MobileShardUpdateEvent {
+            (ctx.hooks.on_shard_update)(ShardUpdateEvent {
                 shard: "notes".to_string(),
                 items: vec![created.clone()],
             });
@@ -4139,7 +4146,7 @@ fn handle_notes(ctx: &McpHttpContext, client_name: &str, args: Value) -> Value {
                 }
                 cur
             };
-            (ctx.hooks.on_shard_update)(MobileShardUpdateEvent {
+            (ctx.hooks.on_shard_update)(ShardUpdateEvent {
                 shard: "notes".to_string(),
                 items: vec![updated.clone()],
             });
@@ -4229,7 +4236,7 @@ fn handle_notes(ctx: &McpHttpContext, client_name: &str, args: Value) -> Value {
                 }
                 task
             };
-            (ctx.hooks.on_shard_update)(MobileShardUpdateEvent {
+            (ctx.hooks.on_shard_update)(ShardUpdateEvent {
                 shard: "tasks".to_string(),
                 items: vec![created_task.clone()],
             });
@@ -4877,7 +4884,7 @@ fn handle_add_media(ctx: &McpHttpContext, client_name: &str, args: Value) -> Val
         (cur, saved_atts)
     };
 
-    (ctx.hooks.on_shard_update)(MobileShardUpdateEvent {
+    (ctx.hooks.on_shard_update)(ShardUpdateEvent {
         shard: shard_name.to_string(),
         items: vec![updated_record.clone()],
     });
@@ -5468,19 +5475,19 @@ fn handle_delete_items(ctx: &McpHttpContext, client_name: &str, args: Value) -> 
         (ctx.hooks.on_docs_update)(root_opt);
     }
     if !updated_tasks.is_empty() {
-        (ctx.hooks.on_shard_update)(MobileShardUpdateEvent {
+        (ctx.hooks.on_shard_update)(ShardUpdateEvent {
             shard: "tasks".to_string(),
             items: updated_tasks,
         });
     }
     if !updated_projects.is_empty() {
-        (ctx.hooks.on_shard_update)(MobileShardUpdateEvent {
+        (ctx.hooks.on_shard_update)(ShardUpdateEvent {
             shard: "projects".to_string(),
             items: updated_projects,
         });
     }
     if !updated_notes.is_empty() {
-        (ctx.hooks.on_shard_update)(MobileShardUpdateEvent {
+        (ctx.hooks.on_shard_update)(ShardUpdateEvent {
             shard: "notes".to_string(),
             items: updated_notes,
         });

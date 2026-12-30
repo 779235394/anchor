@@ -19,7 +19,6 @@ import {
 import {
   buildEnhancedDocHtml,
   resolveExportSkinAndPolarity,
-  type ExportPngLayout,
 } from '@/domain/docExport';
 import { resolveCurrentThemeMode } from '@/services/mermaidRender';
 import { getDict } from '@/i18n';
@@ -38,11 +37,7 @@ export interface DocThemeExportModalProps {
   onApplyGlobalSkin: (skin: PoeticSkinId) => void;
   onExportPdf: (skin: PoeticSkinId, polarity: 'light' | 'dark') => Promise<void>;
   onExportHtml: (skin: PoeticSkinId, polarity: 'light' | 'dark') => Promise<void>;
-  onExportPng: (
-    skin: PoeticSkinId,
-    polarity: 'light' | 'dark',
-    layout: ExportPngLayout,
-  ) => Promise<void>;
+  onExportPng: (skin: PoeticSkinId, polarity: 'light' | 'dark') => Promise<void>;
   onCopyRichText: (skin: PoeticSkinId, polarity: 'light' | 'dark') => Promise<void>;
   onClose: () => void;
 }
@@ -52,7 +47,7 @@ type ExportActionKey = 'rich' | 'png' | 'pdf' | 'html' | null;
 /**
  * 知识库统一「排版与导出预览」懒加载模态窗（D4）：
  * 默认跟随全局诗境，支持在不改动全局主题的前提下临时切任意诗境实时预览，
- * 并输出桌面/手机双画幅高清长图、带诗境底色矢量 PDF、独立 HTML 与高兼容公众号内联富文本。
+ * 并输出桌面高清长图（820px）、带诗境底色矢量 PDF、独立 HTML 与高兼容公众号内联富文本。
  */
 export function DocThemeExportModal({
   open,
@@ -76,7 +71,6 @@ export function DocThemeExportModal({
   const [nauticalPolarity, setNauticalPolarity] = useState<'light' | 'dark'>(() =>
     resolveCurrentThemeMode(),
   );
-  const [layout, setLayout] = useState<ExportPngLayout>('desktop');
   const [resolvedImages, setResolvedImages] = useState<Record<string, string>>({});
   const [imagesReady, setImagesReady] = useState(false);
   const [previewHtml, setPreviewHtml] = useState<string>('');
@@ -139,7 +133,6 @@ export function DocThemeExportModal({
       theme: effectivePolarity,
       uiSkin: exportSkin,
       uiAccent: globalAccent,
-      layout,
       lang,
       mode: 'html',
     })
@@ -165,7 +158,6 @@ export function DocThemeExportModal({
     effectivePolarity,
     exportSkin,
     globalAccent,
-    layout,
     lang,
   ]);
 
@@ -337,9 +329,8 @@ export function DocThemeExportModal({
             </div>
           )}
           <div
-            className="h-full transition-[width] duration-200 rounded-[12px] overflow-hidden"
+            className="h-full w-full rounded-[12px] overflow-hidden"
             style={{
-              width: layout === 'mobile' ? '520px' : '100%',
               maxWidth: '100%',
               border: '1px solid rgba(128, 128, 128, 0.22)',
               boxShadow: '0 8px 28px rgba(0, 0, 0, 0.12)',
@@ -356,29 +347,11 @@ export function DocThemeExportModal({
           </div>
         </main>
 
-        {/* 底部控制栏：左侧长图画幅切换 + 右侧四大导出动作 */}
+        {/* 底部控制栏：四大导出动作 */}
         <footer
-          className="px-5 py-3 flex flex-wrap items-center justify-between gap-3 shrink-0"
+          className="px-5 py-3 flex flex-wrap items-center justify-end gap-2 shrink-0"
           style={{ borderTop: '0.5px solid var(--hairline)' }}
         >
-          <div className="flex items-center gap-2">
-            <SegmentedControl<ExportPngLayout>
-              size="sm"
-              value={layout}
-              onChange={setLayout}
-              options={[
-                {
-                  value: 'desktop',
-                  label: `${t.docPublishLayoutDesktop} · 820px`,
-                },
-                {
-                  value: 'mobile',
-                  label: `${t.docPublishLayoutMobile} · 480px`,
-                },
-              ]}
-            />
-          </div>
-
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
@@ -432,7 +405,7 @@ export function DocThemeExportModal({
               type="button"
               disabled={busyAction !== null}
               onClick={() =>
-                void runAction('png', () => onExportPng(exportSkin, effectivePolarity, layout))
+                void runAction('png', () => onExportPng(exportSkin, effectivePolarity))
               }
               className="ap-btn ap-btn-primary ap-btn-sm disabled:opacity-55"
             >

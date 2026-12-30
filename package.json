@@ -2,8 +2,8 @@
   "name": "anchor",
   "private": true,
   "license": "UNLICENSED",
-  "version": "1.8.3",
-  "description": "Anchor (锚点) — Local-first personal desktop workspace with dark & light modes and multiple themes: tasks, Kanban, lunar schedule, local Markdown & PDF knowledge base with direct multi-folder editing, clipboard history, screenshot OCR & offline translation, stickies, multi-range reviews, Git sync & QR mobile companion.",
+  "version": "1.8.4",
+  "description": "Anchor (锚点) — Local-first personal desktop workspace with 11 poetic global themes and a built-in local MCP Agent Hub: tasks, Kanban, lunar schedule, local Markdown & PDF knowledge base with direct multi-folder editing & knowledge graph, clipboard history, screenshot OCR & offline translation, stickies, multi-range reviews & Git sync.",
   "homepage": "https://779235394.github.io/anchor/",
   "type": "module",
   "scripts": {
@@ -12,7 +12,6 @@
     "preview": "vite preview",
     "test": "vitest run",
     "test:watch": "vitest",
-    "prepare:sidecar": "node scripts/prepare-cloudflared.mjs",
     "tauri": "tauri"
   },
   "dependencies": {
@@ -52,7 +51,6 @@
     "lucide-react": "^0.511.0",
     "mermaid": "^12.4.1",
     "pdfjs-dist": "^6.5.438",
-    "qrcode": "^1.5.4",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "zustand": "^5.0.5"
@@ -61,7 +59,6 @@
     "@tailwindcss/vite": "^4.1.7",
     "@tauri-apps/cli": "^2.5.0",
     "@types/katex": "^0.16.8",
-    "@types/qrcode": "^1.5.6",
     "@types/react": "^19.1.5",
     "@types/react-dom": "^19.1.5",
     "@vitejs/plugin-react": "^4.5.0",

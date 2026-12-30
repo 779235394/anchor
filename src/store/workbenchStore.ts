@@ -9,7 +9,6 @@ import {
   type GitAuth,
   type GitStatus,
   type Lang,
-  type MobileServerStatus,
   type Note,
   type Priority,
   type Project,
@@ -24,12 +23,12 @@ import {
   type WorkspaceData,
 } from '@/domain/types';
 import { createStickyNote, isStickyEmpty, normalizeSticky } from '@/domain/stickies';
-import { mergeMobileShardItems } from '@/domain/mobileSync';
 import { buildTaskFieldsFromContent, getTaskDisplayTitle } from '@/domain/taskContent';
 import { pickNextProjectColor } from '@/domain/projectColor';
 import { shiftDate, todayStr } from '@/domain/date';
 import {
   createEmptyWorkspace,
+  mergeShardItems,
   mergeWorkspaces,
   normalizeTask,
   normalizeWorkspace,
@@ -453,18 +452,6 @@ interface WorkbenchState {
   dismissedUpdateVersionInSession: string | null;
   lastUpdateCheckAt: number;
 
-  // Mobile companion server state
-  mobileModalOpen: boolean;
-  mobileStatus: MobileServerStatus | null;
-  setMobileModalOpen: (open: boolean) => void;
-  refreshMobileStatus: () => Promise<void>;
-  startMobileServer: (autoStopMinutes?: number) => Promise<void>;
-  stopMobileServer: () => Promise<void>;
-  retryMobileTunnel: () => Promise<void>;
-  updateMobileAutoStop: (autoStopMinutes: number) => Promise<void>;
-  refreshMobilePairing: () => Promise<void>;
-  revokeMobileSession: (sessionId?: string, revokeAll?: boolean) => Promise<void>;
-
   // Lifecycle
   init: () => Promise<void>;
   /** 核对系统日期是否跨越午夜；跨日时自动推进 today、执行待办顺延并刷新托盘 */
@@ -712,9 +699,7 @@ let unlistenStickies: (() => void) | null = null;
 let unlistenStickyRemoved: (() => void) | null = null;
 let unlistenStickyWindows: (() => void) | null = null;
 let unlistenNavigateView: (() => void) | null = null;
-let unlistenMobileStatus: (() => void) | null = null;
-let unlistenMobileShard: (() => void) | null = null;
-let unlistenOpenMobileModal: (() => void) | null = null;
+let unlistenShardUpdated: (() => void) | null = null;
 
 function parseTags(raw: string): string[] {
   const parts = raw
@@ -904,8 +889,6 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
     updateModalOpen: false,
     dismissedUpdateVersionInSession: null,
     lastUpdateCheckAt: 0,
-    mobileModalOpen: false,
-    mobileStatus: null,
 
     pushToast: (message, tone = 'ok', action) => {
       const id = createId();
@@ -1134,16 +1117,11 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
         get().setView(targetView);
       });
 
-      if (unlistenMobileStatus) unlistenMobileStatus();
-      unlistenMobileStatus = await storageApi.onMobileStatusChanged((mobileStatus) => {
-        set({ mobileStatus });
-      });
-
-      if (unlistenMobileShard) unlistenMobileShard();
-      unlistenMobileShard = await storageApi.onMobileShardUpdated((evt) => {
+      if (unlistenShardUpdated) unlistenShardUpdated();
+      unlistenShardUpdated = await storageApi.onShardUpdated((evt) => {
         set((s) => {
           if (evt.shard === 'tasks') {
-            const nextTasks = mergeMobileShardItems(
+            const nextTasks = mergeShardItems(
               s.data.tasks,
               evt.items as Task[],
               (t) => normalizeTask(t),
@@ -1153,26 +1131,16 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
             return { data: nextData };
           }
           if (evt.shard === 'projects') {
-            const nextProjects = mergeMobileShardItems(s.data.projects, evt.items as Project[]);
+            const nextProjects = mergeShardItems(s.data.projects, evt.items as Project[]);
             return { data: { ...s.data, projects: nextProjects } };
           }
           if (evt.shard === 'notes') {
-            const nextNotes = mergeMobileShardItems(s.data.notes, evt.items as Note[]);
+            const nextNotes = mergeShardItems(s.data.notes, evt.items as Note[]);
             return { data: { ...s.data, notes: nextNotes } };
           }
           return s;
         });
       });
-
-      if (unlistenOpenMobileModal) unlistenOpenMobileModal();
-      unlistenOpenMobileModal = await storageApi.onOpenMobileModal(() => {
-        set({ mobileModalOpen: true });
-        void get().refreshMobileStatus();
-      });
-
-      if (isTauriRuntime()) {
-        void get().refreshMobileStatus();
-      }
 
       if (
         isTauriRuntime() &&
@@ -1268,64 +1236,6 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
 
     setUpdateModalOpen: (updateModalOpen) => set({ updateModalOpen }),
 
-    setMobileModalOpen: (mobileModalOpen) => {
-      set({ mobileModalOpen });
-      if (mobileModalOpen && isTauriRuntime()) {
-        void get().refreshMobileStatus();
-      }
-    },
-
-    refreshMobileStatus: async () => {
-      try {
-        const mobileStatus = await storageApi.getMobileServerStatus();
-        set({ mobileStatus });
-      } catch {
-        // ignore in browser preview
-      }
-    },
-
-    startMobileServer: async (autoStopMinutes) => {
-      const mobileStatus = await storageApi.startMobileServer(autoStopMinutes);
-      set((s) => ({
-        mobileStatus,
-        config: {
-          ...s.config,
-          mobileAutoStopMinutes: mobileStatus.autoStopMinutes,
-        },
-      }));
-    },
-
-    stopMobileServer: async () => {
-      const mobileStatus = await storageApi.stopMobileServer();
-      set({ mobileStatus });
-    },
-
-    retryMobileTunnel: async () => {
-      const mobileStatus = await storageApi.retryMobileTunnel();
-      set({ mobileStatus });
-    },
-
-    updateMobileAutoStop: async (autoStopMinutes) => {
-      const mobileStatus = await storageApi.updateMobileAutoStop(autoStopMinutes);
-      set((s) => ({
-        mobileStatus,
-        config: {
-          ...s.config,
-          mobileAutoStopMinutes: mobileStatus.autoStopMinutes,
-        },
-      }));
-    },
-
-    refreshMobilePairing: async () => {
-      const mobileStatus = await storageApi.refreshMobilePairing();
-      set({ mobileStatus });
-    },
-
-    revokeMobileSession: async (sessionId, revokeAll = false) => {
-      const mobileStatus = await storageApi.revokeMobileSession(sessionId, revokeAll);
-      set({ mobileStatus });
-    },
-
     snoozeUpdateModal: () => {
       const ver = get().updateState.version;
       set({
@@ -1412,13 +1322,6 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => {
         await storageApi.flushAllWindows(false);
       } catch {
         // 跨窗刷盘失败不阻塞更新重启
-      }
-      if (get().mobileStatus?.running) {
-        try {
-          await storageApi.stopMobileServer();
-        } catch {
-          // 停服失败不阻塞更新重启
-        }
       }
       await relaunchApplication();
     },

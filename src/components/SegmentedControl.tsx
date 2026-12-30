@@ -5,6 +5,8 @@ export interface SegmentOption<T extends string> {
   label: string;
   count?: number;
   danger?: boolean;
+  /** 是否在标签右侧展示轻量强调色提示圆点（如提示有可用更新） */
+  dot?: boolean;
 }
 
 interface SegmentedControlProps<T extends string> {
@@ -13,6 +15,8 @@ interface SegmentedControlProps<T extends string> {
   onChange: (value: T) => void;
   /** 控件尺寸：default 适配悬浮页头（38px），sm 适配表单与设置项（32px） */
   size?: 'default' | 'sm';
+  /** 搜索过滤态下可临时隐藏激活滑块，点击任一选项立即恢复 */
+  inactive?: boolean;
 }
 
 /**
@@ -24,6 +28,7 @@ export function SegmentedControl<T extends string>({
   value,
   onChange,
   size = 'default',
+  inactive = false,
 }: SegmentedControlProps<T>) {
   const trackRef = useRef<HTMLDivElement | null>(null);
   const btnRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
@@ -81,7 +86,7 @@ export function SegmentedControl<T extends string>({
         isSmall ? 'p-[3px]' : 'p-[4px]'
       }`}
     >
-      {thumb.ready && (
+      {thumb.ready && !inactive && (
         <span
           aria-hidden="true"
           className={`ap-lg ap-lg-lens pointer-events-none absolute left-0 rounded-full ${
@@ -97,7 +102,7 @@ export function SegmentedControl<T extends string>({
         />
       )}
       {options.map((opt) => {
-        const active = opt.value === value;
+        const active = !inactive && opt.value === value;
         let labelColor = 'var(--text-2)';
         if (active) {
           labelColor = 'var(--text-1)';
@@ -133,6 +138,13 @@ export function SegmentedControl<T extends string>({
             }}
           >
             <span>{opt.label}</span>
+            {opt.dot && (
+              <span
+                aria-hidden="true"
+                className="w-1.5 h-1.5 rounded-full shrink-0"
+                style={{ background: 'var(--accent)' }}
+              />
+            )}
             {opt.count !== undefined && opt.count > 0 && (
               <span
                 className="ap-din text-[12px] font-semibold"

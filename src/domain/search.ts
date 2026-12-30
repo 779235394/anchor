@@ -20,7 +20,7 @@ export interface SearchHit {
 }
 
 export interface SearchWorkspaceOptions {
-  /** 需要排除的实体类型（例如移动端搜索不含桌面便签） */
+  /** 需要按场景排除的实体类型集合 */
   excludeKinds?: Array<SearchHit['kind']>;
 }
 

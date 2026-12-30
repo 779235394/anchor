@@ -5,7 +5,7 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
 #[cfg(not(target_os = "macos"))]
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, Runtime};
+use tauri::{AppHandle, Manager, Runtime};
 
 pub const TRAY_ID: &str = "anchor-main-tray";
 const MENU_OPEN: &str = "tray-open";
@@ -15,7 +15,6 @@ const MENU_SCREENSHOT: &str = "tray-screenshot";
 const MENU_CLIPBOARD: &str = "tray-clipboard";
 const MENU_CLIPBOARD_PAUSE: &str = "tray-clipboard-pause";
 const MENU_CLOSE_ALL_PINS: &str = "tray-close-all-pins";
-const MENU_MOBILE: &str = "tray-mobile-access";
 const MENU_STATUS: &str = "tray-status";
 const MENU_QUIT: &str = "tray-quit";
 
@@ -29,8 +28,6 @@ pub struct TrayState {
     pub close_all_pins_item: Mutex<Option<MenuItem<tauri::Wry>>>,
     pub clipboard_paused: Mutex<bool>,
     pub open_pin_count: Mutex<usize>,
-    pub mobile_item: Mutex<Option<MenuItem<tauri::Wry>>>,
-    pub mobile_running: Mutex<bool>,
     pub lang: Mutex<String>,
     pub status_item: Mutex<Option<MenuItem<tauri::Wry>>>,
     pub quit_item: Mutex<Option<MenuItem<tauri::Wry>>>,
@@ -90,13 +87,6 @@ pub fn setup_tray(app: &AppHandle<tauri::Wry>) -> Result<TrayState, Box<dyn std:
         false,
         None::<&str>,
     )?;
-    let mobile_item = MenuItem::with_id(
-        app,
-        MENU_MOBILE,
-        "手机访问（扫码）",
-        true,
-        None::<&str>,
-    )?;
     let status_item = MenuItem::with_id(app, MENU_STATUS, "今日待办：0", false, None::<&str>)?;
     let sep_tools = PredefinedMenuItem::separator(app)?;
     let sep = PredefinedMenuItem::separator(app)?;
@@ -113,7 +103,6 @@ pub fn setup_tray(app: &AppHandle<tauri::Wry>) -> Result<TrayState, Box<dyn std:
             &clipboard_item,
             &clipboard_pause_item,
             &close_all_pins_item,
-            &mobile_item,
             &status_item,
             &sep,
             &quit_item,
@@ -169,16 +158,6 @@ pub fn setup_tray(app: &AppHandle<tauri::Wry>) -> Result<TrayState, Box<dyn std:
             MENU_CLOSE_ALL_PINS => {
                 crate::close_all_screen_pins_from_tray(app);
             }
-            MENU_MOBILE => {
-                if let Some(mobile) = app.try_state::<crate::mobile_server::MobileServerState>() {
-                    if mobile.is_running() {
-                        let _ = mobile.stop();
-                        return;
-                    }
-                }
-                show_main_window(app);
-                let _ = app.emit_to("main", "workspace://open-mobile-modal", ());
-            }
             MENU_QUIT => {
                 crate::request_graceful_exit(app);
             }
@@ -222,8 +201,6 @@ pub fn setup_tray(app: &AppHandle<tauri::Wry>) -> Result<TrayState, Box<dyn std:
         close_all_pins_item: Mutex::new(Some(close_all_pins_item)),
         clipboard_paused: Mutex::new(false),
         open_pin_count: Mutex::new(0),
-        mobile_item: Mutex::new(Some(mobile_item)),
-        mobile_running: Mutex::new(false),
         lang: Mutex::new("zh".to_string()),
         status_item: Mutex::new(Some(status_item)),
         quit_item: Mutex::new(Some(quit_item)),
@@ -290,38 +267,6 @@ pub fn update_tray_pin_count(app: &AppHandle<tauri::Wry>, count: usize) {
     }
 }
 
-fn format_mobile_menu_label(running: bool, en: bool) -> &'static str {
-    if running {
-        if en {
-            "Mobile Access: Running (Click to Stop)"
-        } else {
-            "手机访问：运行中（点击停止）"
-        }
-    } else if en {
-        "Mobile Access (QR Code)"
-    } else {
-        "手机访问（扫码）"
-    }
-}
-
-pub fn update_tray_mobile_status(app: &AppHandle<tauri::Wry>, running: bool) {
-    if let Some(state) = app.try_state::<TrayState>() {
-        if let Ok(mut guard) = state.mobile_running.lock() {
-            *guard = running;
-        }
-        let en = state
-            .lang
-            .lock()
-            .map(|l| l.as_str() == "en")
-            .unwrap_or(false);
-        if let Ok(guard) = state.mobile_item.lock() {
-            if let Some(item) = guard.as_ref() {
-                let _ = item.set_text(format_mobile_menu_label(running, en));
-            }
-        }
-    }
-}
-
 /// 差量同步系统托盘角标与右键菜单：三元组未变化时直接跳过，语言未变化时仅更新状态项与角标
 pub fn update_tray_badge(app: &AppHandle<tauri::Wry>, open_today: usize, overdue: usize, lang: &str) {
     let en = lang == "en";
@@ -371,11 +316,6 @@ pub fn update_tray_badge(app: &AppHandle<tauri::Wry>, open_today: usize, overdue
                 "剪贴板历史（晾衣绳）"
             };
             let quit_label = if en { "Quit Anchor" } else { "退出 Anchor" };
-            let mobile_running = state
-                .mobile_running
-                .lock()
-                .map(|v| *v)
-                .unwrap_or(false);
             let cb_paused = state.clipboard_paused.lock().map(|v| *v).unwrap_or(false);
             let pin_count = state.open_pin_count.lock().map(|v| *v).unwrap_or(0);
 
@@ -413,11 +353,6 @@ pub fn update_tray_badge(app: &AppHandle<tauri::Wry>, open_today: usize, overdue
                 if let Some(item) = guard.as_ref() {
                     let _ = item.set_text(format_close_pins_label(pin_count, en));
                     let _ = item.set_enabled(pin_count > 0);
-                }
-            }
-            if let Ok(guard) = state.mobile_item.lock() {
-                if let Some(item) = guard.as_ref() {
-                    let _ = item.set_text(format_mobile_menu_label(mobile_running, en));
                 }
             }
             if let Ok(guard) = state.quit_item.lock() {

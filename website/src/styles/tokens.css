@@ -1,5 +1,5 @@
 /*
- * Anchor Official Website — Multi-Theme Visual Tokens (Aligned with Desktop v1.6.0)
+ * Anchor Official Website — Multi-Theme Visual Tokens (Aligned with Desktop v1.8.4)
  * 支持深浅双模式（#E9F0F1 浅色 / #151E26 五级暗色阶梯）与 5 组主题配色
  */
 
@@ -167,7 +167,7 @@
   --sticky-graphite-accent: #4a616a;
 }
 
-/* 5 组主题配色（100% 对齐桌面端 v1.6.0 src/styles/tokens.css） */
+/* 5 组强调色（对齐桌面端 v1.8.4 海月潮生 src/styles/tokens.css） */
 :root[data-theme="dark"][data-accent="brass"],
 :root:not([data-accent]) {
   --accent: #d2aa6b;

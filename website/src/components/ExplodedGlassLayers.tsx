@@ -40,19 +40,19 @@ const LAYERS = [
   },
   {
     id: 'G1',
-    zhName: 'G1 原生半透明侧栏层',
-    enName: 'G1 Native Translucent Sidebar',
-    zhDesc: '左侧悬浮侧栏与详情区：按系统原生适配 macOS Sidebar / Win11 Mica 材质，Win10 自动回落实色',
-    enDesc: 'Floating sidebar and inspector: native macOS Sidebar / Win11 Mica vibrancy, solid fallback on Win10',
+    zhName: 'G1 原生水波窄轨侧栏层',
+    enName: 'G1 Native Wave-Rail Sidebar',
+    zhDesc: '左侧常驻水波弧形窄轨、同心圆形独立浮岛与右侧详情区：原生适配 macOS Sidebar / Win11 Mica 材质，Win10 自动回落实色',
+    enDesc: 'Sculpted wave-rail sidebar, concentric active island & inspector: native macOS Sidebar / Win11 Mica vibrancy, solid fallback on Win10',
     color: '#3D98D6',
     zBase: 36,
   },
   {
     id: 'G0',
-    zhName: 'G0 基础画布层',
-    enName: 'G0 Base Canvas',
-    zhDesc: '支持深色、浅色双模式与多套主题配色，柔和底板质感，长列表与卡片零模糊 60fps',
-    enDesc: 'Supports dark/light modes and multiple themes with calm surfaces and zero-blur 60fps lists',
+    zhName: 'G0 诗境基础画布层',
+    enName: 'G0 Poetic Base Canvas',
+    zhDesc: '内置十一套古典诗意全局主题与深浅双模式，柔和纸墨底板质感，长列表与卡片零模糊 60fps',
+    enDesc: 'Eleven classical poetic global themes with dark/light modes, calm paper-and-ink surfaces, and zero-blur 60fps lists',
     color: '#6C7A83',
     zBase: 0,
   },
@@ -73,16 +73,16 @@ const WORKSPACE_FILES = [
   "id": "tsk_9f2a",
   "status": "doing",
   "prio": 1,
-  "due": "2026-12-18",
-  "note": "Verify multi-theme contrast & multi-folder hot reload"
+  "due": "2026-12-30",
+  "note": "Verify wave-rail dock, 7-tab Settings & multi-folder hot reload"
 }`,
   },
   {
     path: 'docs/workspace-guide.md',
-    preview: `# Anchor Local-First Workspace (v1.6)
-- [x] Dark & Light modes with multiple theme palettes
-- [x] Atomic write: tmp -> sync_all -> rename
-- [x] Portable ../attachments/ relative links`,
+    preview: `# Anchor Local-First Workspace (v1.8.4)
+- [x] 11 poetic global themes + bottom-left quick switcher
+- [x] Sculpted wave-rail dock & 7-section searchable Settings
+- [x] Atomic write: tmp -> sync_all -> rename + 3d tombstones`,
   },
   {
     path: 'stickies.json',
@@ -415,7 +415,7 @@ export function ExplodedGlassLayers({ copy, lang }: { copy: SiteCopy; lang: Lang
                   >
                     <img
                       src={seaChartSrc}
-                      alt="Anchor v1.6 light mode desktop"
+                      alt="Anchor v1.8.4 light mode desktop"
                       draggable={false}
                       loading="lazy"
                       decoding="async"
@@ -427,7 +427,7 @@ export function ExplodedGlassLayers({ copy, lang }: { copy: SiteCopy; lang: Lang
                     >
                       <img
                         src={midnightSrc}
-                        alt="Anchor v1.6 dark mode desktop"
+                        alt="Anchor v1.8.4 dark mode desktop"
                         draggable={false}
                         loading="lazy"
                         decoding="async"
@@ -535,7 +535,7 @@ export function ExplodedGlassLayers({ copy, lang }: { copy: SiteCopy; lang: Lang
                     }}
                   >
                     {gitMerged
-                      ? '✓ merge(local_bundle, remote_bundle) -> 0 conflicts, 30d tombstones intact'
+                      ? '✓ merge(local_bundle, remote_bundle) -> 0 conflicts, 3d tombstones intact'
                       : 'git pull --rebase -> waiting for semantic LWW reconciliation'}
                   </div>
                 </div>

@@ -475,7 +475,7 @@ export function QuickCaptureWindow({ standalone = false, onClose }: QuickCapture
         };
         const activeProjIds = new Set(activeProjects.map((p) => p.id));
         const normalized = normalizeTask(rawTask, activeProjIds);
-        // 改走后端原子追加命令，避免旧数组覆盖主窗口或移动端并发修改
+        // 改走后端原子追加命令，避免旧数组覆盖主窗口或本地 MCP 并发修改
         await storageApi.appendQuickCaptureItem('tasks', normalized);
       } else {
         store.addTask({

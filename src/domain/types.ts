@@ -169,36 +169,8 @@ export interface StickyNote extends BaseEntity {
 
 export type GitAuthMode = 'system' | 'https_token';
 
-export interface MobileTunnelStatus {
-  state: 'idle' | 'starting' | 'connected' | 'error' | string;
-  publicUrl: string | null;
-  error: string | null;
-  errorCode?: string | null;
-  binaryPath: string | null;
-}
-
-export interface MobileSessionInfo {
-  id: string;
-  deviceName: string;
-  clientIp: string;
-  pairedAt: number;
-  lastSeenAt: number;
-}
-
-export interface MobileServerStatus {
-  running: boolean;
-  port: number;
-  baseUrl: string | null;
-  pairUrl: string | null;
-  pairExpiresAt: number | null;
-  pairConsumed: boolean;
-  tunnel: MobileTunnelStatus;
-  sessions: MobileSessionInfo[];
-  autoStopMinutes: number;
-  lastActivityAt: number | null;
-}
-
-export interface MobileShardUpdateEvent {
+/** 本地智能体协议（MCP）写入分片后通知桌面主窗增量合并的事件载荷 */
+export interface ShardUpdateEvent {
   shard: 'tasks' | 'projects' | 'notes';
   items: unknown[];
 }
@@ -265,7 +237,6 @@ export interface AppConfig {
   pinnedDocs?: string[];
   docsSidebarWidth?: number;
   docsSortBy?: 'manual' | 'name' | 'updated';
-  mobileAutoStopMinutes?: number;
   /** 已挂载外部知识库根列表（本机私有配置，不进 Git） */
   docRoots?: Array<{
     id: string;

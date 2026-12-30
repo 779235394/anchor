@@ -90,7 +90,7 @@ export function getTaskDisplayTitle(
 
 /**
  * Returns secondary preview text *excluding* the first line when it already matches `task.title`,
- * preventing duplicate text under single-line unified tasks in mobile cards & review details.
+ * preventing duplicate text under single-line unified tasks in task cards & review details.
  */
 export function getTaskSecondaryPreview(
   task: Pick<Task, 'title' | 'note'>,

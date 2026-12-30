@@ -1,6 +1,5 @@
 use crate::doc_roots::{is_external_markdown_name, normalize_path_for_compare, DocRootConfig};
 use crate::docs::DOCS_DIR_NAME;
-use crate::mobile_server::MobileServerState;
 use crate::storage::SelfWriteTracker;
 use notify::event::{CreateKind, ModifyKind, RemoveKind};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -10,7 +9,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter};
 
 /// 防抖尾缘静默等待时长（毫秒）
 const WATCH_DEBOUNCE_QUIET_MS: u64 = 450;
@@ -253,18 +252,12 @@ pub fn start_watcher(
                 if is_debounce_ready(first, last) {
                     pending_json = None;
                     let _ = app.emit("workspace://external-change", ());
-                    if let Some(mobile) = app.try_state::<MobileServerState>() {
-                        mobile.broadcast_external_change("workspace");
-                    }
                 }
             }
             if let Some((first, last)) = pending_docs {
                 if is_debounce_ready(first, last) {
                     pending_docs = None;
                     let _ = app.emit("workspace://docs-external-change", ());
-                    if let Some(mobile) = app.try_state::<MobileServerState>() {
-                        mobile.broadcast_external_change("docs");
-                    }
                 }
             }
         }
@@ -375,7 +368,7 @@ struct ExternalWatcherInner {
     watched_dirs: HashMap<PathBuf, (RecursiveMode, usize)>,
 }
 
-/// 独立于工作区 `WorkspaceWatcher` 的外部根监听器（切工作区不丢失、绝不广播移动端）
+/// 独立于工作区 `WorkspaceWatcher` 的外部根监听器（切工作区不丢失）
 pub struct ExternalRootsWatcher {
     inner: Mutex<ExternalWatcherInner>,
     /// 以不可变共享快照存放受监听外部根列表，事件热路径仅需克隆原子指针，避免深拷贝 `Vec`
@@ -455,7 +448,7 @@ impl ExternalRootsWatcher {
                     .collect();
                 for rid in ready {
                     pending.remove(&rid);
-                    // 仅通知桌面端知识库热刷新，绝不向移动端广播外部根变更
+                    // 通知桌面端知识库热刷新指定外部根
                     let _ = app.emit("docs://external-root-change", rid);
                 }
             }

@@ -1015,16 +1015,6 @@ fn doc_history_bucket_dir(cache_dir: &Path, data_dir: &Path, rel_path: &str) -> 
     cache_dir.join("doc-history").join(&digest[..24])
 }
 
-/// 在写入文档后自动记录单篇轻量本地历史快照（30 秒内微小改动合并、同内容哈希去重、单篇最多保留 20 份）
-pub fn record_doc_history_snapshot(
-    cache_dir: &Path,
-    data_dir: &Path,
-    rel_path: &str,
-    content: &str,
-) {
-    record_doc_history_snapshot_with_options(cache_dir, data_dir, rel_path, content, false);
-}
-
 /// 带受保护快照开关的本地历史快照写入（`force_snapshot` 为 `true` 时写入 `_keep` 保护标记并跳过 30 秒微小改动合并）
 pub fn record_doc_history_snapshot_with_options(
     cache_dir: &Path,
@@ -1383,19 +1373,6 @@ pub fn move_path_to_os_trash(path: &Path) -> Result<(), String> {
     {
         trash::delete(path).map_err(|e| format!("移至回收站失败（原文件已保留）：{e}"))
     }
-}
-
-/// 删除工作区知识库文档或文件夹（统一移至系统回收站，回收失败直接报错不永久删除）
-pub fn delete_doc_entry(
-    data_dir: &Path,
-    rel_path: &str,
-    tracker: &SelfWriteTracker,
-) -> Result<(), String> {
-    let root = ResolvedDocRoot::Workspace {
-        data_dir: data_dir.to_path_buf(),
-        docs_root: docs_root(data_dir),
-    };
-    delete_doc_entry_in_root(&root, rel_path, tracker)
 }
 
 /// 按指定根删除文档或文件夹（可注入删除回调，便于单测验证失败不降级且不污染本机回收站）

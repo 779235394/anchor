@@ -86,16 +86,16 @@ const MCP_CAPABILITIES: readonly McpCapabilityItem[] = [
     icon: 'tasks',
     titleZh: '待办、子清单与项目看板',
     titleEn: 'Tasks, Checklists & Projects',
-    descZh: '按今日、逾期、本周或项目筛选任务，一句话单条或批量创建待办、拆分子清单、调整优先级与流转状态。',
-    descEn: 'Filter by today, overdue, week, or project; batch-create tasks with checklists, priorities, project colors, and statuses.',
+    descZh: '按今日、逾期、本周或项目筛选任务，一句话单条或批量创建待办、拆分子清单、追加图片/附件、调整优先级与流转状态。',
+    descEn: 'Filter by today, overdue, week, or project; batch-create tasks with checklists, images/attachments, priorities, project colors, and statuses.',
   },
   {
     id: 'schedule',
     icon: 'schedule',
     titleZh: '日程排期与时间段规划',
     titleEn: 'Schedule & Time Blocking',
-    descZh: '按日期区间拉取日程安排，一句话为任务设定起止日期与具体小时时间段，自动同步至桌面端与手机端。',
-    descEn: 'Query calendar ranges and assign start/due dates plus hourly time blocks synced instantly across desktop and mobile.',
+    descZh: '按日期区间拉取日程安排，一句话为任务设定起止日期与具体小时时间段，即时刷新桌面日程视图。',
+    descEn: 'Query calendar ranges and assign start/due dates plus hourly time blocks synced instantly across desktop views.',
   },
   {
     id: 'notes',
@@ -190,12 +190,12 @@ const PROMPT_EXAMPLES: readonly PromptExampleItem[] = [
     stepsZh: [
       '自动匹配或创建「核心迭代」项目色标',
       '单次批量写入 3 条待办正文与子清单，为首条绑定日期与 10:00–11:30 时间段',
-      '桌面待办列表、任务看板、日程时间轴与已连手机实时同步更新',
+      '桌面待办列表、任务看板、日程时间轴与系统托盘计数实时同步更新',
     ],
     stepsEn: [
       'Matches or creates the "Core Sprint" project color category automatically',
       'Batch-writes all 3 tasks with checklists and schedules the P1 item for 10:00–11:30 tomorrow',
-      'Updates desktop task list, Kanban board, calendar timeline, and mobile companion live',
+      'Updates desktop task list, Kanban board, calendar timeline, and system tray badge live',
     ],
     resultZh: '已新增 3 条待办并排入明日上午日程，状态栏今日计数同步刷新。',
     resultEn: 'Created 3 tasks and blocked tomorrow morning on your schedule with instant tray badge sync.',
@@ -320,7 +320,7 @@ export function AgentMcpShowcase({ lang }: AgentMcpShowcaseProps) {
               }}
             >
               <PlugsConnected size={14} weight="duotone" />
-              <span>{zh ? 'v1.8.0 新增 · 本地智能体协议（MCP）中枢' : 'New in v1.8.0 · Local MCP Agent Hub'}</span>
+              <span>{zh ? '本地智能体协议（MCP）中枢' : 'Built-in Local MCP Agent Hub'}</span>
             </div>
             <h2
               className="mt-3.5 text-[30px] font-bold tracking-[-0.03em] leading-[1.15] sm:text-[42px]"
@@ -547,7 +547,7 @@ export function AgentMcpShowcase({ lang }: AgentMcpShowcaseProps) {
                 <p className="text-[12px] leading-[1.55]" style={{ color: 'var(--text-3)' }}>
                   {zh
                     ? '打开桌面端「设置与数据 → 智能体接入」开启开关并复制对应客户端配置即可使用，无需额外安装技能文件。'
-                    : 'Enable in Settings → Agent Hub and paste one config snippet into your AI client—no extra skill files required.'}
+                    : 'Enable in Settings & Data → Agent Hub and paste one config snippet into your AI client—no extra skill files required.'}
                 </p>
               </div>
             </SpecularCard>

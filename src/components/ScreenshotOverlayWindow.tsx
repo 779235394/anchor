@@ -1610,6 +1610,25 @@ export const ScreenshotOverlayWindow: React.FC = () => {
   const isInsideRect = (pt: Point2D, rect: LogicalRect) =>
     pt.x >= rect.x && pt.x <= rect.x + rect.width && pt.y >= rect.y && pt.y <= rect.y + rect.height;
 
+  /**
+   * 判断拖拽绘制的临时标注是否达到有效落笔位移阈值：
+   * 矩形、箭头与马赛克均需存在真实拖拽距离，防止原地双击确认截图时误落单点马赛克斑点。
+   */
+  const isMeaningfulDraftAnnotation = (op: AnnotationOp): boolean => {
+    if (op.kind === 'rect') {
+      return op.width >= 4 && op.height >= 4;
+    }
+    if (op.kind === 'arrow') {
+      return Math.hypot(op.to.x - op.from.x, op.to.y - op.from.y) >= 6;
+    }
+    if (op.kind === 'mosaic') {
+      if (op.points.length < 2) return false;
+      const start = op.points[0];
+      return op.points.some((p) => Math.hypot(p.x - start.x, p.y - start.y) >= 4);
+    }
+    return false;
+  };
+
   const handlePointerDown = (e: React.PointerEvent) => {
     const target = e.target as HTMLElement;
     if (target.closest('[data-screenshot-ui]')) return;
@@ -1743,8 +1762,8 @@ export const ScreenshotOverlayWindow: React.FC = () => {
         brushRadius: MOSAIC_BRUSH_RADIUS_MAP[strokeSize],
         blockSize: MOSAIC_BLOCK_SIZE_MAP[strokeSize],
       };
+      // 仅记录起点，待真正拖动涂抹时再渲染预览，避免原地双击确认截图时闪现单点马赛克
       draftOpRef.current = nextOp;
-      setDraftOp(nextOp);
     }
   };
 
@@ -1900,15 +1919,7 @@ export const ScreenshotOverlayWindow: React.FC = () => {
         }
       } else if (drag.kind === 'draw' && draftOpRef.current) {
         const finalOp = draftOpRef.current;
-        const meaningful =
-          finalOp.kind === 'mosaic'
-            ? finalOp.points.length > 0
-            : finalOp.kind === 'rect'
-              ? finalOp.width >= 4 && finalOp.height >= 4
-              : finalOp.kind === 'arrow'
-                ? Math.hypot(finalOp.to.x - finalOp.from.x, finalOp.to.y - finalOp.from.y) >= 6
-                : false;
-        if (meaningful) {
+        if (isMeaningfulDraftAnnotation(finalOp)) {
           setAnnotationHistory((prev) => ({
             past: [...prev.past, prev.present],
             present: pushAnnotation(prev.present, finalOp),
@@ -1997,20 +2008,38 @@ export const ScreenshotOverlayWindow: React.FC = () => {
   const showStyleBar =
     tool === 'rect' || tool === 'arrow' || tool === 'mosaic' || tool === 'text' || textDraft !== null;
 
+  /**
+   * 处理截图选区内的双击确认完成动作：
+   * 支持默认选区模式及矩形、箭头、马赛克、文字标注模式下的空白处双击直接完成复制；
+   * 提字与翻译模式继续保留双击选词，工具栏、已有文字标注及非空文字输入框继续保留原有交互。
+   */
+  const handleOverlayDoubleClick = (e: React.MouseEvent) => {
+    if (tool === 'ocr' || tool === 'translate') return;
+    const target = e.target as HTMLElement;
+    if (target.closest('[data-screenshot-ui]')) {
+      // 文字工具态下第 1 下点击刚弹出的全新零字符空输入框不阻断双击完成截图
+      const isFreshEmptyTextDraft =
+        target.tagName === 'TEXTAREA' &&
+        textDraft !== null &&
+        textDraft.editingIndex === null &&
+        textDraft.value.length === 0;
+      if (!isFreshEmptyTextDraft) return;
+    }
+    const pt = { x: e.clientX, y: e.clientY };
+    if (hitTestTextAnnotation(pt, annotations) >= 0) return;
+    if (!selection || !isInsideRect(pt, selection)) return;
+    if (textDraft && textDraft.editingIndex === null && textDraft.value.length === 0) {
+      setTextDraft(null);
+    }
+    void handleCompleteCopy();
+  };
+
   return (
     <div
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={finishPointerDrag}
-      onDoubleClick={(e) => {
-        const target = e.target as HTMLElement;
-        if (target.closest('[data-screenshot-ui]')) return;
-        const pt = { x: e.clientX, y: e.clientY };
-        if (hitTestTextAnnotation(pt, annotations) >= 0) return;
-        if (selection && tool === 'select' && isInsideRect(pt, selection)) {
-          void handleCompleteCopy();
-        }
-      }}
+      onDoubleClick={handleOverlayDoubleClick}
       onContextMenu={(e) => e.preventDefault()}
       className="relative w-screen h-screen overflow-hidden select-none"
       style={{ cursor: cursorStyle, background: 'transparent' }}

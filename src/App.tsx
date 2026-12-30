@@ -50,9 +50,6 @@ const QuickCaptureWindow = lazy(() =>
 const UpdatePromptModal = lazy(() =>
   import('@/components/UpdatePromptModal').then((m) => ({ default: m.UpdatePromptModal })),
 );
-const MobileAccessModal = lazy(() =>
-  import('@/components/MobileAccessModal').then((m) => ({ default: m.MobileAccessModal })),
-);
 
 const VIEW_SHORTCUTS: ViewKey[] = [
   'tasks',
@@ -108,7 +105,6 @@ export function App() {
     warnings,
     commandPaletteOpen,
     quickCapturePreviewOpen,
-    mobileModalOpen,
     updateModalOpen,
     init,
     syncCurrentDate,
@@ -116,7 +112,6 @@ export function App() {
     openInspector,
     setCommandPaletteOpen,
     setQuickCapturePreviewOpen,
-    setMobileModalOpen,
     flushPendingWrites,
     handleExternalChange,
     checkForUpdates,
@@ -133,7 +128,6 @@ export function App() {
       warnings: s.warnings,
       commandPaletteOpen: s.commandPaletteOpen,
       quickCapturePreviewOpen: s.quickCapturePreviewOpen,
-      mobileModalOpen: s.mobileModalOpen,
       updateModalOpen: s.updateModalOpen,
       init: s.init,
       syncCurrentDate: s.syncCurrentDate,
@@ -141,7 +135,6 @@ export function App() {
       openInspector: s.openInspector,
       setCommandPaletteOpen: s.setCommandPaletteOpen,
       setQuickCapturePreviewOpen: s.setQuickCapturePreviewOpen,
-      setMobileModalOpen: s.setMobileModalOpen,
       flushPendingWrites: s.flushPendingWrites,
       handleExternalChange: s.handleExternalChange,
       checkForUpdates: s.checkForUpdates,
@@ -440,7 +433,7 @@ export function App() {
           accent?: string;
           skin?: string;
           lang?: 'zh' | 'en';
-          overlay?: 'quick-capture' | 'spotlight' | 'mobile' | 'none';
+          overlay?: 'quick-capture' | 'spotlight' | 'none';
         };
 
         const st = useWorkbenchStore.getState();
@@ -448,7 +441,6 @@ export function App() {
         if (msg.type === 'ANCHOR_DEMO_SET_VIEW' && msg.view) {
           st.setCommandPaletteOpen(false);
           st.setQuickCapturePreviewOpen(false);
-          st.setMobileModalOpen(false);
           st.openInspector(null);
           st.setView(msg.view);
           if (msg.view === 'knowledge') {
@@ -478,12 +470,6 @@ export function App() {
         } else if (msg.type === 'ANCHOR_DEMO_OPEN_OVERLAY') {
           st.setCommandPaletteOpen(msg.overlay === 'spotlight');
           st.setQuickCapturePreviewOpen(msg.overlay === 'quick-capture');
-          if (msg.overlay === 'mobile') {
-            useWorkbenchStore.setState({ mobileStatus: demo.getDemoMobileServerStatus() });
-            st.setMobileModalOpen(true);
-          } else {
-            st.setMobileModalOpen(false);
-          }
         }
       };
 
@@ -504,10 +490,6 @@ export function App() {
       if (isImeComposing(e)) return;
       if (e.key === 'Escape') {
         if (hasOpenDialog()) return;
-        if (mobileModalOpen) {
-          setMobileModalOpen(false);
-          return;
-        }
         if (quickCapturePreviewOpen) {
           setQuickCapturePreviewOpen(false);
           return;
@@ -522,7 +504,6 @@ export function App() {
       if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return;
       const modalBlocking =
         hasOpenDialog() ||
-        mobileModalOpen ||
         quickCapturePreviewOpen ||
         updateModalOpen;
       const lower = e.key.toLowerCase();
@@ -556,12 +537,10 @@ export function App() {
   }, [
     commandPaletteOpen,
     quickCapturePreviewOpen,
-    mobileModalOpen,
     updateModalOpen,
     openInspector,
     setCommandPaletteOpen,
     setQuickCapturePreviewOpen,
-    setMobileModalOpen,
     setView,
   ]);
 
@@ -647,11 +626,6 @@ export function App() {
       {updateModalOpen && (
         <Suspense fallback={null}>
           <UpdatePromptModal />
-        </Suspense>
-      )}
-      {mobileModalOpen && (
-        <Suspense fallback={null}>
-          <MobileAccessModal />
         </Suspense>
       )}
       <PermissionPromptModal />

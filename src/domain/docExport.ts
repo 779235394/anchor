@@ -8,9 +8,6 @@ import {
 import { getPoeticThemePreset } from './poeticThemes';
 import { markdownToHtml } from './markdown';
 
-/** 高清长图与预览画幅模式：桌面宽版（820px · 2×）或手机竖版（480px · 3×） */
-export type ExportPngLayout = 'desktop' | 'mobile';
-
 const EXPORT_SANS_FONT =
   '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "SF Pro Text", "Microsoft YaHei UI", "Segoe UI Variable", sans-serif';
 const EXPORT_SERIF_FONT =
@@ -321,16 +318,13 @@ function resolveExportVisualTokens(
 }
 
 /** 根据诗境的标题、引用与表格变体生成出版级结构 CSS 片段 */
-function buildPoeticVariantCss(v: ExportVisualTokens, isPrintPdf: boolean, isMobile: boolean): string {
+function buildPoeticVariantCss(v: ExportVisualTokens, isPrintPdf: boolean): string {
   const parts: string[] = [];
   let h1Size = '30px';
   let h2Size = '22px';
   if (isPrintPdf) {
     h1Size = '22px';
     h2Size = '18px';
-  } else if (isMobile) {
-    h1Size = '23px';
-    h2Size = '19px';
   }
   const tableFont = isPrintPdf ? '13px' : '14px';
 
@@ -340,7 +334,7 @@ function buildPoeticVariantCss(v: ExportVisualTokens, isPrintPdf: boolean, isMob
   h1 {
     font-size: ${h1Size}; font-weight: 700; margin: 0 0 18px;
     background: ${v.accent}; color: ${v.accentInk};
-    padding: ${isMobile ? '11px 14px' : '13px 18px'}; border-radius: 7px; border-bottom: 0;
+    padding: 13px 18px; border-radius: 7px; border-bottom: 0;
   }`);
   } else if (v.h1Variant === 'centered-short-bar') {
     const barW = v.skin === 'column' ? '36px' : '52px';
@@ -518,13 +512,6 @@ function buildPoeticVariantCss(v: ExportVisualTokens, isPrintPdf: boolean, isMob
   .doc-root hr::after { content: "${hrOrnament}"; color: ${ornamentColor}; letter-spacing: 0.6em; }`);
   }
 
-  // 手机竖版（480px）长图窄幅进一步收敛表格字号与单元格内边距
-  if (isMobile) {
-    parts.push(`
-  table { font-size: 12px; }
-  th, td { padding: 5px 7px; }`);
-  }
-
   return parts.join('\n');
 }
 
@@ -549,18 +536,16 @@ function buildCalloutCss(v: ExportVisualTokens): string {
     .join('\n  ');
 }
 
-/** 构建导出共享的高保真诗境排版样式表（覆盖全部 11 套古典诗境、A4 PDF 与桌面/手机长图画幅） */
+/** 构建导出共享的高保真诗境排版样式表（覆盖全部 11 套古典诗境、A4 PDF 与 820px 桌面高清长图画幅） */
 export function buildExportStyles(
   theme: 'light' | 'dark',
   isPrintPdf: boolean,
   uiAccent?: AccentColor,
   uiSkin?: PoeticSkinId,
-  layout: ExportPngLayout = 'desktop',
 ): string {
   const preserveSkinInPdf = Boolean(uiSkin);
   const effectiveTheme: 'light' | 'dark' = isPrintPdf && !preserveSkinInPdf ? 'light' : theme;
   const v = resolveExportVisualTokens(uiSkin, effectiveTheme, uiAccent);
-  const isMobile = layout === 'mobile' && !isPrintPdf;
 
   let pageOuterBg = v.canvasBg;
   let paperBg = v.paperBg;
@@ -586,15 +571,6 @@ export function buildExportStyles(
     h4Size = '14.5px';
     h5Size = '13.5px';
     h6Size = '13px';
-  } else if (isMobile) {
-    docMaxWidth = '480px';
-    docMargin = '14px auto';
-    docPadding = '26px 22px 34px';
-    baseFontSize = '15px';
-    h3Size = '17.5px';
-    h4Size = '16px';
-    h5Size = '15px';
-    h6Size = '14px';
   }
 
   const markCss = v.noFillPrint
@@ -642,7 +618,7 @@ export function buildExportStyles(
     break-after: avoid;
     page-break-after: avoid;
   }
-  ${buildPoeticVariantCss(v, isPrintPdf, isMobile)}
+  ${buildPoeticVariantCss(v, isPrintPdf)}
   h3 { font-size: ${h3Size}; font-weight: 600; margin: 18px 0 8px;${v.skin === 'lapis' ? ' color: #26436C;' : ''} }
   h4 { font-size: ${h4Size}; font-weight: 600; margin: 14px 0 6px; }
   h5 { font-size: ${h5Size}; font-weight: 600; margin: 12px 0 4px; color: ${v.text2}; }
@@ -660,7 +636,7 @@ export function buildExportStyles(
     background: ${v.codeBg};
     border: 1px solid ${v.codeBorder};
     border-radius: ${v.noFillPrint ? '4px' : '10px'};
-    padding: ${isMobile ? '11px 12px' : '13px 16px'};
+    padding: 13px 16px;
     margin: 14px 0;
     white-space: pre-wrap;
     word-break: break-word;
@@ -668,7 +644,7 @@ export function buildExportStyles(
     break-inside: avoid;
     page-break-inside: avoid;
   }
-  pre code { background: transparent; border: 0; padding: 0; color: ${v.codeFg}; font-size: ${isMobile ? '12px' : '12.5px'}; line-height: 1.65; }
+  pre code { background: transparent; border: 0; padding: 0; color: ${v.codeFg}; font-size: 12.5px; line-height: 1.65; }
   .ap-code-line { display: block; padding-left: 2ch; text-indent: -2ch; }
   .ap-code-line:empty::after { content: "\\200B"; }
   .hljs-comment, .hljs-quote, .hljs-meta { color: ${v.codeComment}; font-style: italic; }
@@ -775,7 +751,6 @@ export interface EnhancedExportOptions {
   theme?: 'light' | 'dark';
   uiSkin?: PoeticSkinId;
   uiAccent?: AccentColor;
-  layout?: ExportPngLayout;
   lang?: 'zh' | 'en';
   mode: 'pdf' | 'html' | 'clipboard-rich';
 }
@@ -1271,7 +1246,7 @@ async function renderEnhancedExportParts(options: {
  * - 富文本复制模式自动实化伪元素并内联核心样式，高保真粘贴至公众号后台与外部办公软件。
  */
 export async function buildEnhancedDocHtml(options: EnhancedExportOptions): Promise<string> {
-  const { title, markdown, imageDataMap = {}, mode, lang, uiSkin, uiAccent, layout = 'desktop' } =
+  const { title, markdown, imageDataMap = {}, mode, lang, uiSkin, uiAccent } =
     options;
   const resolved = resolveExportSkinAndPolarity(uiSkin, options.theme);
   const effectiveTheme: 'light' | 'dark' =
@@ -1299,7 +1274,7 @@ export async function buildEnhancedDocHtml(options: EnhancedExportOptions): Prom
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>${safeTitle}</title>
 <style>
-${buildExportStyles(effectiveTheme, isPdf, uiAccent, uiSkin, layout)}
+${buildExportStyles(effectiveTheme, isPdf, uiAccent, uiSkin)}
 ${extraMathCss}
 </style>
 </head>
@@ -1357,7 +1332,7 @@ function fitOversizedMathBlocks(root: ParentNode): void {
 
 /**
  * 通过 Shadow DOM 隔离测量 + 原生 SVG foreignObject + 离屏 Canvas 渲染高清 PNG 长图字节流（严禁污染主窗口全局样式）。
- * 支持全部 11 套古典诗境，以及桌面宽版（820px · 2×）与手机竖版（480px · 3×）双画幅输出。
+ * 支持全部 11 套古典诗境，统一输出桌面宽版（820px · 2×）高清长图。
  */
 export async function renderDocToLongPngBytes(options: {
   title: string;
@@ -1366,10 +1341,9 @@ export async function renderDocToLongPngBytes(options: {
   theme: 'light' | 'dark';
   uiSkin?: PoeticSkinId;
   uiAccent?: AccentColor;
-  layout?: ExportPngLayout;
   lang?: 'zh' | 'en';
 }): Promise<Uint8Array> {
-  const { markdown, imageDataMap = {}, theme, uiSkin, uiAccent, layout = 'desktop', lang } = options;
+  const { markdown, imageDataMap = {}, theme, uiSkin, uiAccent, lang } = options;
   const resolved = resolveExportSkinAndPolarity(uiSkin, theme);
   const v = resolveExportVisualTokens(resolved.skin, resolved.polarity, uiAccent);
 
@@ -1381,11 +1355,10 @@ export async function renderDocToLongPngBytes(options: {
     lang,
   });
 
-  const isMobile = layout === 'mobile';
-  const cardWidth = isMobile ? 480 : 820;
-  const outerPad = isMobile ? 16 : 24;
+  const cardWidth = 820;
+  const outerPad = 24;
   const totalWidth = cardWidth + outerPad * 2;
-  const styles = `${buildExportStyles(resolved.polarity, false, uiAccent, resolved.skin, layout)}\n${extraMathCss}`;
+  const styles = `${buildExportStyles(resolved.polarity, false, uiAccent, resolved.skin)}\n${extraMathCss}`;
   const outerBg = v.canvasBg;
 
   // 若含内联 KaTeX 数学字体，临时在主文档 head 挂载 @font-face 触发 WKWebView 字体加载（finally 必移除防污染）
@@ -1485,8 +1458,8 @@ export async function renderDocToLongPngBytes(options: {
     el.src = svgUrl;
   });
 
-  // 桌面宽版默认 2×，手机分享竖版默认 3×（约 1440px 宽）；超长文档平滑降倍率以保内容完整且不突破画布高度上限
-  let scale = isMobile ? 3 : 2;
+  // 桌面宽版默认 2×；超长文档平滑降倍率以保内容完整且不突破画布高度上限
+  let scale = 2;
   const maxCanvasHeight = 15000;
   if (measuredHeight * scale > maxCanvasHeight) {
     scale = Math.max(0.25, Number((maxCanvasHeight / measuredHeight).toFixed(4)));

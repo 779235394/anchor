@@ -9,8 +9,6 @@ mod docs;
 mod git_sync;
 mod hotkey_diag; // [DEBUG-hk91]
 mod mcp_server;
-mod mobile_server;
-mod mobile_tunnel;
 mod ocr;
 #[cfg(target_os = "macos")]
 mod ocr_macos;
@@ -109,10 +107,7 @@ use tauri::{
 use tauri_plugin_autostart::MacosLauncher;
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
-use mobile_server::{
-    default_dist_asset_loader, MobileServerState, MobileServerStatus, MobileUiPrefs, StaticAsset,
-};
-use tray::{setup_tray, update_tray_badge, update_tray_mobile_status};
+use tray::{setup_tray, update_tray_badge};
 use watcher::{start_watcher, ExternalRootsWatcher, ExternalWatcherState, WatcherState};
 
 struct ExitFlushSession {
@@ -244,8 +239,8 @@ pub fn request_graceful_exit(app: &AppHandle) {
         sticky.flush_bounds_now();
     }
     let Some(coord) = app.try_state::<Arc<ExitFlushCoordinator>>() else {
-        if let Some(mobile) = app.try_state::<MobileServerState>() {
-            let _ = mobile.stop();
+        if let Some(mcp) = app.try_state::<McpServerState>() {
+            let _ = mcp.stop();
         }
         app.exit(0);
         return;
@@ -272,9 +267,6 @@ pub fn request_graceful_exit(app: &AppHandle) {
         if let Some(mcp) = app.try_state::<McpServerState>() {
             let _ = mcp.stop();
         }
-        if let Some(mobile) = app.try_state::<MobileServerState>() {
-            let _ = mobile.stop();
-        }
         app.exit(0);
         return;
     }
@@ -296,9 +288,6 @@ pub fn request_graceful_exit(app: &AppHandle) {
         }
         if let Some(mcp) = app_handle.try_state::<McpServerState>() {
             let _ = mcp.stop();
-        }
-        if let Some(mobile) = app_handle.try_state::<MobileServerState>() {
-            let _ = mobile.stop();
         }
         app_handle.exit(0);
     });
@@ -525,13 +514,6 @@ fn save_app_config_cmd(
             "screenshotTranslateTargetLang": config.screenshot_translate_target_lang,
         }),
     );
-    if prefs_changed {
-        if let Some(mobile) = app.try_state::<MobileServerState>() {
-            if mobile.is_running() {
-                mobile.broadcast_external_change("prefs");
-            }
-        }
-    }
     Ok(config)
 }
 
@@ -609,9 +591,6 @@ async fn switch_data_dir(
             *w_guard = start_watcher(app.clone(), target.clone(), state.tracker.clone()).ok();
         }
         close_all_sticky_windows(&app, Some(&current), Some(&state.tracker));
-        if let Some(mobile) = app.try_state::<MobileServerState>() {
-            mobile.broadcast_external_change("workspace-switched");
-        }
 
         load_workspace(&target)
     })
@@ -668,9 +647,6 @@ async fn switch_storage_mode_cmd(
                 *w_guard = start_watcher(app.clone(), dst_dir.clone(), state.tracker.clone()).ok();
             }
             close_all_sticky_windows(&app, Some(&src_dir), Some(&state.tracker));
-            if let Some(mobile) = app.try_state::<MobileServerState>() {
-                mobile.broadcast_external_change("workspace-switched");
-            }
         }
 
         let workspace = load_workspace(&dst_dir)?;
@@ -725,9 +701,6 @@ async fn save_shard_cmd(
                 replace.unwrap_or(false),
             )?
         };
-        if let Some(mobile) = app.try_state::<MobileServerState>() {
-            mobile.broadcast_external_change(&shard);
-        }
         Ok(res)
     })
     .await
@@ -749,9 +722,6 @@ fn append_quick_capture_item_cmd(
     };
     let kind = if shard == "notes" { "note" } else { "task" };
     let _ = app.emit_to("main", "workspace://quick-capture-saved", kind.to_string());
-    if let Some(mobile) = app.try_state::<MobileServerState>() {
-        mobile.broadcast_external_change(&shard);
-    }
     Ok(res)
 }
 
@@ -771,7 +741,7 @@ fn list_snapshots_cmd(state: State<'_, AppRuntime>) -> Vec<SnapshotInfo> {
     list_snapshots(&dir)
 }
 
-/// 异步恢复指定日期的自动快照并通知移动端全量刷新
+/// 异步恢复指定日期的自动快照
 #[tauri::command]
 async fn restore_snapshot_cmd(
     app: AppHandle,
@@ -785,9 +755,6 @@ async fn restore_snapshot_cmd(
             let _guard = state.shard_lock.lock().unwrap();
             restore_snapshot(&dir, &date_key, &state.tracker)?
         };
-        if let Some(mobile) = app.try_state::<MobileServerState>() {
-            mobile.broadcast_external_change("workspace");
-        }
         Ok(bundle)
     })
     .await
@@ -1877,11 +1844,7 @@ fn update_screenshot_shortcut_cmd(
 
 #[tauri::command]
 fn notify_quick_capture_saved_cmd(app: AppHandle, kind: String) -> Result<(), String> {
-    let _ = app.emit_to("main", "workspace://quick-capture-saved", kind.clone());
-    if let Some(mobile) = app.try_state::<MobileServerState>() {
-        let evt = if kind == "note" { "notes" } else { "tasks" };
-        mobile.broadcast_external_change(evt);
-    }
+    let _ = app.emit_to("main", "workspace://quick-capture-saved", kind);
     Ok(())
 }
 
@@ -2315,7 +2278,6 @@ fn write_doc_file_cmd(
     state: State<'_, AppRuntime>,
 ) -> Result<DocFileContent, String> {
     let resolved = resolve_runtime_doc_root(&state, root_id.as_deref())?;
-    let is_external = resolved.is_external();
     let saved = {
         let _guard = state.shard_lock.lock().unwrap();
         write_doc_file_in_root(&resolved, &rel_path, &content, &state.tracker)?
@@ -2329,32 +2291,20 @@ fn write_doc_file_cmd(
             force_snapshot.unwrap_or(false),
         );
     }
-    if !is_external {
-        if let Some(mobile) = app.try_state::<MobileServerState>() {
-            mobile.broadcast_external_change("docs");
-        }
-    }
     Ok(saved)
 }
 
 #[tauri::command]
 fn create_doc_folder_cmd(
-    app: AppHandle,
     rel_path: String,
     root_id: Option<String>,
     state: State<'_, AppRuntime>,
 ) -> Result<DocEntry, String> {
     let resolved = resolve_runtime_doc_root(&state, root_id.as_deref())?;
-    let is_external = resolved.is_external();
     let entry = {
         let _guard = state.shard_lock.lock().unwrap();
         create_doc_folder_in_root(&resolved, &rel_path, &state.tracker)?
     };
-    if !is_external {
-        if let Some(mobile) = app.try_state::<MobileServerState>() {
-            mobile.broadcast_external_change("docs");
-        }
-    }
     Ok(entry)
 }
 
@@ -2369,10 +2319,9 @@ async fn rename_doc_entry_cmd(
 ) -> Result<String, String> {
     let app_for_task = app.clone();
     let root_id_for_emit = root_id.clone();
-    let (renamed, rewritten_paths, is_external) = tauri::async_runtime::spawn_blocking(move || {
+    let (renamed, rewritten_paths) = tauri::async_runtime::spawn_blocking(move || {
         let state = app_for_task.state::<AppRuntime>();
         let resolved = resolve_runtime_doc_root(&state, root_id.as_deref())?;
-        let is_ext = resolved.is_external();
         let rename_res = {
             let _guard = state.shard_lock.lock().unwrap();
             let res = rename_doc_entry_in_root(
@@ -2423,10 +2372,9 @@ async fn rename_doc_entry_cmd(
                 &moved_docs,
             );
         }
-        Ok::<(String, Vec<String>, bool), String>((
+        Ok::<(String, Vec<String>), String>((
             rename_res.new_rel_path,
             rename_res.rewritten_paths,
-            is_ext,
         ))
     })
     .await
@@ -2442,11 +2390,6 @@ async fn rename_doc_entry_cmd(
         };
         let _ = app.emit("docs:links-rewritten", &emit_paths);
     }
-    if !is_external {
-        if let Some(mobile) = app.try_state::<MobileServerState>() {
-            mobile.broadcast_external_change("docs");
-        }
-    }
     Ok(renamed)
 }
 
@@ -2458,7 +2401,6 @@ fn delete_doc_entry_cmd(
     state: State<'_, AppRuntime>,
 ) -> Result<(), String> {
     let resolved = resolve_runtime_doc_root(&state, root_id.as_deref())?;
-    let is_external = resolved.is_external();
     let mut removed_single_root: Option<doc_roots::DocRootConfig> = None;
     {
         let _guard = state.shard_lock.lock().unwrap();
@@ -2475,11 +2417,6 @@ fn delete_doc_entry_cmd(
     if let Some(ref rem) = removed_single_root {
         cleanup_removed_external_root(&app, rem);
         sync_external_watcher_from_config(&app, &state);
-    }
-    if !is_external {
-        if let Some(mobile) = app.try_state::<MobileServerState>() {
-            mobile.broadcast_external_change("docs");
-        }
     }
     Ok(())
 }
@@ -2504,7 +2441,6 @@ async fn import_md_files_cmd(
         let Some(files) = picked else {
             return Ok(vec![]);
         };
-        let is_external = resolved.is_external();
         let mut imported = Vec::new();
         {
             let _guard = state.shard_lock.lock().unwrap();
@@ -2515,11 +2451,6 @@ async fn import_md_files_cmd(
                 {
                     imported.push(entry);
                 }
-            }
-        }
-        if !imported.is_empty() && !is_external {
-            if let Some(mobile) = app.try_state::<MobileServerState>() {
-                mobile.broadcast_external_change("docs");
             }
         }
         Ok(imported)
@@ -2544,17 +2475,11 @@ async fn import_md_folder_cmd(
         let Some(folder) = picked else {
             return Ok(None);
         };
-        let is_external = resolved.is_external();
         let src = PathBuf::from(folder.to_string());
         let res = {
             let _guard = state.shard_lock.lock().unwrap();
             import_md_folder_in_root(&resolved, &src, &target_dir_rel_path, &state.tracker)?
         };
-        if !res.imported_docs.is_empty() && !is_external {
-            if let Some(mobile) = app.try_state::<MobileServerState>() {
-                mobile.broadcast_external_change("docs");
-            }
-        }
         Ok(Some(res))
     })
     .await
@@ -2572,7 +2497,6 @@ async fn import_doc_paths_cmd(
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppRuntime>();
         let resolved = resolve_runtime_doc_root(&state, root_id.as_deref())?;
-        let is_external = resolved.is_external();
         let sources: Vec<PathBuf> = paths
             .into_iter()
             .map(|p| PathBuf::from(p.trim()))
@@ -2582,11 +2506,6 @@ async fn import_doc_paths_cmd(
             let _guard = state.shard_lock.lock().unwrap();
             import_doc_paths_in_root(&resolved, &sources, &target_dir_rel_path, &state.tracker)?
         };
-        if !res.imported_docs.is_empty() && !is_external {
-            if let Some(mobile) = app.try_state::<MobileServerState>() {
-                mobile.broadcast_external_change("docs");
-            }
-        }
         Ok(res)
     })
     .await
@@ -3446,16 +3365,13 @@ async fn git_clone_into_dir_cmd(
             *w_guard = start_watcher(app.clone(), target.clone(), state.tracker.clone()).ok();
         }
         close_all_sticky_windows(&app, Some(&prev_dir), Some(&state.tracker));
-        if let Some(mobile) = app.try_state::<MobileServerState>() {
-            mobile.broadcast_external_change("workspace-switched");
-        }
         load_workspace(&target)
     })
     .await
     .map_err(|e| format!("Failed to clone git repo: {e}"))?
 }
 
-/// 异步拉取远端 Git 更新并按需执行 JSON 语义合并，通知前后端刷新文档与工作区
+/// 异步拉取远端 Git 更新并按需执行 JSON 语义合并，通知主窗刷新文档与工作区
 #[tauri::command]
 async fn git_pull_prepare_cmd(app: AppHandle) -> Result<GitPullResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -3464,13 +3380,9 @@ async fn git_pull_prepare_cmd(app: AppHandle) -> Result<GitPullResult, String> {
         let dir = current_data_dir(&state);
         let (branch, auth) = current_git_auth(&state);
         let res = git_pull_prepare(&dir, &branch, &auth, &state.tracker)?;
-        // 拉取更新或变基冲突恢复文档后，主动通知主窗知识库与移动端刷新目录树和最新内容
+        // 拉取更新或变基冲突恢复文档后，主动通知主窗知识库刷新目录树和最新内容
         if res.outcome == "updated" || res.outcome == "semantic_merge" {
             let _ = app.emit_to("main", "workspace://docs-external-change", ());
-            if let Some(mobile) = app.try_state::<MobileServerState>() {
-                mobile.broadcast_external_change("docs");
-                mobile.broadcast_external_change("workspace-synced");
-            }
         }
         Ok(res)
     })
@@ -3650,67 +3562,6 @@ fn open_stickies_in_main_cmd(app: AppHandle) {
     let _ = app.emit_to("main", "workspace://navigate-view", "stickies");
 }
 
-// ================= MOBILE ACCESS COMMANDS =================
-
-#[tauri::command]
-fn get_mobile_server_status_cmd(mobile: State<'_, MobileServerState>) -> MobileServerStatus {
-    mobile.get_status()
-}
-
-#[tauri::command]
-fn start_mobile_server_cmd(
-    auto_stop_minutes: Option<u32>,
-    state: State<'_, AppRuntime>,
-    mobile: State<'_, MobileServerState>,
-) -> Result<MobileServerStatus, String> {
-    let status = mobile.start(auto_stop_minutes)?;
-    {
-        let mut cfg = state.config.lock().unwrap();
-        cfg.mobile_auto_stop_minutes = status.auto_stop_minutes;
-        let _ = save_app_config(&state.config_path, &cfg);
-    }
-    Ok(status)
-}
-
-#[tauri::command]
-fn stop_mobile_server_cmd(mobile: State<'_, MobileServerState>) -> MobileServerStatus {
-    mobile.stop()
-}
-
-#[tauri::command]
-fn retry_mobile_tunnel_cmd(mobile: State<'_, MobileServerState>) -> MobileServerStatus {
-    mobile.retry_tunnel()
-}
-
-#[tauri::command]
-fn update_mobile_auto_stop_cmd(
-    auto_stop_minutes: u32,
-    state: State<'_, AppRuntime>,
-    mobile: State<'_, MobileServerState>,
-) -> Result<MobileServerStatus, String> {
-    let status = mobile.set_auto_stop_minutes(auto_stop_minutes);
-    {
-        let mut cfg = state.config.lock().unwrap();
-        cfg.mobile_auto_stop_minutes = status.auto_stop_minutes;
-        let _ = save_app_config(&state.config_path, &cfg);
-    }
-    Ok(status)
-}
-
-#[tauri::command]
-fn refresh_mobile_pairing_cmd(mobile: State<'_, MobileServerState>) -> MobileServerStatus {
-    mobile.refresh_pairing()
-}
-
-#[tauri::command]
-fn revoke_mobile_session_cmd(
-    session_id: Option<String>,
-    revoke_all: Option<bool>,
-    mobile: State<'_, MobileServerState>,
-) -> MobileServerStatus {
-    mobile.revoke_session(session_id.as_deref(), revoke_all.unwrap_or(false))
-}
-
 // ================= LOCAL MCP AGENT HUB COMMANDS =================
 
 /// 获取本地智能体协议（MCP）服务运行态、端口、令牌、删除保护设置与近期操作流水
@@ -3862,7 +3713,6 @@ fn create_main_window(app: &AppHandle, ui_skin: &str, theme: &str) -> tauri::Res
     Ok(())
 }
 
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default();
 
@@ -3928,8 +3778,6 @@ pub fn run() {
                 max_size_mb: config.clipboard_max_size_mb,
                 ignored_apps: config.clipboard_ignored_apps.clone(),
             };
-            let initial_mobile_auto_stop = config.mobile_auto_stop_minutes;
-
             let base_cache_dir = app
                 .path()
                 .app_cache_dir()
@@ -3967,62 +3815,6 @@ pub fn run() {
             app.manage(Arc::new(ExitFlushCoordinator::new()));
             app.manage(StickyState::new(&config_dir, shard_lock.clone()));
 
-            // Initialize Mobile Companion HTTP server state (off by default)
-            let app_for_dir = app.handle().clone();
-            let app_for_prefs = app.handle().clone();
-            let app_for_assets = app.handle().clone();
-            let dev_asset_fallback = default_dist_asset_loader();
-            let app_for_shard = app.handle().clone();
-            let app_for_docs = app.handle().clone();
-            let app_for_docs_links = app.handle().clone();
-            let app_for_status = app.handle().clone();
-
-            let mobile_state = MobileServerState::new(
-                initial_mobile_auto_stop,
-                Arc::new(move || {
-                    let rt = app_for_dir.state::<AppRuntime>();
-                    current_data_dir(&rt)
-                }),
-                Arc::new(move || {
-                    let rt = app_for_prefs.state::<AppRuntime>();
-                    let cfg = rt.config.lock().unwrap();
-                    MobileUiPrefs {
-                        lang: cfg.lang.clone(),
-                        ui_accent: cfg.ui_accent.clone(),
-                        ui_skin: cfg.ui_skin.clone(),
-                        theme: cfg.theme.clone(),
-                    }
-                }),
-                tracker.clone(),
-                shard_lock,
-                Arc::new(move |key: &str| {
-                    if let Some(asset) = app_for_assets.asset_resolver().get(key.to_string()) {
-                        return Some(StaticAsset {
-                            bytes: asset.bytes,
-                            mime: asset.mime_type,
-                        });
-                    }
-                    dev_asset_fallback(key)
-                }),
-                Arc::new(move |evt| {
-                    let _ = app_for_shard.emit_to("main", "workspace://mobile-shard-updated", evt);
-                }),
-                Arc::new(move || {
-                    let _ = app_for_docs.emit_to("main", "workspace://docs-external-change", ());
-                }),
-                Arc::new(move |rewritten_paths: Vec<String>| {
-                    if !rewritten_paths.is_empty() {
-                        let _ = app_for_docs_links.emit("docs:links-rewritten", &rewritten_paths);
-                    }
-                }),
-                Arc::new(move |st| {
-                    update_tray_mobile_status(&app_for_status, st.running);
-                    let _ = app_for_status.emit_to("main", "mobile://status-changed", st);
-                }),
-                base_cache_dir.join("mobile-thumbs"),
-            );
-            app.manage(mobile_state);
-
             // 初始化本地智能体协议（MCP）中枢（仅当桌面端在线且开启开关时监听 127.0.0.1）
             let app_mcp_cfg_read = app.handle().clone();
             let app_mcp_cfg_mut = app.handle().clone();
@@ -4051,24 +3843,13 @@ pub fn run() {
                     shard_lock: mcp_shard_lock,
                     cache_dir: base_cache_dir.clone(),
                     on_shard_update: Arc::new(move |evt| {
-                        let shard_name = evt.shard.clone();
-                        let _ = app_mcp_shard.emit_to("main", "workspace://mobile-shard-updated", evt);
-                        if let Some(mobile) = app_mcp_shard.try_state::<MobileServerState>() {
-                            if mobile.is_running() {
-                                mobile.broadcast_external_change(&shard_name);
-                            }
-                        }
+                        let _ = app_mcp_shard.emit_to("main", "workspace://shard-updated", evt);
                     }),
                     on_docs_update: Arc::new(move |root_id_opt| {
                         if let Some(ext_id) = root_id_opt {
                             let _ = app_mcp_docs.emit("docs://external-root-change", ext_id);
                         } else {
                             let _ = app_mcp_docs.emit_to("main", "workspace://docs-external-change", ());
-                            if let Some(mobile) = app_mcp_docs.try_state::<MobileServerState>() {
-                                if mobile.is_running() {
-                                    mobile.broadcast_external_change("docs");
-                                }
-                            }
                         }
                     }),
                     on_docs_links_rewritten: Arc::new(move |rewritten_paths: Vec<String>| {
@@ -4394,13 +4175,6 @@ pub fn run() {
             reveal_doc_entry_cmd,
             search_docs_cmd,
             get_knowledge_graph_cmd,
-            get_mobile_server_status_cmd,
-            start_mobile_server_cmd,
-            stop_mobile_server_cmd,
-            retry_mobile_tunnel_cmd,
-            update_mobile_auto_stop_cmd,
-            refresh_mobile_pairing_cmd,
-            revoke_mobile_session_cmd,
             get_mcp_server_status_cmd,
             update_mcp_settings_cmd,
             rotate_mcp_token_cmd,
@@ -4424,9 +4198,6 @@ pub fn run() {
                     }
                     if let Some(mcp) = app_handle.try_state::<McpServerState>() {
                         let _ = mcp.stop();
-                    }
-                    if let Some(mobile) = app_handle.try_state::<MobileServerState>() {
-                        let _ = mobile.stop();
                     }
                     if let Some(cb) = app_handle.try_state::<Arc<ClipboardRuntime>>() {
                         cb.on_app_exit();

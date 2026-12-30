@@ -39,7 +39,7 @@ export const PermissionPromptModal: React.FC = () => {
 
   const isScreen = kind === 'screen';
 
-  /** 重启应用使权限生效前执行前置刷盘、全窗便签刷盘与移动端停服 */
+  /** 重启应用使权限生效前执行前置刷盘与全窗便签刷盘 */
   const handleRelaunch = async () => {
     setRelaunching(true);
     try {
@@ -49,13 +49,6 @@ export const PermissionPromptModal: React.FC = () => {
         await storageApi.flushAllWindows(false);
       } catch {
         // 忽略跨窗刷盘异常继续重启
-      }
-      if (useWorkbenchStore.getState().mobileStatus?.running) {
-        try {
-          await storageApi.stopMobileServer();
-        } catch {
-          // 忽略停服异常继续重启
-        }
       }
       await relaunch();
     } catch {

@@ -145,6 +145,8 @@ interface ShortcutRecorderProps {
   defaultValue?: string;
   disabled?: boolean;
   lang: Lang;
+  /** 紧凑矩阵模式：单键帽框直接点击录制，非默认值时在左侧展示轻量重置图标，确保多行控件垂直对齐 */
+  compact?: boolean;
   onChange: (nextShortcut: string) => Promise<{ ok: boolean; error?: string }>;
 }
 
@@ -154,6 +156,7 @@ export function ShortcutRecorder({
   defaultValue,
   disabled,
   lang,
+  compact = false,
   onChange,
 }: ShortcutRecorderProps) {
   const t = getDict(lang);
@@ -229,6 +232,71 @@ export function ShortcutRecorder({
           </kbd>
         ))}
       </span>
+    );
+  }
+
+  if (compact) {
+    return (
+      <div className="inline-flex flex-col items-end gap-1">
+        <div className="inline-flex items-center gap-1.5">
+          {value !== defaultSc && (
+            <button
+              type="button"
+              disabled={disabled || saving}
+              title={t.qcResetShortcut}
+              aria-label={t.qcResetShortcut}
+              onClick={() => {
+                setError(null);
+                setRecording(false);
+                setSaving(true);
+                void onChange(defaultSc).then((res) => {
+                  setSaving(false);
+                  if (!res.ok && res.error) setError(res.error);
+                });
+              }}
+              className="w-6 h-6 rounded-[6px] inline-flex items-center justify-center ap-ease hover:opacity-85 disabled:opacity-40"
+              style={{
+                color: 'var(--text-3)',
+                background: 'transparent',
+              }}
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+            </button>
+          )}
+
+          <button
+            type="button"
+            disabled={disabled || saving}
+            title={t.qcRecordBtn}
+            onClick={() => {
+              setError(null);
+              setRecording((v) => !v);
+            }}
+            className="h-[30px] min-w-[112px] px-2.5 rounded-[8px] inline-flex items-center justify-center gap-1.5 text-[12px] font-medium ap-ease disabled:opacity-40"
+            style={{
+              background: recording ? 'var(--accent-soft)' : 'var(--bg-subtle)',
+              color: recording ? 'var(--accent)' : 'var(--text-1)',
+              border: recording
+                ? '1.5px solid var(--accent)'
+                : '1px solid var(--hairline)',
+            }}
+          >
+            {recorderBody}
+          </button>
+        </div>
+
+        {error && (
+          <div
+            className="text-[11.5px] px-2.5 py-1 rounded-[7px] max-w-[300px] text-right"
+            style={{
+              background: 'var(--status-red-soft)',
+              color: 'var(--status-red)',
+            }}
+          >
+            {error}
+          </div>
+        )}
+      </div>
     );
   }
 
