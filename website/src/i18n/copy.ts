@@ -7,7 +7,7 @@ export const REPO_SLUG = '779235394/anchor';
 export const REPO_URL = `https://github.com/${REPO_SLUG}`;
 export const RELEASES_URL = `${REPO_URL}/releases`;
 export const CHANGELOG_URL = `${REPO_URL}/blob/main/CHANGELOG.md`;
-export const FALLBACK_VERSION = '1.8.4';
+export const FALLBACK_VERSION = '1.8.5';
 
 export interface SiteCopy {
   nav: {
@@ -155,7 +155,7 @@ export const SITE_COPY: Record<Lang, SiteCopy> = {
       stageTodoItems: [
         { id: 'h1', text: '评审 Q4 核心接口方案并确认边界', prio: 'P1', done: false },
         { id: 'h2', text: '通过 MCP 把修复计划沉淀到知识库', prio: 'P2', done: true },
-        { id: 'h3', text: '验收 Anchor v1.8.4 水波窄轨侧栏与全新设置中心', prio: 'P1', done: false },
+        { id: 'h3', text: '验收 Anchor v1.8.5 知识库动态小锚手与极简最近编辑页', prio: 'P1', done: false },
       ],
       stageQuickLabel: '全局快速记录',
       stageQuickHint: '在任何全屏应用上方按快捷键即刻记下',
@@ -340,7 +340,7 @@ export const SITE_COPY: Record<Lang, SiteCopy> = {
       stageTodoItems: [
         { id: 'h1', text: 'Finalize Q4 API schema boundaries', prio: 'P1', done: false },
         { id: 'h2', text: 'Archive refactoring plan via local MCP hub', prio: 'P2', done: true },
-        { id: 'h3', text: 'Verify Anchor v1.8.4 wave-rail dock & redesigned Settings', prio: 'P1', done: false },
+        { id: 'h3', text: 'Verify Anchor v1.8.5 animated KB mascot & clean Recent view', prio: 'P1', done: false },
       ],
       stageQuickLabel: 'Quick Capture',
       stageQuickHint: 'Open above any fullscreen app via shortcut',

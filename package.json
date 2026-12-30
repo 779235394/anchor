@@ -2,7 +2,7 @@
   "name": "anchor",
   "private": true,
   "license": "UNLICENSED",
-  "version": "1.8.4",
+  "version": "1.8.5",
   "description": "Anchor (锚点) — Local-first personal desktop workspace with 11 poetic global themes and a built-in local MCP Agent Hub: tasks, Kanban, lunar schedule, local Markdown & PDF knowledge base with direct multi-folder editing & knowledge graph, clipboard history, screenshot OCR & offline translation, stickies, multi-range reviews & Git sync.",
   "homepage": "https://779235394.github.io/anchor/",
   "type": "module",

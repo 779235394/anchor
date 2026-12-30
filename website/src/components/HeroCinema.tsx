@@ -206,7 +206,7 @@ export function HeroCinema({ copy, lang, theme, version, primaryCtaLabel }: Hero
                 </a>
               </div>
 
-              {/* Authentic 16:10 Real Anchor v1.8.4 Desktop Frame */}
+              {/* Authentic 16:10 Real Anchor v1.8.5 Desktop Frame */}
               <div className="relative aspect-[16/10] w-full overflow-hidden">
                 <img
                   src={desktopFrameSrc}

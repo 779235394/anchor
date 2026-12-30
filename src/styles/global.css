@@ -1819,6 +1819,177 @@
     background: transparent;
     text-decoration: line-through;
   }
+
+  /* 知识库空白页：动态分层卡通小锚手与轻盈去外框最近编辑卡片 */
+  .ap-kb-mascot-stage {
+    cursor: pointer;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  .ap-kb-mascot-stage:focus-visible .ap-kb-mascot-pill {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px var(--accent-soft);
+  }
+  .ap-kb-mascot-aura {
+    position: absolute;
+    width: 236px;
+    height: 236px;
+    border-radius: 9999px;
+    pointer-events: none;
+    background: radial-gradient(
+      circle,
+      color-mix(in srgb, var(--accent) 18%, transparent) 0%,
+      color-mix(in srgb, var(--accent) 6%, transparent) 48%,
+      transparent 72%
+    );
+    animation: kbMascotAuraPulse 4.4s ease-in-out infinite;
+  }
+  .ap-kb-mascot-layer {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    pointer-events: none;
+  }
+  .ap-kb-mascot-drop {
+    filter: drop-shadow(0 12px 20px rgba(15, 35, 43, 0.14));
+  }
+  :root[data-theme="dark"] .ap-kb-mascot-drop {
+    filter: drop-shadow(0 14px 24px rgba(0, 0, 0, 0.42));
+  }
+  .ap-kb-mascot-head-pivot {
+    position: absolute;
+    inset: 0;
+    transform-origin: 61.7% 55.8%;
+    will-change: transform;
+  }
+  .ap-kb-mascot-head-idle {
+    animation: kbMascotHeadIdle 3.4s ease-in-out infinite;
+  }
+  .ap-kb-mascot-note-left {
+    transform-origin: 19% 42%;
+    animation: kbMascotNoteFloatA 3.8s ease-in-out infinite;
+  }
+  .ap-kb-mascot-note-right {
+    transform-origin: 90% 55%;
+    animation: kbMascotNoteFloatB 4.2s ease-in-out infinite;
+  }
+  .ap-kb-mascot-sparkles {
+    transform-origin: 31% 52%;
+    animation: kbMascotSparkPulse 2.6s ease-in-out infinite;
+  }
+  .ap-kb-mascot-star-top {
+    transform-origin: 91% 19%;
+    opacity: 0;
+    transform: scale(0.55) rotate(-18deg);
+    transition: opacity 200ms var(--ease), transform 280ms var(--spring);
+  }
+  .ap-kb-mascot-star-top.is-visible {
+    opacity: 1;
+    transform: scale(1) rotate(0deg);
+  }
+  .ap-kb-mascot-bounce {
+    animation: kbMascotBounce 560ms var(--spring);
+  }
+  .ap-kb-mascot-steam {
+    color: var(--surface);
+    opacity: 0;
+  }
+  .ap-kb-mascot-steam-1 {
+    animation: kbMascotSteamRise 2.7s ease-out infinite;
+  }
+  .ap-kb-mascot-steam-2 {
+    animation: kbMascotSteamRise 2.7s ease-out 1.35s infinite;
+  }
+  .ap-kb-mascot-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    max-width: 340px;
+    padding: 5px 13px;
+    border-radius: 9999px;
+    font-size: 12px;
+    line-height: 1.4;
+    color: var(--text-2);
+    background: var(--thick);
+    border: 1px solid var(--hairline);
+    backdrop-filter: var(--glass-blur-md);
+    -webkit-backdrop-filter: var(--glass-blur-md);
+    box-shadow: 0 4px 16px rgba(15, 35, 43, 0.07);
+    transition: border-color 180ms ease, box-shadow 180ms ease;
+  }
+  .ap-kb-mascot-dot {
+    width: 4px;
+    height: 4px;
+    border-radius: 9999px;
+    background: var(--accent);
+  }
+  .ap-kb-mascot-dot-1 {
+    animation: kbMascotDotWave 1.3s ease-in-out 0s infinite;
+  }
+  .ap-kb-mascot-dot-2 {
+    animation: kbMascotDotWave 1.3s ease-in-out 0.18s infinite;
+  }
+  .ap-kb-mascot-dot-3 {
+    animation: kbMascotDotWave 1.3s ease-in-out 0.36s infinite;
+  }
+  .ap-kb-mascot-bubble {
+    position: absolute;
+    top: 2px;
+    left: 50%;
+    transform: translateX(-50%);
+    padding: 5px 13px;
+    border-radius: 9999px;
+    font-size: 12px;
+    font-weight: 500;
+    white-space: nowrap;
+    color: var(--accent);
+    background: var(--surface);
+    border: 1px solid var(--hairline);
+    box-shadow: var(--shadow-float);
+    animation: kbMascotBubblePop 2.2s var(--ease) forwards;
+  }
+  .ap-kb-mascot-burst {
+    position: absolute;
+    left: 50%;
+    top: 44%;
+    color: var(--status-orange);
+    animation: kbMascotBurstStar 840ms var(--ease) forwards;
+  }
+  .ap-kb-mascot-burst-dot {
+    display: block;
+    width: 7px;
+    height: 7px;
+    border-radius: 9999px;
+    background: var(--accent);
+    opacity: 0.85;
+  }
+  .ap-kb-recent-card {
+    padding: 14px 14px 12px;
+    border-radius: 18px;
+    background: var(--thick);
+    border: 1px solid var(--hairline);
+    backdrop-filter: var(--glass-blur-md);
+    -webkit-backdrop-filter: var(--glass-blur-md);
+    box-shadow: var(--lg-shadow);
+  }
+  .ap-kb-recent-row {
+    transition: background-color 160ms ease, transform 160ms ease;
+  }
+  .ap-kb-recent-row:hover {
+    background: var(--bg-subtle);
+    transform: translateX(2px);
+  }
+  :root[data-skin="pure-print"] .ap-kb-mascot-aura {
+    opacity: 0.35;
+  }
+  :root[data-skin="pure-print"] .ap-kb-recent-card,
+  :root[data-skin="pure-print"] .ap-kb-mascot-pill {
+    box-shadow: none;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
 }
 
 @keyframes kbTreeLocateFlash {
@@ -1856,9 +2027,158 @@
   animation: slideInRight 190ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
+@keyframes kbMascotAuraPulse {
+  0%, 100% {
+    transform: scale(0.95);
+    opacity: 0.78;
+  }
+  50% {
+    transform: scale(1.07);
+    opacity: 1;
+  }
+}
+
+@keyframes kbMascotHeadIdle {
+  0%, 100% {
+    transform: translateY(0px) rotate(-1.6deg);
+  }
+  28% {
+    transform: translateY(-2.4px) rotate(1.1deg);
+  }
+  54% {
+    transform: translateY(-1px) rotate(2.1deg);
+  }
+  80% {
+    transform: translateY(-2.2px) rotate(-0.6deg);
+  }
+}
+
+@keyframes kbMascotNoteFloatA {
+  0%, 100% {
+    transform: translateY(0px) rotate(0deg);
+  }
+  50% {
+    transform: translateY(-7px) rotate(-3.2deg);
+  }
+}
+
+@keyframes kbMascotNoteFloatB {
+  0%, 100% {
+    transform: translateY(0px) rotate(0deg);
+  }
+  50% {
+    transform: translateY(6.5px) rotate(3.4deg);
+  }
+}
+
+@keyframes kbMascotSparkPulse {
+  0%, 100% {
+    transform: scale(0.92) rotate(0deg);
+    opacity: 0.76;
+  }
+  50% {
+    transform: scale(1.14) rotate(8deg);
+    opacity: 1;
+  }
+}
+
+@keyframes kbMascotBounce {
+  0% {
+    transform: scale(1, 1) translateY(0px);
+  }
+  25% {
+    transform: scale(1.04, 0.965) translateY(3px);
+  }
+  55% {
+    transform: scale(0.975, 1.035) translateY(-8px);
+  }
+  80% {
+    transform: scale(1.01, 0.99) translateY(1px);
+  }
+  100% {
+    transform: scale(1, 1) translateY(0px);
+  }
+}
+
+@keyframes kbMascotSteamRise {
+  0% {
+    transform: translateY(6px) scaleX(0.92);
+    opacity: 0;
+  }
+  30% {
+    opacity: 0.52;
+  }
+  80% {
+    opacity: 0.22;
+  }
+  100% {
+    transform: translateY(-18px) scaleX(1.1);
+    opacity: 0;
+  }
+}
+
+@keyframes kbMascotDotWave {
+  0%, 80%, 100% {
+    transform: translateY(0px);
+    opacity: 0.38;
+  }
+  40% {
+    transform: translateY(-3px);
+    opacity: 1;
+  }
+}
+
+@keyframes kbMascotBubblePop {
+  0% {
+    transform: translate(-50%, 10px) scale(0.84);
+    opacity: 0;
+  }
+  14% {
+    transform: translate(-50%, 0px) scale(1.04);
+    opacity: 1;
+  }
+  24% {
+    transform: translate(-50%, 0px) scale(1);
+    opacity: 1;
+  }
+  82% {
+    transform: translate(-50%, -4px) scale(1);
+    opacity: 1;
+  }
+  100% {
+    transform: translate(-50%, -14px) scale(0.95);
+    opacity: 0;
+  }
+}
+
+@keyframes kbMascotBurstStar {
+  0% {
+    transform: translate(0px, 0px) scale(0.4) rotate(0deg);
+    opacity: 1;
+  }
+  70% {
+    opacity: 0.95;
+  }
+  100% {
+    transform: translate(var(--bx), var(--by)) scale(1.15) rotate(var(--br));
+    opacity: 0;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .ap-card-interactive,
-  .ap-inspector-enter {
+  .ap-inspector-enter,
+  .ap-kb-mascot-aura,
+  .ap-kb-mascot-head-idle,
+  .ap-kb-mascot-note-left,
+  .ap-kb-mascot-note-right,
+  .ap-kb-mascot-sparkles,
+  .ap-kb-mascot-bounce,
+  .ap-kb-mascot-steam-1,
+  .ap-kb-mascot-steam-2,
+  .ap-kb-mascot-dot-1,
+  .ap-kb-mascot-dot-2,
+  .ap-kb-mascot-dot-3 {
     animation: none !important;
     transition: none !important;
     transform: none !important;

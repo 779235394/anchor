@@ -86,7 +86,7 @@ import {
   type SecondaryPaneScrollHandle,
 } from '@/components/docEditor/SecondaryDocPane';
 import type { DocCodeMirrorHandle } from '@/components/DocCodeMirrorEditor';
-import { EmptyState } from '@/components/EmptyState';
+import { KbEmptyMascotStage } from '@/components/docEditor/KbEmptyMascotStage';
 import { GlassSelect } from '@/components/GlassSelect';
 import { SegmentedControl } from '@/components/SegmentedControl';
 import { todayStr } from '@/domain/date';
@@ -8504,106 +8504,18 @@ export function KnowledgeView() {
                 <span>{zh ? '展开目录树' : 'Show sidebar'}</span>
               </button>
             )}
-            <div data-tauri-drag-region="false" className="max-w-md w-full ap-card">
-              <EmptyState
-                icon={<BookOpen className="w-8 h-8" strokeWidth={1.5} />}
-                title={t.kbSelectHint}
-                action={
-                  <div className="space-y-3">
-                    <p className="text-[12px] max-w-sm mx-auto" style={{ color: 'var(--text-4)' }}>
-                      {t.kbEmptyDesc}
-                    </p>
-                    <div className="flex items-center justify-center gap-2 flex-wrap">
-                      <button
-                        type="button"
-                        onClick={() => startInlineNewDoc('', 'blank')}
-                        className="ap-btn ap-btn-primary ap-btn-sm"
-                      >
-                        <FilePlus className="w-3.5 h-3.5" />
-                        {t.kbNewDoc}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => startInlineNewDoc('', 'daily')}
-                        className="ap-btn ap-btn-sm"
-                      >
-                        {t.kbTplDaily}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => startInlineNewFolder('')}
-                        className="ap-btn ap-btn-sm"
-                      >
-                        <FolderPlus className="w-3.5 h-3.5" />
-                        {t.kbNewFolder}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void handleOpenPlanet()}
-                        className="ap-btn ap-btn-sm"
-                      >
-                        <PlanetOrbitIcon className="w-3.5 h-3.5" />
-                        {t.kbPlanetTitle}
-                      </button>
-                      {isTauriRuntime() && (
-                        <button
-                          type="button"
-                          onClick={() => void handleOpenDocRoot('folder')}
-                          className="ap-btn ap-btn-sm"
-                        >
-                          <FolderOpen className="w-3.5 h-3.5" />
-                          {t.kbOpenExistingFolder}
-                        </button>
-                      )}
-                    </div>
-                    {recentDocEntries.length > 0 && (
-                      <div
-                        className="pt-3 mt-2 text-left space-y-1"
-                        style={{ borderTop: '1px solid var(--hairline-soft)' }}
-                      >
-                        <div
-                          className="px-1.5 text-[11px] font-semibold"
-                          style={{ color: 'var(--text-4)' }}
-                        >
-                          {t.kbRecentDocs}
-                        </div>
-                        {recentDocEntries.map((doc) => {
-                          const parent = getParentRelPath(doc.relPath);
-                          const displayParent = parent ? formatDisplayRelPath(parent) : '';
-                          return (
-                            <button
-                              key={doc.relPath}
-                              type="button"
-                              onClick={() => void selectDoc(doc.relPath)}
-                              className="w-full px-2 py-1.5 rounded-[8px] flex items-center gap-2 text-left hover:bg-[var(--bg-subtle)] ap-ease"
-                            >
-                              <FileText
-                                className="w-3.5 h-3.5 shrink-0"
-                                style={{ color: 'var(--accent)' }}
-                              />
-                              <span
-                                className="text-[12.5px] font-medium truncate flex-1 min-w-0"
-                                style={{ color: 'var(--text-1)' }}
-                              >
-                                {stripDocExtension(doc.name)}
-                              </span>
-                              {displayParent && (
-                                <span
-                                  className="text-[11px] truncate max-w-[140px] shrink-0"
-                                  style={{ color: 'var(--text-4)' }}
-                                >
-                                  {displayParent}
-                                </span>
-                              )}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
-                }
-              />
-            </div>
+            <KbEmptyMascotStage
+              recentDocs={recentDocEntries.map((doc) => {
+                const parent = getParentRelPath(doc.relPath);
+                return {
+                  relPath: doc.relPath,
+                  title: stripDocExtension(doc.name),
+                  parentPath: parent ? formatDisplayRelPath(parent) : '',
+                };
+              })}
+              lang={lang}
+              onSelectDoc={(relPath) => void selectDoc(relPath)}
+            />
           </div>
         ) : isActivePlanet ? (
           <div className="flex-1 min-h-0 flex flex-col overflow-hidden">

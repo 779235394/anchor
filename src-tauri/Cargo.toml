@@ -1,6 +1,6 @@
 [package]
 name = "anchor"
-version = "1.8.4"
+version = "1.8.5"
 description = "Anchor — Local-First Personal Desktop Workspace with 11 Poetic Themes & Local MCP Agent Hub: Tasks, Kanban, Lunar Schedule, Local Markdown & PDF Knowledge Base with Multi-Folder Editing & Knowledge Graph, Clipboard History, Screenshot OCR & Offline Translation, Floating Stickies, Multi-Range Reviews & Git Sync"
 homepage = "https://779235394.github.io/anchor/"
 repository = "https://github.com/779235394/anchor"

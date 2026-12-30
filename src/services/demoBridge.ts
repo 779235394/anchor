@@ -243,8 +243,8 @@ function buildDemoWorkspace(lang: Lang): WorkspaceData {
       id: 'demo_s3',
       title: '',
       content: zh
-        ? '本周重点推进目标\n1. 验收 v1.8.4 水波弧形窄轨侧栏与 7 栏可搜索设置中心\n2. 体验知识星球引用图谱与多文件夹热刷新'
-        : 'Weekly Focus\n1. Verify v1.8.4 wave-rail sidebar & 7-tab searchable Settings\n2. Explore Knowledge Planet graph & multi-folder hot reload',
+        ? '本周重点推进目标\n1. 验收 v1.8.5 知识库动态小锚手空白页与极简最近编辑卡片\n2. 体验水波窄轨侧栏、7 栏可搜索设置中心与知识星球图谱'
+        : 'Weekly Focus\n1. Verify v1.8.5 interactive knowledge-base mascot & streamlined Recent list\n2. Explore wave-rail sidebar, 7-tab Settings & Knowledge Planet graph',
       color: 'green' as const,
       pinned: false,
       autoOpen: false,
@@ -293,10 +293,10 @@ function buildDemoDocs(lang: Lang): DemoDocsStore {
       files: {
         'Guide/Workspace-Overview.md': {
           updatedAt: now - 1800_000,
-          content: `# Anchor Workspace Overview (v1.8.4)
+          content: `# Anchor Workspace Overview (v1.8.5)
 
 > [!TIP]
-> Anchor v1.8.4 pairs **11 classical poetic global themes** (switchable anytime from the bottom-left dock), a **sculpted wave-rail sidebar**, a **7-section searchable Settings center**, and a **local MCP Agent Hub** across macOS and Windows.
+> Anchor v1.8.5 pairs **11 classical poetic global themes** (switchable anytime from the bottom-left dock), a **sculpted wave-rail sidebar**, an **interactive animated knowledge-base mascot**, a **7-section searchable Settings center**, and a **local MCP Agent Hub** across macOS and Windows.
 
 ## Core Capabilities & Markdown Engine
 
@@ -372,10 +372,10 @@ Every task, project, note, and sticky lives in plain UTF-8 JSON alongside real \
     files: {
       '产品指南/工作台核心能力一览.md': {
         updatedAt: now - 1800_000,
-        content: `# Anchor 核心功能与诗境工作台体验（v1.8.4）
+        content: `# Anchor 核心功能与诗境工作台体验（v1.8.5）
 
 > [!TIP]
-> Anchor v1.8.4 在 macOS 与 Windows 上内置**十一套古典诗意全局主题（左侧栏左下角随时速切）**、全新**水波弧形窄轨导航**、**顶栏七大分类可搜索设置中心**与**本地智能体（MCP）中枢**，专注纯粹桌面端深度工作。
+> Anchor v1.8.5 在 macOS 与 Windows 上内置**十一套古典诗意全局主题（左侧栏左下角随时速切）**、全新**水波弧形窄轨导航**、**知识库动态交互小锚手空白页**、**顶栏七大分类可搜索设置中心**与**本地智能体（MCP）中枢**，专注纯粹桌面端深度工作。
 
 ## 核心特性与本地知识库引擎
 

@@ -79,7 +79,7 @@ const WORKSPACE_FILES = [
   },
   {
     path: 'docs/workspace-guide.md',
-    preview: `# Anchor Local-First Workspace (v1.8.4)
+    preview: `# Anchor Local-First Workspace (v1.8.5)
 - [x] 11 poetic global themes + bottom-left quick switcher
 - [x] Sculpted wave-rail dock & 7-section searchable Settings
 - [x] Atomic write: tmp -> sync_all -> rename + 3d tombstones`,
@@ -415,7 +415,7 @@ export function ExplodedGlassLayers({ copy, lang }: { copy: SiteCopy; lang: Lang
                   >
                     <img
                       src={seaChartSrc}
-                      alt="Anchor v1.8.4 light mode desktop"
+                      alt="Anchor v1.8.5 light mode desktop"
                       draggable={false}
                       loading="lazy"
                       decoding="async"
@@ -427,7 +427,7 @@ export function ExplodedGlassLayers({ copy, lang }: { copy: SiteCopy; lang: Lang
                     >
                       <img
                         src={midnightSrc}
-                        alt="Anchor v1.8.4 dark mode desktop"
+                        alt="Anchor v1.8.5 dark mode desktop"
                         draggable={false}
                         loading="lazy"
                         decoding="async"
